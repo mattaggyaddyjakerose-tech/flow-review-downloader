@@ -1,0 +1,7 @@
+# Pinned dependencies for Flow Review Downloader
+# shotgun_api3 is the official Autodesk Flow / ShotGrid Python API client.
+shotgun_api3==3.10.5
+keyring==25.6.0
+requests==2.32.3
+tzdata==2025.2
+pytest==8.3.5

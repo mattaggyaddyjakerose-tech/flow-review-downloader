@@ -8,8 +8,9 @@ credentials.json
 secrets/
 
 # Application user data (never commit studio settings)
-FlowReviewDownloader/
+# Settings live under %LOCALAPPDATA% / ~/.config — not the standalone package folder.
 *.local.json
+config.local.json
 
 # Python
 .venv/
