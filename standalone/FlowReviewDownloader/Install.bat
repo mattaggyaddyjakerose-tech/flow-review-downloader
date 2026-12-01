@@ -1,5 +1,5 @@
 @echo off
-title Flow Review Downloader - Install v6
+title Flow Review Downloader - Install v7
 cd /d "%~dp0"
 
 echo.
@@ -8,7 +8,9 @@ echo  ----------------------
 echo  Installing like a normal Windows program...
 echo.
 echo  Python 3.11+ is required (3.14 is OK).
-echo  To force a location, edit PythonPath.txt then rerun.
+echo  Install auto-detects Python on this PC.
+echo  Optional override: create PythonPath.txt next to this file
+echo  with one line = full path to python.exe
 echo.
 
 for /f "skip=2 tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "MACHINE_PATH=%%B"
@@ -21,9 +23,7 @@ set "ERR=%ERRORLEVEL%"
 echo.
 if not "%ERR%"=="0" (
   echo  Install did not finish successfully. See messages above.
-  echo  Set PythonPath.txt to your python.exe and retry.
-  echo  Example:
-  echo  C:\Users\mgoldman\AppData\Local\Python\pythoncore-3.14-64\python.exe
+  echo  Optional: create PythonPath.txt with your python.exe path and retry.
   pause
   exit /b %ERR%
 )

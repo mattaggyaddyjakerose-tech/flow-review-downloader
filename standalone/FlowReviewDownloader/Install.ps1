@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v6).
+  One-click install of Flow Review Downloader for Windows (v7).
 
   Finds Python 3.11 or newer (including 3.14) via:
-    1) PythonPath.txt next to Install.bat (full path to python.exe)
+    1) Optional PythonPath.txt next to Install.bat (full path to python.exe)
     2) FLOW_REVIEW_PYTHON environment variable
-    3) PATH / registry / common folders
+    3) PATH / registry / common folders (no machine-specific hardcoding)
     4) Prompt: paste path or browse for python.exe
 
   Does NOT install a second Python. You point it at the workstation copy.
@@ -39,12 +39,87 @@ function Refresh-ProcessPath {
     $env:Path = $machine + ";" + $user
 }
 
-function Get-PythonVersionLabel([string]$Exe) {
+# Run python.exe without PowerShell call-operator / stderr quirks.
+# PS 5.1 + $ErrorActionPreference=Stop treats native stderr redirects as
+# terminating errors, which made healthy python.exe look "unrunnable".
+function Invoke-PythonCapture {
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [Parameter(Mandatory = $true)][string]$Code,
+        [int]$TimeoutSec = 20
+    )
+    $result = [ordered]@{
+        ExitCode = -1
+        StdOut   = ""
+        StdErr   = ""
+        Error    = ""
+    }
+    $outFile = $null
+    $errFile = $null
+    $codeFile = $null
     try {
-        $out = & $Exe -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>$null
-        if ($out) { return ($out | Select-Object -First 1).ToString().Trim() }
-    } catch {}
+        if (-not (Test-Path -LiteralPath $Exe)) {
+            $result.Error = "File not found"
+            return [pscustomobject]$result
+        }
+        $tag = [Guid]::NewGuid().ToString("N")
+        $outFile = Join-Path $env:TEMP ("frd_py_out_" + $tag + ".txt")
+        $errFile = Join-Path $env:TEMP ("frd_py_err_" + $tag + ".txt")
+        $codeFile = Join-Path $env:TEMP ("frd_py_code_" + $tag + ".py")
+        # Run a temp .py file so quoting never mangles -c arguments.
+        Set-Content -LiteralPath $codeFile -Value $Code -Encoding ASCII
+        $workDir = Split-Path -Parent $Exe
+        $p = Start-Process -FilePath $Exe `
+            -ArgumentList @($codeFile) `
+            -WorkingDirectory $workDir `
+            -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $outFile `
+            -RedirectStandardError $errFile
+        if ($null -eq $p) {
+            $result.Error = "Start-Process returned no process"
+            return [pscustomobject]$result
+        }
+        $result.ExitCode = $p.ExitCode
+        if (Test-Path -LiteralPath $outFile) {
+            $result.StdOut = [string](Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue)
+        }
+        if (Test-Path -LiteralPath $errFile) {
+            $result.StdErr = [string](Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+        }
+    } catch {
+        $result.Error = $_.Exception.Message
+    } finally {
+        foreach ($f in @($outFile, $errFile, $codeFile)) {
+            if ($f -and (Test-Path -LiteralPath $f)) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return [pscustomobject]$result
+}
+
+function Get-PythonVersionLabel([string]$Exe) {
+    # Avoid % formatting (cmd-style env expansion risk) and PS stderr traps.
+    $r = Invoke-PythonCapture -Exe $Exe -Code "import sys; print(str(sys.version_info[0])+'.'+str(sys.version_info[1])+'.'+str(sys.version_info[2]))"
+    if ($r.Error) { return "" }
+    if ($r.ExitCode -ne 0) { return "" }
+    $line = ($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if ($line) { return $line.Trim() }
     return ""
+}
+
+function Get-PythonProbeDetail([string]$Exe) {
+    $r = Invoke-PythonCapture -Exe $Exe -Code "import sys; print(str(sys.version_info[0])+'.'+str(sys.version_info[1])+'.'+str(sys.version_info[2]))"
+    if ($r.Error) { return ("launch error: " + $r.Error) }
+    if ($r.ExitCode -ne 0) {
+        $err = ($r.StdErr | Out-String).Trim()
+        if (-not $err) { $err = ($r.StdOut | Out-String).Trim() }
+        if (-not $err) { $err = ("exit code " + $r.ExitCode) }
+        return $err
+    }
+    $line = ($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if ($line) { return ("ran OK, version " + $line.Trim()) }
+    return "ran but produced no version output"
 }
 
 function Test-PythonVersion([string]$Exe) {
@@ -65,13 +140,9 @@ function Test-PythonVersion([string]$Exe) {
 }
 
 function Test-PythonHasTk([string]$Exe) {
-    # Do not trust $LASTEXITCODE alone under PowerShell redirects.
-    try {
-        $out = & $Exe -c 'import tkinter; print("TK_OK")' 2>&1 | Out-String
-        return ($out -match 'TK_OK')
-    } catch {
-        return $false
-    }
+    $r = Invoke-PythonCapture -Exe $Exe -Code "import tkinter; print('TK_OK')"
+    if ($r.Error) { return $false }
+    return (($r.StdOut + $r.StdErr) -match 'TK_OK')
 }
 
 function Resolve-PythonCandidate([string]$PathOrDir) {
@@ -90,7 +161,7 @@ function Resolve-PythonCandidate([string]$PathOrDir) {
 function Assert-UsablePython([string]$Exe) {
     if (-not $Exe) { throw "No python.exe path provided." }
     if ($Exe -match 'WindowsApps') {
-        throw "That path is the Windows Store Python stub (WindowsApps), which is not usable. Choose the real python.exe under Local\Programs\Python\..."
+        throw "That path is the Windows Store Python stub (WindowsApps), which is not usable. Choose the real python.exe under Local\Python\ or Local\Programs\Python\..."
     }
     if (-not (Test-Path -LiteralPath $Exe)) {
         throw ("File not found: " + $Exe)
@@ -100,7 +171,8 @@ function Assert-UsablePython([string]$Exe) {
         if ($label) {
             throw ("Need Python 3.11 or newer (3.12/3.13/3.14 OK). This one reports: " + $label)
         }
-        throw ("Could not run that python.exe (need 3.11+): " + $Exe)
+        $detail = Get-PythonProbeDetail $Exe
+        throw ("Could not run that python.exe (need 3.11+): " + $Exe + "`r`n  Detail: " + $detail)
     }
     if (-not (Test-PythonHasTk $Exe)) {
         throw ("That Python is missing tkinter (GUI support): " + $Exe + "`r`nRe-run the official Python installer and enable tcl/tk and IDLE, or pick another python.exe.")
@@ -248,7 +320,8 @@ function Browse-ForPython {
         $dlg.Filter = "Python executable (python.exe)|python.exe|All files (*.*)|*.*"
         $dlg.Title = "Select python.exe for Flow Review Downloader"
         $dlg.CheckFileExists = $true
-        $start = Join-Path $env:LOCALAPPDATA "Programs\Python"
+        $start = Join-Path $env:LOCALAPPDATA "Python"
+        if (-not (Test-Path $start)) { $start = Join-Path $env:LOCALAPPDATA "Programs\Python" }
         if (Test-Path $start) { $dlg.InitialDirectory = $start }
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             return $dlg.FileName
@@ -312,34 +385,45 @@ function Ensure-Python {
         return (Assert-UsablePython $resolved)
     }
 
-    # 2) PythonPath.txt
+    # 2) Optional PythonPath.txt (never shipped with a machine-specific path)
     $fromFile = Read-PythonPathFile
     if ($fromFile) {
-        Write-Info ("Using PythonPath.txt: " + $fromFile)
-        return (Assert-UsablePython $fromFile)
+        Write-Info ("Trying PythonPath.txt: " + $fromFile)
+        try {
+            return (Assert-UsablePython $fromFile)
+        } catch {
+            Write-Warn $_.Exception.Message
+            Write-Warn "Ignoring PythonPath.txt and continuing with auto-detect."
+        }
     }
 
     # 3) Environment variable
     if ($env:FLOW_REVIEW_PYTHON) {
         $fromEnv = Resolve-PythonCandidate $env:FLOW_REVIEW_PYTHON
-        Write-Info ("Using FLOW_REVIEW_PYTHON: " + $fromEnv)
-        return (Assert-UsablePython $fromEnv)
+        Write-Info ("Trying FLOW_REVIEW_PYTHON: " + $fromEnv)
+        try {
+            return (Assert-UsablePython $fromEnv)
+        } catch {
+            Write-Warn $_.Exception.Message
+            Write-Warn "Ignoring FLOW_REVIEW_PYTHON and continuing with auto-detect."
+        }
     }
 
-    # 4) Auto-detect
+    # 4) Auto-detect on this workstation (registry / PATH / Local\Python\...)
     Write-Info "Looking for Python 3.11 or newer with tkinter (3.14 OK)..."
     Show-PythonDiagnostics
     foreach ($c in (Get-PythonCandidates)) {
         if ($c -match 'py\.exe$') {
-            try {
-                $resolved = & $c -3 -c 'import sys; print(sys.executable)' 2>$null
+            $r = Invoke-PythonCapture -Exe $c -Code "import sys; print(sys.executable)"
+            if ($r.ExitCode -eq 0 -and $r.StdOut) {
+                $resolved = ($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
                 if ($resolved) {
-                    $resolved = ($resolved | Select-Object -First 1).ToString().Trim()
+                    $resolved = $resolved.Trim()
                     if ((Test-PythonVersion $resolved) -and (Test-PythonHasTk $resolved)) {
                         return $resolved
                     }
                 }
-            } catch {}
+            }
             continue
         }
         if ((Test-PythonVersion $c) -and (Test-PythonHasTk $c)) {
@@ -396,9 +480,10 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v6)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v7)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
+Write-Host "  Auto-detects python.exe on this PC (no hardcoded path)."
 Write-Host ""
 
 if (-not (Test-Path (Join-Path $PayloadRoot "flow_review_downloader\main.py"))) {
