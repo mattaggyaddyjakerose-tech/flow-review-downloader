@@ -83,7 +83,7 @@ Desktop shortcut: **Flow Review Downloader.lnk** → `launch.bat`, icon `assets\
 
 1. Leave **Demo mode** enabled to explore the UI with sample Weapons / Environment / Items / Vehicles.
 2. Choose an **output root** (parent of `Review_<date>` folders).
-3. For live use: disable demo mode, set site URL, script name, paste API key (keyring only), set reviewer HumanUser id, confirm pending statuses / reviewer / due-date fields with your admin after **Diagnostics**.
+3. For live use: uncheck **Demo mode**, enter your Flow site URL, click **Sign in with Autodesk ID…** to authenticate in your browser (session token is stored in Windows Credential Manager — no manual login, email, or Personal Access Token required), then click **Save** and pick your **Project**. Studio admins can optionally switch Authentication to **Script API Key (Admin)**.
 
 ### Daily workflow
 
@@ -116,7 +116,7 @@ Automated coverage includes date naming, category/extension filters, ZIP safety,
 | Exact studio queue entity/fields/statuses | **Configurable — must be verified** |
 | Attachment / PublishedFile linkage on live Versions | **Site-specific — extend after schema review** |
 | Create launch paths | Common Autodesk paths + Settings override |
-| SSO / interactive human session auth | Not in this build (script user + mapped reviewer id) |
+| Autodesk ID browser sign-in | Implemented (Flow App Session Launcher + Edge/Chrome `/auth/renew` fallback) |
 
 ## Project layout
 

@@ -1,17 +1,18 @@
-Flow Review Downloader - standalone Windows package (v11 / app 1.0.2)
+Flow Review Downloader - standalone Windows package (v12 / app 1.0.3)
 =====================================================================
 
 1. Unzip / copy this whole FlowReviewDownloader folder onto the PC.
 2. Double-click Install.bat (safe to re-run over an earlier install).
 
-Connecting to live Autodesk Flow
---------------------------------
+Connecting to live Autodesk Flow (Autodesk ID Sign-In)
+------------------------------------------------------
 1. Open Settings and uncheck "Demo mode".
 2. Enter your Flow site URL (e.g. https://yourstudio.shotgrid.autodesk.com).
-3. Choose Auth method:
-   - script  : Script Name + Script API Key (from Flow Admin -> Scripts)
-   - user    : Your Flow login/email + Personal Access Token (PAT)
-   - session : Autodesk Flow session token (for SSO / Autodesk ID)
-4. Click "Test Connection", then Save.
-5. On the main window, click Project... and Reviewer... to pick your real
-   Flow project and HumanUser name.
+3. Click "Sign in with Autodesk ID..." and approve the login in your browser.
+   No manual login, email, password, or Personal Access Token is required.
+4. Click Save.
+5. Your Autodesk Flow user is matched automatically (or click Reviewer...
+   to pick another reviewer), then click Project... to pick your Flow project.
+
+(Studio admins who prefer a headless Script API key can switch the
+Authentication radio button in Settings to "Script API Key (Admin)".)

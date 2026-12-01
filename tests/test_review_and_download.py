@@ -175,9 +175,19 @@ def test_live_mode_never_uses_mock_client_even_with_stale_auth_method(tmp_path: 
     save_settings(s, tmp_path)
     loaded = load_settings(tmp_path)
     assert loaded.demo_mode is False
-    assert loaded.auth_method == "script"
+    assert loaded.auth_method == "session"
     assert isinstance(create_client(s), LiveFlowClient)
     assert isinstance(create_client(loaded), LiveFlowClient)
+
+    s2 = AppSettings(
+        demo_mode=False,
+        auth_method="mock",
+        script_name="my_script",
+        output_root=str(tmp_path),
+    )
+    save_settings(s2, tmp_path)
+    loaded2 = load_settings(tmp_path)
+    assert loaded2.auth_method == "script"
 
 
 def test_live_client_lists_projects_and_reviewers_without_reviewer_id():

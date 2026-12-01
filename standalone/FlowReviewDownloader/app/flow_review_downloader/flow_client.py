@@ -35,6 +35,10 @@ class FlowAuthError(FlowError):
     pass
 
 
+class FlowSessionExpiredError(FlowAuthError):
+    """Autodesk ID browser session is missing or expired — summon Autodesk ID login."""
+
+
 class FlowReviewerRequiredError(FlowAuthError):
     """Transport is authenticated to Flow, but no HumanUser reviewer is selected yet."""
 
@@ -110,6 +114,8 @@ class LiveFlowClient(FlowClient):
         self._secret_override = secret_override
         self._sg = None
         self._reviewer: Optional[ReviewerInfo] = None
+        self._active_session_token: Optional[str] = None
+        self._active_site_url: str = ""
 
     def _connect_transport(self):
         """Establish and verify the shotgun_api3 session without requiring reviewer_id."""
@@ -131,17 +137,28 @@ class LiveFlowClient(FlowClient):
         if not site.startswith(("http://", "https://")):
             site = "https://" + site
 
-        method = (self.settings.auth_method or "script").strip().lower()
+        method = (self.settings.auth_method or "session").strip().lower()
         if method == "mock":
-            method = "script"
+            method = "script" if (self.settings.script_name or "").strip() else "session"
 
         try:
-            if method == "script":
+            if method == "session":
+                token = self._secret_override or load_secret(
+                    session_token_secret_name(site)
+                )
+                if not token:
+                    raise FlowSessionExpiredError(
+                        "Not signed in with Autodesk ID yet. "
+                        "Click 'Sign in with Autodesk ID' to authenticate your session."
+                    )
+                sg = shotgun_api3.Shotgun(site, session_token=token)
+                self._active_session_token = token
+            elif method == "script":
                 script_name = (self.settings.script_name or "").strip()
                 if not script_name:
                     raise FlowAuthError(
-                        "Script name is not configured. Open Settings and enter your Flow Script name "
-                        "(or switch Auth method to 'user' or 'session')."
+                        "Script name is not configured. Open Settings to sign in with "
+                        "Autodesk ID or enter your Flow Script name."
                     )
                 api_key = self._secret_override or load_secret(
                     script_api_key_secret_name(site, script_name)
@@ -152,47 +169,67 @@ class LiveFlowClient(FlowClient):
                         "Enter it in Settings — it is never stored in settings.json."
                     )
                 sg = shotgun_api3.Shotgun(site, script_name=script_name, api_key=api_key)
+                self._active_session_token = None
             elif method == "user":
                 user_login = (self.settings.user_login or "").strip()
                 if not user_login:
-                    raise FlowAuthError(
-                        "User login / email is not configured. Open Settings and enter your Flow login."
+                    raise FlowSessionExpiredError(
+                        "Open Settings and sign in with Autodesk ID to authenticate your session."
                     )
                 password = self._secret_override or load_secret(
                     user_password_secret_name(site, user_login)
                 )
                 if not password:
-                    raise FlowAuthError(
-                        "Personal Access Token / password not found in credential storage. "
-                        "Enter it in Settings — it is never stored in settings.json."
+                    raise FlowSessionExpiredError(
+                        "Open Settings and sign in with Autodesk ID to authenticate your session."
                     )
                 sg = shotgun_api3.Shotgun(site, login=user_login, password=password)
-            elif method == "session":
-                token = self._secret_override or load_secret(
-                    session_token_secret_name(site)
-                )
-                if not token:
-                    raise FlowAuthError(
-                        "Session token not found in credential storage. "
-                        "Enter it in Settings — it is never stored in settings.json."
-                    )
-                sg = shotgun_api3.Shotgun(site, session_token=token)
+                self._active_session_token = None
             else:
                 raise FlowAuthError(
-                    f"Unsupported auth method {method!r}; choose script, user, or session in Settings."
+                    f"Unsupported auth method {method!r}; use Autodesk ID sign-in or Script API key in Settings."
                 )
 
             # Authenticated read verifies URL + credentials immediately.
             sg.find("Project", [["is_template", "is", False]], ["id"], limit=1)
             self._sg = sg
+            self._active_site_url = site
             return self._sg
         except FlowAuthError:
             raise
         except Exception as exc:
+            auth_fault_cls = getattr(shotgun_api3, "AuthenticationFault", None)
+            msg_lower = str(exc).lower()
+            if method == "session" and (
+                (auth_fault_cls is not None and isinstance(exc, auth_fault_cls))
+                or "authenticate" in msg_lower
+                or "session" in msg_lower
+                or "expired" in msg_lower
+                or "unauthorized" in msg_lower
+            ):
+                raise FlowSessionExpiredError(
+                    "Your Autodesk ID session has expired or is no longer valid. "
+                    "Click 'Sign in with Autodesk ID' to sign in again."
+                ) from exc
             raise FlowAuthError(f"Authentication to {site} failed: {exc}") from exc
 
     def _require(self):
         return self._connect_transport()
+
+    def resolve_authenticated_user(self) -> Optional[ReviewerInfo]:
+        """Resolve the HumanUser owning the current Autodesk ID session, if any."""
+        sg = self._connect_transport()
+        method = (self.settings.auth_method or "session").strip().lower()
+        if method == "session" and self._active_session_token:
+            from .autodesk_auth import resolve_session_reviewer
+
+            return resolve_session_reviewer(
+                self._active_site_url or self.settings.site_url,
+                self._active_session_token,
+                sg=sg,
+                hint_login=self.settings.user_login,
+            )
+        return None
 
     def _resolve_reviewer(self, sg) -> Optional[ReviewerInfo]:
         if self.settings.reviewer_id:
@@ -205,7 +242,18 @@ class LiveFlowClient(FlowClient):
                 return ReviewerInfo(
                     id=user["id"], name=user.get("name") or "", login=user.get("login")
                 )
-        method = (self.settings.auth_method or "").strip().lower()
+        method = (self.settings.auth_method or "session").strip().lower()
+        if method == "session" and self._active_session_token:
+            from .autodesk_auth import resolve_session_reviewer
+
+            resolved = resolve_session_reviewer(
+                self._active_site_url or self.settings.site_url,
+                self._active_session_token,
+                sg=sg,
+                hint_login=self.settings.user_login,
+            )
+            if resolved is not None:
+                return resolved
         if method == "user" and (self.settings.user_login or "").strip():
             login = self.settings.user_login.strip()
             user = sg.find_one(

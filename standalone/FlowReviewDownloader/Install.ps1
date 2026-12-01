@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v11).
+  One-click install of Flow Review Downloader for Windows (v12).
 
   Finds Python 3.11 or newer (including 3.14) via:
     1) Optional PythonPath.txt next to Install.bat (full path to python.exe)
@@ -514,7 +514,7 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v11)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v12)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."

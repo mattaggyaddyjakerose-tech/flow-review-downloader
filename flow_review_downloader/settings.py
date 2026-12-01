@@ -48,11 +48,13 @@ class QueueMapping:
 @dataclass
 class AppSettings:
     site_url: str = ""
-    auth_method: str = "script"  # script | user | session | mock
+    auth_method: str = "session"  # session (Autodesk ID) | script | user | mock
     # Script-user login name only — never the API key
     script_name: str = ""
-    # HumanUser login/email for 'user' auth — never the password/PAT
+    # Auto-populated login hint from Autodesk ID sign-in — never entered manually
     user_login: str = ""
+    # Non-secret display name of the Autodesk ID session owner
+    signed_in_user_name: str = ""
     project_id: Optional[int] = None
     project_name: str = ""
     output_root: str = ""
@@ -122,7 +124,7 @@ def load_settings(app_data_dir: Optional[Path] = None) -> AppSettings:
     settings = AppSettings.from_dict(data)
     # Recover cleanly if an older build saved demo_mode=False with auth_method='mock'.
     if not settings.demo_mode and settings.auth_method == "mock":
-        settings.auth_method = "script"
+        settings.auth_method = "script" if settings.script_name.strip() else "session"
     return settings
 
 
@@ -163,6 +165,12 @@ def manifests_dir(app_data_dir: Optional[Path] = None) -> Path:
 
 def staging_dir(app_data_dir: Optional[Path] = None) -> Path:
     path = (app_data_dir or default_app_data_dir()) / "staging"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def auth_browser_profile_dir(app_data_dir: Optional[Path] = None) -> Path:
+    path = (app_data_dir or default_app_data_dir()) / "auth_browser_profile"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -237,3 +245,21 @@ def user_password_secret_name(site_url: str, user_login: str) -> str:
 
 def session_token_secret_name(site_url: str) -> str:
     return f"session_token::{site_url.strip().rstrip('/')}"
+
+
+def has_session_token(site_url: str) -> bool:
+    site = (site_url or "").strip().rstrip("/")
+    if not site:
+        return False
+    if "://" not in site:
+        site = "https://" + site
+    return bool(load_secret(session_token_secret_name(site)))
+
+
+def clear_session_token(site_url: str) -> None:
+    site = (site_url or "").strip().rstrip("/")
+    if not site:
+        return
+    if "://" not in site:
+        site = "https://" + site
+    delete_secret(session_token_secret_name(site))

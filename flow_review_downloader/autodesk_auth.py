@@ -1,0 +1,703 @@
+"""Interactive Autodesk ID browser sign-in for Autodesk Flow Production Tracking.
+
+Supports two browser-based flows so users never have to type a Flow login,
+email, password, or Personal Access Token into Settings:
+
+1. Flow App Session Launcher (preferred, zero external dependencies):
+   - POST <site>/internal_api/app_session_request
+   - Opens the returned approval URL in the user's default system browser
+     (which redirects through Autodesk ID / studio SSO if needed).
+   - Polls PUT <site>/internal_api/app_session_request/<id> until approved
+     and receives a one-time sessionToken + userLogin.
+
+2. Chromium / Edge App-Window fallback (for sites where the App Session
+   Launcher is disabled):
+   - Launches Microsoft Edge or Google Chrome in --app=<site>/auth/renew
+     mode with an isolated app-only profile and loopback-only DevTools port.
+   - Waits until navigation lands on <site>/auth/landing, reads the HttpOnly
+     _session_id cookie via Chrome DevTools Protocol (pure stdlib WebSocket),
+     and immediately closes the login window.
+
+The resulting session_token is used directly with shotgun_api3.Shotgun(site,
+session_token=...) and can be exchanged at /api/v1/auth/access_token
+(grant_type=session_token) to identify the signed-in HumanUser.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import platform
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
+
+import requests
+
+from . import APP_NAME
+from .models import ReviewerInfo
+
+log = logging.getLogger(__name__)
+
+
+class AutodeskAuthError(Exception):
+    """Base error for Autodesk ID interactive sign-in."""
+
+
+class AutodeskAuthCancelled(AutodeskAuthError):
+    """User cancelled or closed the browser sign-in flow."""
+
+
+@dataclass
+class AppSessionPending:
+    site_url: str
+    request_id: str
+    approve_url: str
+
+
+@dataclass
+class AutodeskAuthResult:
+    site_url: str
+    session_token: str
+    user_login: str = ""
+    user_id: Optional[int] = None
+    user_name: str = ""
+    method_used: str = ""  # "app_session_launcher" | "browser_webview"
+
+
+def normalize_site_url(site_url: str) -> str:
+    raw = (site_url or "").strip().rstrip("/")
+    if not raw:
+        raise AutodeskAuthError(
+            "Enter your Flow site URL first (for example https://yourstudio.shotgrid.autodesk.com)."
+        )
+    if "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise AutodeskAuthError(
+            f"Invalid Flow site URL {site_url!r}. "
+            "Use a full URL such as https://yourstudio.shotgrid.autodesk.com."
+        )
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+
+
+def _is_safe_approve_url(approve_url: str, site_url: str) -> bool:
+    parsed = urlparse(approve_url)
+    site_parsed = urlparse(site_url)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    site_host = (site_parsed.hostname or "").lower()
+    if host == site_host:
+        return True
+    allowed_suffixes = (".autodesk.com", ".shotgrid.autodesk.com", ".shotgunstudio.com")
+    return any(host.endswith(suf) for suf in allowed_suffixes)
+
+
+# --- Strategy 1: Flow App Session Launcher -----------------------------------
+
+
+def start_app_session_request(
+    site_url: str,
+    app_name: str = APP_NAME,
+    machine_id: Optional[str] = None,
+    timeout: float = 15.0,
+    session: Optional[requests.Session] = None,
+) -> Optional[AppSessionPending]:
+    """Request a browser-approved session from Flow's App Session Launcher.
+
+    Returns AppSessionPending when the site supports the launcher, or None when
+    the endpoint is unavailable so callers can fall back to /auth/renew.
+    """
+    site = normalize_site_url(site_url)
+    endpoint = f"{site}/internal_api/app_session_request"
+    client = session or requests
+    try:
+        resp = client.post(
+            endpoint,
+            data={
+                "appName": app_name,
+                "machineId": machine_id or platform.node() or "workstation",
+            },
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise AutodeskAuthError(f"Could not reach {site}: {exc}") from exc
+
+    if resp.status_code in (403, 404, 405, 501):
+        return None
+    if resp.status_code != 200:
+        return None
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+
+    sid = str(payload.get("sessionRequestId") or "").strip()
+    url = str(payload.get("url") or "").strip()
+    if not sid or not url:
+        return None
+    if not _is_safe_approve_url(url, site):
+        raise AutodeskAuthError(
+            f"Refusing to open unexpected authentication URL returned by server: {url}"
+        )
+    return AppSessionPending(site_url=site, request_id=sid, approve_url=url)
+
+
+def poll_app_session_request(
+    pending: AppSessionPending,
+    cancel_event: Optional[threading.Event] = None,
+    poll_interval: float = 1.5,
+    max_wait_seconds: float = 315.0,
+    request_timeout: float = 15.0,
+    session: Optional[requests.Session] = None,
+) -> AutodeskAuthResult:
+    """Poll PUT /internal_api/app_session_request/<id> until approved."""
+    endpoint = f"{pending.site_url}/internal_api/app_session_request/{pending.request_id}"
+    client = session or requests
+    deadline = time.monotonic() + max_wait_seconds
+
+    while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            raise AutodeskAuthCancelled("Autodesk ID sign-in was cancelled.")
+
+        try:
+            resp = client.put(
+                endpoint,
+                headers={"Accept": "application/json"},
+                timeout=request_timeout,
+            )
+        except requests.RequestException as exc:
+            log.warning("Transient error polling Flow session approval: %s", exc)
+            _sleep_interruptible(poll_interval, cancel_event)
+            continue
+
+        if resp.status_code == 404:
+            raise AutodeskAuthError(
+                "The sign-in request was denied or timed out in the browser. "
+                "Click 'Sign in with Autodesk ID' to try again."
+            )
+
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            if data.get("approved") and data.get("sessionToken"):
+                return AutodeskAuthResult(
+                    site_url=pending.site_url,
+                    session_token=str(data["sessionToken"]),
+                    user_login=str(data.get("userLogin") or "").strip(),
+                    method_used="app_session_launcher",
+                )
+
+        _sleep_interruptible(poll_interval, cancel_event)
+
+    raise AutodeskAuthError(
+        "Timed out waiting for Autodesk ID approval in your browser. Please try again."
+    )
+
+
+def _sleep_interruptible(seconds: float, cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    cancel_event.wait(timeout=seconds)
+
+
+# --- Strategy 2: Chromium / Edge App-Window (/auth/renew -> /auth/landing) ---
+
+
+def find_chromium_browser() -> Optional[str]:
+    """Find Microsoft Edge or Google Chrome on this machine."""
+    candidates: list[str] = []
+    if sys.platform.startswith("win"):
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates.extend(
+            [
+                str(Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+                str(Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+                str(Path(local) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+                str(Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+                str(Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+                str(Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+            ]
+        )
+        for name in ("msedge", "chrome"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]
+        )
+    else:
+        for name in (
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+
+    for path in candidates:
+        if path and Path(path).is_file():
+            return path
+    return None
+
+
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _recv_exact(sock: socket.socket, n: int, buf: bytearray) -> bytes:
+    while len(buf) < n:
+        chunk = sock.recv(max(4096, n - len(buf)))
+        if not chunk:
+            raise ConnectionError("WebSocket closed unexpectedly")
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _ws_build_client_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    """Build a masked RFC 6455 client frame."""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    mask = os.urandom(4)
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + masked
+
+
+def _ws_read_frame(sock: socket.socket, buf: bytearray) -> tuple[bool, int, bytes]:
+    """Read one RFC 6455 frame and return (fin, opcode, payload)."""
+    b1, b2 = _recv_exact(sock, 2, buf)
+    fin = bool(b1 & 0x80)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _recv_exact(sock, 2, buf))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _recv_exact(sock, 8, buf))[0]
+    mask = _recv_exact(sock, 4, buf) if masked else b""
+    data = _recv_exact(sock, length, buf) if length else b""
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return fin, opcode, data
+
+
+def _cdp_call(
+    ws_url: str,
+    method: str,
+    params: Optional[dict[str, Any]] = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Send one Chrome DevTools Protocol command over loopback WebSocket."""
+    parsed = urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise AutodeskAuthError(f"Refusing non-loopback CDP WebSocket host: {host}")
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected_accept = base64.b64encode(
+        hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+        ).digest()
+    ).decode("ascii")
+
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+
+        raw_headers = bytearray()
+        while b"\r\n\r\n" not in raw_headers:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("CDP WebSocket handshake closed")
+            raw_headers.extend(chunk)
+        header_end = raw_headers.index(b"\r\n\r\n") + 4
+        header_text = raw_headers[:header_end].decode("iso-8859-1", errors="replace")
+        if "101" not in header_text.splitlines()[0] or expected_accept not in header_text:
+            raise ConnectionError(f"Unexpected CDP handshake response: {header_text.splitlines()[0]}")
+
+        recv_buf = bytearray(raw_headers[header_end:])
+        cmd_id = 1
+        body = json.dumps({"id": cmd_id, "method": method, "params": params or {}}).encode("utf-8")
+        sock.sendall(_ws_build_client_frame(body, opcode=0x1))
+
+        deadline = time.monotonic() + timeout
+        fragments = bytearray()
+        while time.monotonic() < deadline:
+            fin, opcode, payload = _ws_read_frame(sock, recv_buf)
+            if opcode == 0x9:  # ping -> pong
+                sock.sendall(_ws_build_client_frame(payload, opcode=0xA))
+                continue
+            if opcode == 0x8:  # close
+                break
+            if opcode in (0x1, 0x2, 0x0):
+                fragments.extend(payload)
+                if fin:
+                    msg = json.loads(fragments.decode("utf-8"))
+                    fragments.clear()
+                    if msg.get("id") == cmd_id:
+                        if "error" in msg:
+                            raise AutodeskAuthError(f"CDP error: {msg['error']}")
+                        return msg.get("result") or {}
+        raise AutodeskAuthError(f"Timed out waiting for CDP response to {method}")
+
+
+def _extract_session_cookie(cookies: list[dict[str, Any]], site_host: str) -> Optional[str]:
+    target_host = site_host.lower()
+    best: Optional[str] = None
+    for c in cookies:
+        if c.get("name") != "_session_id":
+            continue
+        val = str(c.get("value") or "").strip()
+        if not val:
+            continue
+        domain = str(c.get("domain") or "").lstrip(".").lower()
+        if domain == target_host:
+            return val
+        if not domain or target_host.endswith("." + domain) or domain.endswith("." + target_host):
+            best = val
+    return best
+
+
+def sign_in_via_browser_window(
+    site_url: str,
+    profile_dir: Path,
+    cancel_event: Optional[threading.Event] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+    max_wait_seconds: float = 300.0,
+) -> AutodeskAuthResult:
+    """Open Edge/Chrome to <site>/auth/renew and read _session_id at /auth/landing."""
+    site = normalize_site_url(site_url)
+    site_host = (urlparse(site).hostname or "").lower()
+    browser = find_chromium_browser()
+    if not browser:
+        raise AutodeskAuthError(
+            "Could not find Microsoft Edge or Google Chrome to open the Autodesk ID login window."
+        )
+
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    port = _pick_free_loopback_port()
+    renew_url = f"{site}/auth/renew"
+    cmd = [
+        browser,
+        f"--app={renew_url}",
+        f"--user-data-dir={str(profile_dir)}",
+        f"--remote-debugging-port={port}",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-allow-origins=*",
+        "--window-size=540,760",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if on_status:
+        on_status("Opening Autodesk ID login window…")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Wait for DevTools HTTP endpoint on loopback
+        cdp_base = f"http://127.0.0.1:{port}"
+        ready = False
+        start_deadline = time.monotonic() + 12.0
+        while time.monotonic() < start_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AutodeskAuthCancelled("Autodesk ID sign-in was cancelled.")
+            if proc.poll() is not None:
+                break
+            try:
+                r = requests.get(f"{cdp_base}/json/list", timeout=1.0)
+                if r.status_code == 200:
+                    ready = True
+                    break
+            except requests.RequestException:
+                pass
+            _sleep_interruptible(0.25, cancel_event)
+
+        if not ready:
+            raise AutodeskAuthError(
+                "The Autodesk ID browser window could not connect back to the app "
+                "(Edge/Chrome remote debugging may be disabled by workstation policy)."
+            )
+
+        if on_status:
+            on_status("Complete Autodesk ID sign-in in the popup window…")
+
+        deadline = time.monotonic() + max_wait_seconds
+        saw_page = False
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AutodeskAuthCancelled("Autodesk ID sign-in was cancelled.")
+            if proc.poll() is not None:
+                raise AutodeskAuthCancelled(
+                    "Autodesk ID login window was closed before sign-in finished."
+                )
+
+            try:
+                targets = requests.get(f"{cdp_base}/json/list", timeout=2.0).json()
+            except Exception:
+                if proc.poll() is not None:
+                    raise AutodeskAuthCancelled(
+                        "Autodesk ID login window was closed before sign-in finished."
+                    )
+                _sleep_interruptible(0.4, cancel_event)
+                continue
+
+            pages = [t for t in targets if t.get("type") == "page"]
+            if pages:
+                saw_page = True
+            elif saw_page:
+                raise AutodeskAuthCancelled(
+                    "Autodesk ID login window was closed before sign-in finished."
+                )
+
+            for page in pages:
+                page_url = str(page.get("url") or "")
+                parsed = urlparse(page_url)
+                if (parsed.hostname or "").lower() == site_host and parsed.path.startswith(
+                    "/auth/landing"
+                ):
+                    ws_url = str(page.get("webSocketDebuggerUrl") or "")
+                    token = _read_session_cookie_via_cdp(cdp_base, ws_url, site, site_host)
+                    if token:
+                        return AutodeskAuthResult(
+                            site_url=site,
+                            session_token=token,
+                            method_used="browser_webview",
+                        )
+
+            _sleep_interruptible(0.4, cancel_event)
+
+        raise AutodeskAuthError("Timed out waiting for Autodesk ID sign-in to complete.")
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except Exception:
+            pass
+
+
+def _read_session_cookie_via_cdp(
+    cdp_base: str, page_ws_url: str, site: str, site_host: str
+) -> Optional[str]:
+    # Prefer page Network.getCookies, fallback to browser Storage.getCookies.
+    if page_ws_url:
+        try:
+            res = _cdp_call(
+                page_ws_url,
+                "Network.getCookies",
+                {"urls": [site, f"{site}/auth/landing"]},
+            )
+            token = _extract_session_cookie(res.get("cookies") or [], site_host)
+            if token:
+                return token
+        except Exception as exc:
+            log.debug("Network.getCookies failed, trying Storage.getCookies: %s", exc)
+    try:
+        ver = requests.get(f"{cdp_base}/json/version", timeout=2.0).json()
+        browser_ws = str(ver.get("webSocketDebuggerUrl") or "")
+        if browser_ws:
+            res = _cdp_call(browser_ws, "Storage.getCookies", {})
+            return _extract_session_cookie(res.get("cookies") or [], site_host)
+    except Exception as exc:
+        log.debug("Storage.getCookies failed: %s", exc)
+    return None
+
+
+# --- Identity resolution from session_token ----------------------------------
+
+
+def decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
+    """Decode the middle JSON payload segment of a JWT without logging it."""
+    parts = (token or "").split(".")
+    if len(parts) != 3:
+        return {}
+    seg = parts[1]
+    pad = "=" * (-len(seg) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(seg + pad)
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_user_id_from_session_token(
+    site_url: str,
+    session_token: str,
+    timeout: float = 15.0,
+    session: Optional[requests.Session] = None,
+) -> Optional[int]:
+    """Exchange a Flow session_token at /api/v1/auth/access_token and read user.id."""
+    if not site_url or not session_token:
+        return None
+    site = normalize_site_url(site_url)
+    client = session or requests
+    try:
+        resp = client.post(
+            f"{site}/api/v1/auth/access_token",
+            data={"grant_type": "session_token", "session_token": session_token},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        access_token = str(resp.json().get("access_token") or "")
+        claims = decode_jwt_payload_unverified(access_token)
+        user_claim = claims.get("user")
+        if isinstance(user_claim, dict) and user_claim.get("type") == "HumanUser":
+            uid = user_claim.get("id")
+            if isinstance(uid, int):
+                return uid
+            if isinstance(uid, str) and uid.isdigit():
+                return int(uid)
+    except Exception as exc:
+        log.debug("Could not resolve HumanUser id via REST access_token: %s", exc)
+    return None
+
+
+def resolve_session_reviewer(
+    site_url: str,
+    session_token: str,
+    sg: Any,
+    hint_login: str = "",
+) -> Optional[ReviewerInfo]:
+    """Look up the signed-in HumanUser for a session_token."""
+    login = (hint_login or "").strip()
+    if login and sg is not None:
+        try:
+            row = sg.find_one(
+                "HumanUser",
+                {
+                    "filter_operator": "or",
+                    "filters": [
+                        ["login", "is", login],
+                        ["email", "is", login],
+                    ],
+                },
+                ["id", "name", "login"],
+            )
+            if row:
+                return ReviewerInfo(
+                    id=row["id"], name=row.get("name") or "", login=row.get("login")
+                )
+        except Exception as exc:
+            log.debug("HumanUser lookup by hint_login failed: %s", exc)
+
+    uid = resolve_user_id_from_session_token(site_url, session_token)
+    if uid is not None and sg is not None:
+        try:
+            row = sg.find_one(
+                "HumanUser",
+                [["id", "is", uid]],
+                ["id", "name", "login"],
+            )
+            if row:
+                return ReviewerInfo(
+                    id=row["id"], name=row.get("name") or "", login=row.get("login")
+                )
+        except Exception as exc:
+            log.debug("HumanUser lookup by JWT user id failed: %s", exc)
+
+    return None
+
+
+# --- High-level orchestrator -------------------------------------------------
+
+
+def sign_in_with_autodesk_id(
+    site_url: str,
+    profile_dir: Path,
+    cancel_event: Optional[threading.Event] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+    on_approve_url: Optional[Callable[[str], None]] = None,
+    open_browser: Callable[[str], Any] = lambda url: webbrowser.open(url, new=2),
+) -> AutodeskAuthResult:
+    """Summon Autodesk ID login for a Flow site and return a valid session_token."""
+    site = normalize_site_url(site_url)
+    if on_status:
+        on_status(f"Contacting {urlparse(site).hostname}…")
+
+    pending = start_app_session_request(site)
+    if pending is not None:
+        if on_approve_url:
+            on_approve_url(pending.approve_url)
+        if on_status:
+            on_status(
+                "Opened your browser — sign in with your Autodesk ID and click Approve…"
+            )
+        try:
+            open_browser(pending.approve_url)
+        except Exception as exc:
+            log.warning("webbrowser.open failed: %s", exc)
+        return poll_app_session_request(pending, cancel_event=cancel_event)
+
+    # Site does not enable App Session Launcher; fall back to Edge/Chrome /auth/renew.
+    return sign_in_via_browser_window(
+        site,
+        profile_dir=profile_dir,
+        cancel_event=cancel_event,
+        on_status=on_status,
+    )

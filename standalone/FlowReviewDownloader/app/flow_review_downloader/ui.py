@@ -4,25 +4,34 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import date, datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
-
 from urllib.parse import urlparse
 
 from . import APP_NAME, __version__
 from .archive_service import ArchiveLimits, eligible_payload_members, list_zip_members
+from .autodesk_auth import (
+    AutodeskAuthCancelled,
+    AutodeskAuthError,
+    AutodeskAuthResult,
+    normalize_site_url,
+    sign_in_with_autodesk_id,
+)
 from .download_manager import DownloadManager, ProgressCallback
 from .filters import FilterConfig
 from .flow_client import (
     FlowAuthError,
     FlowError,
     FlowReviewerRequiredError,
+    FlowSessionExpiredError,
     LiveFlowClient,
     create_client,
     launch_flow_create,
@@ -39,12 +48,14 @@ from .paths import format_review_date, resolve_review_destination
 from .review_query import ReviewQueryService
 from .settings import (
     AppSettings,
+    auth_browser_profile_dir,
+    clear_session_token,
+    has_session_token,
     load_settings,
     save_settings,
     script_api_key_secret_name,
     session_token_secret_name,
     store_secret,
-    user_password_secret_name,
 )
 
 log = logging.getLogger(__name__)
@@ -121,6 +132,13 @@ class AppController:
         self.mode_label = ttk.Label(top, textvariable=self.demo_var, foreground="#a60")
         self.mode_label.pack(side=tk.RIGHT)
 
+        self.sign_in_btn = ttk.Button(
+            top,
+            text="Sign in with Autodesk ID…",
+            command=self._sign_in_autodesk,
+        )
+        # Shown dynamically in Live mode when session is missing or expired.
+
         body = ttk.Frame(self.root)
         body.pack(fill=tk.BOTH, expand=True, **pad)
         body.columnconfigure(1, weight=1)
@@ -166,19 +184,39 @@ class AppController:
 
         ttk.Label(self.root, textvariable=self.status_var).pack(fill=tk.X, padx=8, pady=4)
 
-    def _refresh_mode_badge(self) -> None:
+    def _refresh_mode_badge(self, session_needs_signin: bool = False) -> None:
         if self.settings.demo_mode:
             self.demo_var.set("DEMO MODE (sample data)")
             self.mode_label.configure(foreground="#a60")
+            self.sign_in_btn.pack_forget()
             return
         site = (self.settings.site_url or "").strip()
         if not site:
             self.demo_var.set("LIVE (not configured — open Settings)")
             self.mode_label.configure(foreground="#b00")
+            self.sign_in_btn.pack_forget()
             return
         host = urlparse(site if "://" in site else "https://" + site).hostname or site
-        self.demo_var.set(f"LIVE — {host}")
-        self.mode_label.configure(foreground="#060")
+        method = (self.settings.auth_method or "session").strip().lower()
+        needs_btn = False
+        if method == "session":
+            if session_needs_signin or not has_session_token(site):
+                self.demo_var.set(f"LIVE — {host} (not signed in)")
+                self.mode_label.configure(foreground="#b00")
+                needs_btn = True
+            else:
+                who = self.settings.signed_in_user_name or self.settings.user_login
+                suffix = f" ({who})" if who else ""
+                self.demo_var.set(f"LIVE — {host}{suffix}")
+                self.mode_label.configure(foreground="#060")
+        else:
+            self.demo_var.set(f"LIVE — {host}")
+            self.mode_label.configure(foreground="#060")
+
+        if needs_btn:
+            self.sign_in_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        else:
+            self.sign_in_btn.pack_forget()
 
     def _startup(self) -> None:
         self._refresh_mode_badge()
@@ -189,7 +227,7 @@ class AppController:
             self.reviewer = None
             self.project_var.set("(configure Flow in Settings)")
             self.reviewer_var.set("(configure Flow in Settings)")
-            self.status_var.set("Live mode: open Settings to enter your Flow URL and credentials")
+            self.status_var.set("Live mode: open Settings to enter your Flow URL and sign in with Autodesk ID")
             self._refresh_dest_preview()
             return
 
@@ -198,11 +236,18 @@ class AppController:
             self.reviewer = self.client.connect()
             self._set_reviewer_label(self.reviewer)
             connected = True
+            self._refresh_mode_badge(session_needs_signin=False)
         except FlowReviewerRequiredError as exc:
             self.reviewer = None
             self.reviewer_var.set("(click Reviewer… to select)")
             self.status_var.set(str(exc))
             connected = True
+            self._refresh_mode_badge(session_needs_signin=False)
+        except FlowSessionExpiredError as exc:
+            self.reviewer = None
+            self.reviewer_var.set("(click Sign in with Autodesk ID…)")
+            self.status_var.set(str(exc))
+            self._refresh_mode_badge(session_needs_signin=True)
         except Exception as exc:
             self.reviewer = None
             self.reviewer_var.set("(not connected — check Settings)")
@@ -234,6 +279,85 @@ class AppController:
             self._browse_destination(required=True)
 
         self._refresh_dest_preview()
+
+    def _sign_in_autodesk(self) -> bool:
+        """Summon Autodesk ID browser sign-in for the configured Flow site."""
+        site = (self.settings.site_url or "").strip()
+        if not site:
+            messagebox.showinfo(
+                APP_NAME,
+                "Enter your Flow site URL in Settings first, then click 'Sign in with Autodesk ID'.",
+            )
+            self._open_settings()
+            return False
+
+        dlg = AutodeskSignInDialog(
+            self.root,
+            site_url=site,
+            app_data_dir=self.app_data_dir,
+        )
+        self.root.wait_window(dlg)
+        if not dlg.auth_result:
+            return False
+
+        auth_res = dlg.auth_result
+        matched_user = dlg.matched_reviewer
+        was_demo = self.settings.demo_mode
+        self.settings.demo_mode = False
+        self.settings.site_url = auth_res.site_url
+        self.settings.auth_method = "session"
+        if auth_res.user_login:
+            self.settings.user_login = auth_res.user_login
+        if matched_user:
+            self.settings.signed_in_user_name = matched_user.name or auth_res.user_login
+            if matched_user.login:
+                self.settings.user_login = matched_user.login
+        else:
+            self.settings.signed_in_user_name = auth_res.user_login
+
+        if was_demo:
+            self.project = None
+            self.reviewer = None
+            self.preview = None
+            self.settings.project_id = None
+            self.settings.project_name = ""
+            if self.settings.reviewer_id in (42, 43, 44):
+                self.settings.reviewer_id = None
+                self.settings.reviewer_name = ""
+
+        if matched_user and not self.settings.reviewer_id:
+            self.settings.reviewer_id = matched_user.id
+            self.settings.reviewer_name = matched_user.name
+
+        save_settings(self.settings, self.app_data_dir)
+        self.client = create_client(self.settings)
+        self._refresh_mode_badge(session_needs_signin=False)
+
+        try:
+            self.reviewer = self.client.connect()
+            self._set_reviewer_label(self.reviewer)
+        except FlowReviewerRequiredError:
+            self.reviewer = None
+            self.reviewer_var.set("(click Reviewer… to select)")
+        except Exception as exc:
+            self.status_var.set(f"Signed in, but connection check failed: {exc}")
+            return False
+
+        if self.settings.project_id:
+            try:
+                self.project = self.client.get_project(self.settings.project_id)
+            except Exception:
+                self.project = None
+        if self.project:
+            self.project_var.set(f"{self.project.name} (id {self.project.id})")
+        else:
+            self.project_var.set("(click Project… to select)")
+
+        who = self.settings.signed_in_user_name or (self.reviewer.name if self.reviewer else "")
+        self.status_var.set(
+            f"Signed in with Autodesk ID{f' as {who}' if who else ''}"
+        )
+        return True
 
     def _set_reviewer_label(self, reviewer: Optional[ReviewerInfo]) -> None:
         if not reviewer:
@@ -289,11 +413,27 @@ class AppController:
             return
         try:
             projects = self.client.list_projects()
+        except FlowSessionExpiredError as exc:
+            self._refresh_mode_badge(session_needs_signin=True)
+            if not self.settings.demo_mode and (self.settings.site_url or "").strip():
+                if messagebox.askyesno(
+                    APP_NAME,
+                    f"{exc}\n\nSign in with Autodesk ID now?",
+                ):
+                    if self._sign_in_autodesk():
+                        self._on_project()
+                return
+            if messagebox.askyesno(
+                APP_NAME,
+                f"{exc}\n\nOpen Settings to configure your Flow site and sign in?",
+            ):
+                self._open_settings()
+            return
         except FlowAuthError as exc:
             if not self.settings.demo_mode and messagebox.askyesno(
                 APP_NAME,
                 f"Could not connect to Flow to list projects:\n{exc}\n\n"
-                "Open Settings to configure your Flow site and credentials?",
+                "Open Settings to configure your Flow site and sign in?",
             ):
                 self._open_settings()
             else:
@@ -307,7 +447,7 @@ class AppController:
                 APP_NAME,
                 "No projects were returned for this account.\n"
                 "In DEMO MODE only sample projects appear. Turn off Demo mode in Settings "
-                "and connect to your Flow site for studio projects.",
+                "and sign in with Autodesk ID for studio projects.",
             )
             return
         picker = ProjectPicker(
@@ -338,11 +478,27 @@ class AppController:
             return
         try:
             reviewers = self.client.list_reviewers()
+        except FlowSessionExpiredError as exc:
+            self._refresh_mode_badge(session_needs_signin=True)
+            if not self.settings.demo_mode and (self.settings.site_url or "").strip():
+                if messagebox.askyesno(
+                    APP_NAME,
+                    f"{exc}\n\nSign in with Autodesk ID now?",
+                ):
+                    if self._sign_in_autodesk():
+                        self._on_reviewer()
+                return
+            if messagebox.askyesno(
+                APP_NAME,
+                f"{exc}\n\nOpen Settings to configure your Flow site and sign in?",
+            ):
+                self._open_settings()
+            return
         except FlowAuthError as exc:
             if not self.settings.demo_mode and messagebox.askyesno(
                 APP_NAME,
                 f"Could not connect to Flow to list reviewers:\n{exc}\n\n"
-                "Open Settings to configure your Flow site and credentials?",
+                "Open Settings to configure your Flow site and sign in?",
             ):
                 self._open_settings()
             else:
@@ -375,7 +531,12 @@ class AppController:
 
     def _open_settings(self, first_run: bool = False) -> None:
         was_demo = self.settings.demo_mode
-        dlg = SettingsDialog(self.root, self.settings, first_run=first_run)
+        dlg = SettingsDialog(
+            self.root,
+            self.settings,
+            first_run=first_run,
+            app_data_dir=self.app_data_dir,
+        )
         self.root.wait_window(dlg)
         if not dlg.result:
             return
@@ -390,7 +551,6 @@ class AppController:
             self.settings.project_id = None
             self.settings.project_name = ""
             if was_demo and not self.settings.demo_mode:
-                # Only clear demo reviewer id (42/43/44) if user didn't explicitly type a new live id.
                 if self.settings.reviewer_id in (42, 43, 44):
                     self.settings.reviewer_id = None
                     self.settings.reviewer_name = ""
@@ -415,6 +575,7 @@ class AppController:
                 self.settings.reviewer_name = self.reviewer.name
                 save_settings(self.settings, self.app_data_dir)
             connected = True
+            self._refresh_mode_badge(session_needs_signin=False)
             self.status_var.set(
                 "DEMO MODE active" if self.settings.demo_mode else "Connected to live Flow"
             )
@@ -423,6 +584,20 @@ class AppController:
             self.reviewer_var.set("(click Reviewer… to select)")
             self.status_var.set(str(exc))
             connected = True
+            self._refresh_mode_badge(session_needs_signin=False)
+        except FlowSessionExpiredError as exc:
+            self.reviewer = None
+            self.reviewer_var.set("(click Sign in with Autodesk ID…)")
+            self.project = None
+            self.project_var.set("(not connected)")
+            self._refresh_mode_badge(session_needs_signin=True)
+            self.status_var.set(str(exc))
+            if messagebox.askyesno(
+                APP_NAME,
+                f"Settings saved, but you are not signed in yet.\n\nSign in with Autodesk ID now?",
+            ):
+                self._sign_in_autodesk()
+            return
         except Exception as exc:
             self.reviewer = None
             self.reviewer_var.set("(not connected — check Settings)")
@@ -450,11 +625,18 @@ class AppController:
             else:
                 self.project_var.set("(click Project… to select)")
             if switched_mode and not self.settings.demo_mode:
-                messagebox.showinfo(
-                    APP_NAME,
-                    "Connected to live Flow!\n\n"
-                    "Now click 'Project…' and 'Reviewer…' to select your Flow project and user.",
-                )
+                if self.reviewer:
+                    messagebox.showinfo(
+                        APP_NAME,
+                        f"Connected to live Flow as {self.reviewer.name}!\n\n"
+                        "Now click 'Project…' to choose your Flow project.",
+                    )
+                else:
+                    messagebox.showinfo(
+                        APP_NAME,
+                        "Connected to live Flow!\n\n"
+                        "Now click 'Project…' and 'Reviewer…' to select your Flow project and user.",
+                    )
 
     def _run_diagnostics(self) -> None:
         try:
@@ -490,6 +672,17 @@ class AppController:
             except FlowReviewerRequiredError:
                 messagebox.showwarning(APP_NAME, "Select a reviewer first.")
                 self._on_reviewer()
+                return
+            except FlowSessionExpiredError as exc:
+                self._refresh_mode_badge(session_needs_signin=True)
+                if not self.settings.demo_mode and (self.settings.site_url or "").strip():
+                    if messagebox.askyesno(
+                        APP_NAME, f"{exc}\n\nSign in with Autodesk ID now?"
+                    ):
+                        if self._sign_in_autodesk():
+                            self._on_start()
+                    return
+                messagebox.showerror(APP_NAME, f"Authentication failed:\n{exc}")
                 return
             except Exception as exc:
                 messagebox.showerror(APP_NAME, f"Authentication failed:\n{exc}")
@@ -699,17 +892,197 @@ class ReviewerPicker(tk.Toplevel):
         self.destroy()
 
 
+class AutodeskSignInDialog(tk.Toplevel):
+    """Modal dialog that summons Autodesk ID browser login and captures a Flow session."""
+
+    def __init__(
+        self,
+        master,
+        site_url: str,
+        app_data_dir: Optional[Path] = None,
+    ) -> None:
+        super().__init__(master)
+        self.title("Sign in with Autodesk ID")
+        self.auth_result: Optional[AutodeskAuthResult] = None
+        self.matched_reviewer: Optional[ReviewerInfo] = None
+        self._cancel = threading.Event()
+        self._approve_url: Optional[str] = None
+        self._site_url = site_url
+        self._app_data_dir = app_data_dir
+        self._closed = False
+
+        apply_window_icon(self)
+        self.geometry("460x210")
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+        body = ttk.Frame(self)
+        body.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
+
+        host = urlparse(
+            site_url if "://" in site_url else "https://" + site_url
+        ).hostname or site_url
+        ttk.Label(
+            body,
+            text=f"Flow site: {host}",
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(anchor=tk.W)
+
+        self.status_var = tk.StringVar(value="Starting Autodesk ID sign-in…")
+        ttk.Label(body, textvariable=self.status_var, wraplength=420).pack(
+            anchor=tk.W, pady=(8, 8)
+        )
+
+        self.pb = ttk.Progressbar(body, mode="indeterminate")
+        self.pb.pack(fill=tk.X, pady=(0, 10))
+        self.pb.start(12)
+
+        btns = ttk.Frame(body)
+        btns.pack(fill=tk.X, side=tk.BOTTOM)
+        self.reopen_btn = ttk.Button(
+            btns,
+            text="Open Browser Again",
+            command=self._reopen_browser,
+            state=tk.DISABLED,
+        )
+        self.reopen_btn.pack(side=tk.LEFT)
+        ttk.Button(btns, text="Cancel", command=self._on_cancel).pack(side=tk.RIGHT)
+
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def _safe_after(self, fn: Callable[[], None]) -> None:
+        if self._closed:
+            return
+        try:
+            self.after(0, fn)
+        except tk.TclError:
+            pass
+
+    def _reopen_browser(self) -> None:
+        if self._approve_url:
+            try:
+                webbrowser.open(self._approve_url, new=2)
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, f"Could not open browser:\n{exc}", parent=self)
+
+    def _on_cancel(self) -> None:
+        self._cancel.set()
+        self._closed = True
+        try:
+            self.pb.stop()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+    def _worker(self) -> None:
+        def on_status(msg: str) -> None:
+            self._safe_after(lambda: self.status_var.set(msg))
+
+        def on_url(url: str) -> None:
+            def _enable() -> None:
+                self._approve_url = url
+                self.reopen_btn.configure(state=tk.NORMAL)
+
+            self._safe_after(_enable)
+
+        try:
+            site = normalize_site_url(self._site_url)
+            profile = auth_browser_profile_dir(self._app_data_dir)
+            result = sign_in_with_autodesk_id(
+                site,
+                profile_dir=profile,
+                cancel_event=self._cancel,
+                on_status=on_status,
+                on_approve_url=on_url,
+            )
+            on_status("Verifying Autodesk Flow session…")
+
+            verify_settings = AppSettings(
+                demo_mode=False,
+                site_url=result.site_url,
+                auth_method="session",
+                user_login=result.user_login,
+            )
+            client = LiveFlowClient(verify_settings, secret_override=result.session_token)
+            client._connect_transport()
+            matched = client.resolve_authenticated_user()
+            if matched:
+                result.user_id = matched.id
+                result.user_name = matched.name
+                if matched.login and not result.user_login:
+                    result.user_login = matched.login
+
+            store_secret(
+                session_token_secret_name(result.site_url),
+                result.session_token,
+            )
+            self._safe_after(lambda: self._finish_ok(result, matched))
+        except AutodeskAuthCancelled:
+            self._safe_after(self._finish_cancelled)
+        except Exception as exc:
+            err_text = str(exc)
+            self._safe_after(lambda: self._finish_error(err_text))
+
+    def _finish_ok(
+        self, result: AutodeskAuthResult, matched: Optional[ReviewerInfo]
+    ) -> None:
+        if self._closed:
+            return
+        self.auth_result = result
+        self.matched_reviewer = matched
+        self._closed = True
+        try:
+            self.pb.stop()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+    def _finish_cancelled(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.pb.stop()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+    def _finish_error(self, err_text: str) -> None:
+        if self._closed:
+            return
+        try:
+            self.pb.stop()
+        except tk.TclError:
+            pass
+        messagebox.showerror("Autodesk ID Sign-In Failed", err_text, parent=self)
+        self._closed = True
+        self.destroy()
+
+
 class SettingsDialog(tk.Toplevel):
-    def __init__(self, master, settings: AppSettings, first_run: bool = False) -> None:
+    def __init__(
+        self,
+        master,
+        settings: AppSettings,
+        first_run: bool = False,
+        app_data_dir: Optional[Path] = None,
+    ) -> None:
         super().__init__(master)
         self.title("Settings" + (" — first run" if first_run else ""))
         self.result: Optional[AppSettings] = None
+        self._app_data_dir = app_data_dir
         apply_window_icon(self)
-        self.geometry("620x590")
+        self.geometry("640x610")
         self.transient(master)
         self.grab_set()
 
-        self._settings = settings
+        from dataclasses import replace
+
+        self._settings = replace(settings)
+        self._settings.queue = replace(settings.queue)
+
         frm = ttk.Frame(self)
         frm.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
         frm.columnconfigure(1, weight=1)
@@ -726,96 +1099,154 @@ class SettingsDialog(tk.Toplevel):
         self.site_var = tk.StringVar(value=settings.site_url)
         self.site_entry = ttk.Entry(frm, textvariable=self.site_var, width=48)
         self.site_entry.grid(row=1, column=1, columnspan=2, sticky=tk.EW, pady=2)
+        self.site_var.trace_add("write", lambda *_: self._refresh_session_status())
 
-        ttk.Label(frm, text="Auth method:").grid(row=2, column=0, sticky=tk.W, pady=2)
-        initial_auth = (settings.auth_method or "script").strip().lower()
-        if initial_auth not in ("script", "user", "session"):
-            initial_auth = "script"
+        # --- Authentication section ---
+        auth_box = ttk.LabelFrame(frm, text="Authentication")
+        auth_box.grid(row=2, column=0, columnspan=3, sticky=tk.EW, pady=(6, 6))
+        auth_box.columnconfigure(1, weight=1)
+
+        initial_auth = (settings.auth_method or "session").strip().lower()
+        if initial_auth != "script":
+            initial_auth = "session"
         self.auth_var = tk.StringVar(value=initial_auth)
-        self.auth_combo = ttk.Combobox(
-            frm,
-            textvariable=self.auth_var,
-            values=["script", "user", "session"],
-            state="readonly",
-            width=16,
-        )
-        self.auth_combo.grid(row=2, column=1, sticky=tk.W, pady=2)
-        self.auth_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_auth_ui())
 
-        self.auth_hint_var = tk.StringVar(value="")
-        ttk.Label(frm, textvariable=self.auth_hint_var, foreground="#555", wraplength=440).grid(
-            row=3, column=1, columnspan=2, sticky=tk.W, pady=(0, 4)
+        radio_row = ttk.Frame(auth_box)
+        radio_row.grid(row=0, column=0, columnspan=3, sticky=tk.W, padx=8, pady=(6, 4))
+        self.radio_autodesk = ttk.Radiobutton(
+            radio_row,
+            text="Autodesk ID (Recommended — browser sign-in)",
+            variable=self.auth_var,
+            value="session",
+            command=self._sync_auth_ui,
+        )
+        self.radio_autodesk.pack(side=tk.LEFT, padx=(0, 14))
+        self.radio_script = ttk.Radiobutton(
+            radio_row,
+            text="Script API Key (Admin)",
+            variable=self.auth_var,
+            value="script",
+            command=self._sync_auth_ui,
+        )
+        self.radio_script.pack(side=tk.LEFT)
+
+        # Autodesk ID panel (no manual login/email/password inputs!)
+        self.autodesk_frame = ttk.Frame(auth_box)
+        self.autodesk_frame.grid(row=1, column=0, columnspan=3, sticky=tk.EW, padx=8, pady=(2, 8))
+        self.session_status_var = tk.StringVar(value="")
+        self.session_status_label = ttk.Label(
+            self.autodesk_frame, textvariable=self.session_status_var
+        )
+        self.session_status_label.pack(anchor=tk.W, pady=(0, 6))
+
+        adsk_btns = ttk.Frame(self.autodesk_frame)
+        adsk_btns.pack(fill=tk.X)
+        self.signin_btn = ttk.Button(
+            adsk_btns,
+            text="Sign in with Autodesk ID…",
+            command=self._on_sign_in_autodesk,
+        )
+        self.signin_btn.pack(side=tk.LEFT)
+        self.signout_btn = ttk.Button(
+            adsk_btns,
+            text="Sign Out",
+            command=self._on_sign_out_autodesk,
+        )
+        self.signout_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Label(
+            self.autodesk_frame,
+            text=(
+                "Opens Autodesk ID in your browser to authenticate a session — "
+                "no login, email, or Personal Access Token needed here."
+            ),
+            foreground="#555",
+            wraplength=560,
+        ).pack(anchor=tk.W, pady=(6, 0))
+
+        # Script API Key panel (admin / headless only)
+        self.script_frame = ttk.Frame(auth_box)
+        self.script_frame.grid(row=1, column=0, columnspan=3, sticky=tk.EW, padx=8, pady=(2, 8))
+        self.script_frame.columnconfigure(1, weight=1)
+        ttk.Label(self.script_frame, text="Script name:").grid(
+            row=0, column=0, sticky=tk.W, pady=2
+        )
+        self.script_name_var = tk.StringVar(value=settings.script_name)
+        self.script_name_entry = ttk.Entry(
+            self.script_frame, textvariable=self.script_name_var, width=30
+        )
+        self.script_name_entry.grid(row=0, column=1, sticky=tk.EW, padx=(6, 0), pady=2)
+
+        ttk.Label(self.script_frame, text="Script API key:").grid(
+            row=1, column=0, sticky=tk.W, pady=2
+        )
+        self.script_key_var = tk.StringVar(value="")
+        self.script_key_entry = ttk.Entry(
+            self.script_frame, textvariable=self.script_key_var, show="*", width=30
+        )
+        self.script_key_entry.grid(row=1, column=1, sticky=tk.EW, padx=(6, 0), pady=2)
+        ttk.Label(self.script_frame, text="(stored in OS keyring, blank to keep)").grid(
+            row=1, column=2, sticky=tk.W, padx=(6, 0)
         )
 
-        self.ident_label_var = tk.StringVar(value="Script name:")
-        ttk.Label(frm, textvariable=self.ident_label_var).grid(row=4, column=0, sticky=tk.W, pady=2)
-        initial_ident = (
-            settings.user_login if initial_auth == "user" else settings.script_name
-        )
-        self.ident_var = tk.StringVar(value=initial_ident)
-        self.ident_entry = ttk.Entry(frm, textvariable=self.ident_var, width=32)
-        self.ident_entry.grid(row=4, column=1, sticky=tk.EW, pady=2)
-
-        self.secret_label_var = tk.StringVar(value="Script API key:")
-        ttk.Label(frm, textvariable=self.secret_label_var).grid(row=5, column=0, sticky=tk.W, pady=2)
-        self.secret_var = tk.StringVar(value="")
-        self.secret_entry = ttk.Entry(frm, textvariable=self.secret_var, show="*", width=32)
-        self.secret_entry.grid(row=5, column=1, sticky=tk.EW, pady=2)
-        ttk.Label(frm, text="(stored in OS keyring, blank to keep)").grid(
-            row=5, column=2, sticky=tk.W, padx=(6, 0)
-        )
-
-        ttk.Label(frm, text="Reviewer HumanUser id:").grid(row=6, column=0, sticky=tk.W, pady=2)
-        self.reviewer_id_var = tk.StringVar(
-            value=str(settings.reviewer_id) if settings.reviewer_id else ""
-        )
-        self.reviewer_id_entry = ttk.Entry(frm, textvariable=self.reviewer_id_var, width=16)
-        self.reviewer_id_entry.grid(row=6, column=1, sticky=tk.W, pady=2)
-        ttk.Label(frm, text="(optional — pick with Reviewer… on main window)").grid(
-            row=6, column=2, sticky=tk.W, padx=(6, 0)
-        )
-
-        ttk.Label(frm, text="Output root:").grid(row=7, column=0, sticky=tk.W, pady=2)
+        # --- General & Queue settings ---
+        ttk.Label(frm, text="Output root:").grid(row=3, column=0, sticky=tk.W, pady=2)
         self.out_var = tk.StringVar(value=settings.output_root)
-        ttk.Entry(frm, textvariable=self.out_var, width=40).grid(row=7, column=1, sticky=tk.EW, pady=2)
-        ttk.Button(frm, text="Browse…", command=self._browse_out).grid(row=7, column=2, sticky=tk.W, padx=(6, 0))
+        ttk.Entry(frm, textvariable=self.out_var, width=40).grid(
+            row=3, column=1, sticky=tk.EW, pady=2
+        )
+        ttk.Button(frm, text="Browse…", command=self._browse_out).grid(
+            row=3, column=2, sticky=tk.W, padx=(6, 0)
+        )
 
-        ttk.Label(frm, text="Create.exe path:").grid(row=8, column=0, sticky=tk.W, pady=2)
+        ttk.Label(frm, text="Create.exe path:").grid(row=4, column=0, sticky=tk.W, pady=2)
         self.create_var = tk.StringVar(value=settings.create_launch_path)
-        ttk.Entry(frm, textvariable=self.create_var, width=40).grid(row=8, column=1, sticky=tk.EW, pady=2)
-        ttk.Button(frm, text="Browse…", command=self._browse_create).grid(row=8, column=2, sticky=tk.W, padx=(6, 0))
+        ttk.Entry(frm, textvariable=self.create_var, width=40).grid(
+            row=4, column=1, sticky=tk.EW, pady=2
+        )
+        ttk.Button(frm, text="Browse…", command=self._browse_create).grid(
+            row=4, column=2, sticky=tk.W, padx=(6, 0)
+        )
 
-        ttk.Label(frm, text="Timezone:").grid(row=9, column=0, sticky=tk.W, pady=2)
+        ttk.Label(frm, text="Timezone:").grid(row=5, column=0, sticky=tk.W, pady=2)
         self.tz_var = tk.StringVar(value=settings.timezone)
-        ttk.Entry(frm, textvariable=self.tz_var, width=24).grid(row=9, column=1, sticky=tk.W, pady=2)
+        ttk.Entry(frm, textvariable=self.tz_var, width=24).grid(
+            row=5, column=1, sticky=tk.W, pady=2
+        )
 
         self.skip_zip_var = tk.BooleanVar(value=settings.skip_unresolved_zips)
         ttk.Checkbutton(
             frm,
             text="Strict: skip unresolved ZIPs entirely (no inspection downloads)",
             variable=self.skip_zip_var,
-        ).grid(row=10, column=0, columnspan=3, sticky=tk.W, pady=2)
+        ).grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         self.props_var = tk.BooleanVar(value=settings.treat_props_as_items)
         ttk.Checkbutton(
             frm,
             text="Treat Prop/Props as Items (only if verified for this project)",
             variable=self.props_var,
-        ).grid(row=11, column=0, columnspan=3, sticky=tk.W, pady=2)
+        ).grid(row=7, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         ttk.Label(frm, text="Pending status codes (comma-separated):").grid(
-            row=12, column=0, sticky=tk.W, pady=2
+            row=8, column=0, sticky=tk.W, pady=2
         )
         self.status_var = tk.StringVar(value=",".join(settings.queue.pending_statuses))
-        ttk.Entry(frm, textvariable=self.status_var, width=40).grid(row=12, column=1, columnspan=2, sticky=tk.EW, pady=2)
+        ttk.Entry(frm, textvariable=self.status_var, width=40).grid(
+            row=8, column=1, columnspan=2, sticky=tk.EW, pady=2
+        )
 
-        ttk.Label(frm, text="Reviewer field:").grid(row=13, column=0, sticky=tk.W, pady=2)
+        ttk.Label(frm, text="Reviewer field:").grid(row=9, column=0, sticky=tk.W, pady=2)
         self.rev_field_var = tk.StringVar(value=settings.queue.reviewer_field)
-        ttk.Entry(frm, textvariable=self.rev_field_var, width=32).grid(row=13, column=1, sticky=tk.W, pady=2)
+        ttk.Entry(frm, textvariable=self.rev_field_var, width=32).grid(
+            row=9, column=1, sticky=tk.W, pady=2
+        )
 
-        ttk.Label(frm, text="Due date field:").grid(row=14, column=0, sticky=tk.W, pady=2)
+        ttk.Label(frm, text="Due date field:").grid(row=10, column=0, sticky=tk.W, pady=2)
         self.due_field_var = tk.StringVar(value=settings.queue.due_date_field)
-        ttk.Entry(frm, textvariable=self.due_field_var, width=32).grid(row=14, column=1, sticky=tk.W, pady=2)
+        ttk.Entry(frm, textvariable=self.due_field_var, width=32).grid(
+            row=10, column=1, sticky=tk.W, pady=2
+        )
 
         btns = ttk.Frame(self)
         btns.pack(fill=tk.X, padx=10, pady=8)
@@ -828,62 +1259,126 @@ class SettingsDialog(tk.Toplevel):
             ttk.Label(
                 self,
                 text="First run: choose an output folder. Demo mode is on by default.",
-                wraplength=560,
+                wraplength=580,
             ).pack(padx=10, pady=4)
 
-        self._last_auth = initial_auth
         self._sync_auth_ui()
+
+    def _refresh_session_status(self) -> None:
+        demo = bool(self.demo_var.get())
+        site = self.site_var.get().strip()
+        if demo:
+            self.session_status_var.set(
+                "Uncheck Demo mode above to enter your Flow URL and sign in with Autodesk ID."
+            )
+            self.session_status_label.configure(foreground="#555")
+            self.signin_btn.configure(text="Sign in with Autodesk ID…", state=tk.DISABLED)
+            self.signout_btn.configure(state=tk.DISABLED)
+            return
+
+        signed_in = has_session_token(site)
+        if signed_in:
+            who = self._settings.signed_in_user_name or self._settings.user_login
+            if who:
+                self.session_status_var.set(
+                    f"Signed in as {who} (session saved in OS credential storage)"
+                )
+            else:
+                self.session_status_var.set(
+                    "Autodesk ID session saved in OS credential storage"
+                )
+            self.session_status_label.configure(foreground="#060")
+            self.signin_btn.configure(text="Re-authenticate with Autodesk ID…", state=tk.NORMAL)
+            self.signout_btn.configure(state=tk.NORMAL)
+        else:
+            self.session_status_var.set("Not signed in yet")
+            self.session_status_label.configure(foreground="#a60")
+            self.signin_btn.configure(text="Sign in with Autodesk ID…", state=tk.NORMAL)
+            self.signout_btn.configure(state=tk.DISABLED)
 
     def _sync_auth_ui(self) -> None:
         demo = bool(self.demo_var.get())
-        method = (self.auth_var.get() or "script").strip().lower()
-        if method not in ("script", "user", "session"):
-            method = "script"
+        method = (self.auth_var.get() or "session").strip().lower()
+        if method not in ("session", "script"):
+            method = "session"
             self.auth_var.set(method)
 
-        # Preserve script_name vs user_login separately when switching auth_method.
-        if method != self._last_auth:
-            cur_val = self.ident_var.get().strip()
-            if self._last_auth == "script":
-                self._settings.script_name = cur_val
-            elif self._last_auth == "user":
-                self._settings.user_login = cur_val
-            if method == "script":
-                self.ident_var.set(self._settings.script_name)
-            elif method == "user":
-                self.ident_var.set(self._settings.user_login)
-            else:
-                self.ident_var.set("")
-            self._last_auth = method
-
-        if method == "script":
-            self.ident_label_var.set("Script name:")
-            self.secret_label_var.set("Script API key:")
-            self.auth_hint_var.set(
-                "Admin -> Scripts in Flow: enter Script Name + Application Key."
-            )
-        elif method == "user":
-            self.ident_label_var.set("User login / email:")
-            self.secret_label_var.set("PAT / Password:")
-            self.auth_hint_var.set(
-                "Your Flow login (or email) + Personal Access Token (Account Settings -> Personal Access Token)."
-            )
+        if method == "session":
+            self.script_frame.grid_remove()
+            self.autodesk_frame.grid()
         else:
-            self.ident_label_var.set("(not used):")
-            self.secret_label_var.set("Session token:")
-            self.auth_hint_var.set(
-                "Paste a Flow session token (used for SSO / Autodesk ID sites without a Script key)."
-            )
+            self.autodesk_frame.grid_remove()
+            self.script_frame.grid()
 
         live_state = tk.DISABLED if demo else tk.NORMAL
-        combo_state = tk.DISABLED if demo else "readonly"
         self.site_entry.configure(state=live_state)
-        self.auth_combo.configure(state=combo_state)
-        self.ident_entry.configure(state=tk.DISABLED if (demo or method == "session") else tk.NORMAL)
-        self.secret_entry.configure(state=live_state)
+        self.radio_autodesk.configure(state=live_state)
+        self.radio_script.configure(state=live_state)
+        self.script_name_entry.configure(state=live_state)
+        self.script_key_entry.configure(state=live_state)
         self.test_btn.configure(state=live_state)
-        if demo:
-            self.auth_hint_var.set("Uncheck Demo mode above to connect to your live Autodesk Flow site.")
+        self._refresh_session_status()
+
+    def _on_sign_in_autodesk(self) -> None:
+        raw_site = self.site_var.get().strip()
+        try:
+            site = normalize_site_url(raw_site)
+        except AutodeskAuthError as exc:
+            messagebox.showwarning(APP_NAME, str(exc), parent=self)
+            self.site_entry.focus_set()
+            return
+
+        self.site_var.set(site)
+        dlg = AutodeskSignInDialog(
+            self,
+            site_url=site,
+            app_data_dir=self._app_data_dir,
+        )
+        self.wait_window(dlg)
+        if not dlg.auth_result:
+            self._refresh_session_status()
+            return
+
+        res = dlg.auth_result
+        matched = dlg.matched_reviewer
+        self._settings.site_url = res.site_url
+        self._settings.auth_method = "session"
+        if matched:
+            self._settings.signed_in_user_name = matched.name or res.user_login
+            self._settings.user_login = matched.login or res.user_login
+            if not self._settings.reviewer_id or self._settings.reviewer_id in (42, 43, 44):
+                self._settings.reviewer_id = matched.id
+                self._settings.reviewer_name = matched.name
+        else:
+            self._settings.user_login = res.user_login
+            self._settings.signed_in_user_name = res.user_login
+
+        self._refresh_session_status()
+        who = self._settings.signed_in_user_name or self._settings.user_login
+        messagebox.showinfo(
+            "Autodesk ID Sign-In — Success",
+            f"Authenticated to {res.site_url}"
+            + (f" as {who}" if who else "")
+            + ".\n\nClick Save to start using live Flow.",
+            parent=self,
+        )
+
+    def _on_sign_out_autodesk(self) -> None:
+        site = self.site_var.get().strip()
+        if site:
+            clear_session_token(site)
+        if self._settings.site_url and self._settings.site_url != site:
+            clear_session_token(self._settings.site_url)
+        self._settings.signed_in_user_name = ""
+        self._settings.user_login = ""
+        # Clear isolated browser profile so a different Autodesk ID can sign in cleanly.
+        try:
+            prof = auth_browser_profile_dir(self._app_data_dir)
+            if prof.exists():
+                shutil.rmtree(prof, ignore_errors=True)
+        except Exception:
+            pass
+        self._refresh_session_status()
 
     def _build_candidate_settings(self) -> tuple[AppSettings, str]:
         from dataclasses import replace
@@ -895,36 +1390,36 @@ class SettingsDialog(tk.Toplevel):
         if site and not site.startswith(("http://", "https://")):
             site = "https://" + site
         s.site_url = site
-        method = (self.auth_var.get() or "script").strip().lower()
+        method = (self.auth_var.get() or "session").strip().lower()
         if s.demo_mode:
             s.auth_method = "mock"
         else:
-            s.auth_method = method if method in ("script", "user", "session") else "script"
+            s.auth_method = "script" if method == "script" else "session"
 
-        ident = self.ident_var.get().strip()
         if s.auth_method == "script":
-            s.script_name = ident
-        elif s.auth_method == "user":
-            s.user_login = ident
+            s.script_name = self.script_name_var.get().strip()
 
         s.output_root = self.out_var.get().strip()
         s.create_launch_path = self.create_var.get().strip()
         s.timezone = self.tz_var.get().strip() or "local"
         s.skip_unresolved_zips = bool(self.skip_zip_var.get())
         s.treat_props_as_items = bool(self.props_var.get())
-        rid = self.reviewer_id_var.get().strip()
-        s.reviewer_id = int(rid) if rid.isdigit() else None
         s.queue.pending_statuses = [
             p.strip() for p in self.status_var.get().split(",") if p.strip()
         ]
         s.queue.reviewer_field = self.rev_field_var.get().strip()
         s.queue.due_date_field = self.due_field_var.get().strip()
-        return s, self.secret_var.get().strip()
+        secret = self.script_key_var.get().strip() if s.auth_method == "script" else ""
+        return s, secret
 
     def _test_connection(self) -> None:
         candidate, secret = self._build_candidate_settings()
         if candidate.demo_mode:
-            messagebox.showinfo(APP_NAME, "Demo mode is checked — uncheck it to test a live Flow connection.")
+            messagebox.showinfo(
+                APP_NAME,
+                "Demo mode is checked — uncheck it to test a live Flow connection.",
+                parent=self,
+            )
             return
         try:
             self.configure(cursor="watch")
@@ -934,11 +1429,14 @@ class SettingsDialog(tk.Toplevel):
         finally:
             self.configure(cursor="")
         if ok:
-            if auto_rev and not self.reviewer_id_var.get().strip():
-                self.reviewer_id_var.set(str(auto_rev.id))
-            messagebox.showinfo("Flow Connection Test — OK", msg)
+            if auto_rev and not self._settings.reviewer_id:
+                self._settings.reviewer_id = auto_rev.id
+                self._settings.reviewer_name = auto_rev.name
+                self._settings.signed_in_user_name = auto_rev.name
+                self._refresh_session_status()
+            messagebox.showinfo("Flow Connection Test — OK", msg, parent=self)
         else:
-            messagebox.showerror("Flow Connection Test — Failed", msg)
+            messagebox.showerror("Flow Connection Test — Failed", msg, parent=self)
 
     def _browse_out(self) -> None:
         path = filedialog.askdirectory(title="Review output root")
@@ -957,7 +1455,7 @@ class SettingsDialog(tk.Toplevel):
         s, secret = self._build_candidate_settings()
 
         if not s.output_root:
-            messagebox.showwarning(APP_NAME, "Output root is required.")
+            messagebox.showwarning(APP_NAME, "Output root is required.", parent=self)
             return
 
         if not s.demo_mode:
@@ -966,28 +1464,19 @@ class SettingsDialog(tk.Toplevel):
                     APP_NAME,
                     "Flow site URL is required in Live mode.\n"
                     "Example: https://yourstudio.shotgrid.autodesk.com",
+                    parent=self,
                 )
                 return
             if s.auth_method == "script" and not s.script_name:
                 messagebox.showwarning(
                     APP_NAME,
-                    "Script name is required for 'script' auth (or switch Auth method to 'user' or 'session').",
-                )
-                return
-            if s.auth_method == "user" and not s.user_login:
-                messagebox.showwarning(
-                    APP_NAME,
-                    "User login / email is required for 'user' auth.",
+                    "Script name is required for Script API Key auth (or switch to Autodesk ID).",
+                    parent=self,
                 )
                 return
 
-        if secret and s.site_url:
-            if s.auth_method == "script" and s.script_name:
-                store_secret(script_api_key_secret_name(s.site_url, s.script_name), secret)
-            elif s.auth_method == "user" and s.user_login:
-                store_secret(user_password_secret_name(s.site_url, s.user_login), secret)
-            elif s.auth_method == "session":
-                store_secret(session_token_secret_name(s.site_url), secret)
+        if secret and s.site_url and s.auth_method == "script" and s.script_name:
+            store_secret(script_api_key_secret_name(s.site_url, s.script_name), secret)
 
         self.result = s
         self.destroy()
