@@ -1,9 +1,9 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v5).
+  One-click install of Flow Review Downloader for Windows (v6).
 
-  Finds Python 3.11+ via:
+  Finds Python 3.11 or newer (including 3.14) via:
     1) PythonPath.txt next to Install.bat (full path to python.exe)
     2) FLOW_REVIEW_PYTHON environment variable
     3) PATH / registry / common folders
@@ -98,9 +98,9 @@ function Assert-UsablePython([string]$Exe) {
     if (-not (Test-PythonVersion $Exe)) {
         $label = Get-PythonVersionLabel $Exe
         if ($label) {
-            throw ("Need Python 3.11 or newer. This one reports: " + $label)
+            throw ("Need Python 3.11 or newer (3.12/3.13/3.14 OK). This one reports: " + $label)
         }
-        throw ("Could not run that python.exe as Python 3.11+: " + $Exe)
+        throw ("Could not run that python.exe (need 3.11+): " + $Exe)
     }
     if (-not (Test-PythonHasTk $Exe)) {
         throw ("That Python is missing tkinter (GUI support): " + $Exe + "`r`nRe-run the official Python installer and enable tcl/tk and IDLE, or pick another python.exe.")
@@ -173,6 +173,10 @@ function Get-PythonCandidates {
     }
 
     $guesses = @(
+        (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.14-64\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.13-64\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.12-64\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.11-64\python.exe"),
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python314\python.exe"),
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe"),
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
@@ -181,6 +185,7 @@ function Get-PythonCandidates {
         (Join-Path $env:ProgramFiles "Python313\python.exe"),
         (Join-Path $env:ProgramFiles "Python312\python.exe"),
         (Join-Path $env:ProgramFiles "Python311\python.exe"),
+        "C:\Python314\python.exe",
         "C:\Python312\python.exe",
         "C:\Python311\python.exe"
     )
@@ -188,11 +193,17 @@ function Get-PythonCandidates {
         if (Test-Path -LiteralPath $g) { [void]$candidates.Add($g) }
     }
 
-    $localPyRoot = Join-Path $env:LOCALAPPDATA "Programs\Python"
-    if (Test-Path $localPyRoot) {
-        Get-ChildItem -Path $localPyRoot -Filter "python.exe" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch 'WindowsApps' -and $_.FullName -notmatch '\\Scripts\\' } |
-            ForEach-Object { [void]$candidates.Add($_.FullName) }
+    # New Windows Python layout: %LOCALAPPDATA%\Python\pythoncore-3.xx-64\
+    # Legacy layout: %LOCALAPPDATA%\Programs\Python\Python3xx\
+    foreach ($localPyRoot in @(
+        (Join-Path $env:LOCALAPPDATA "Python"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Python")
+    )) {
+        if (Test-Path $localPyRoot) {
+            Get-ChildItem -Path $localPyRoot -Filter "python.exe" -Recurse -Depth 4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch 'WindowsApps' -and $_.FullName -notmatch '\\Scripts\\' } |
+                ForEach-Object { [void]$candidates.Add($_.FullName) }
+        }
     }
 
     return @($candidates | Select-Object -Unique)
@@ -250,14 +261,15 @@ function Browse-ForPython {
 
 function Prompt-ForPython {
     Write-Host ""
-    Write-Host "  Could not auto-select a usable Python 3.11+ with tkinter."
-    Write-Host "  Point Install at your workstation python.exe."
+    Write-Host "  Could not auto-select a usable Python (need 3.11+ with tkinter)."
+    Write-Host "  3.12 / 3.13 / 3.14 are all fine. Point Install at python.exe."
     Write-Host ""
     Write-Host "  Examples:"
+    Write-Host ("    " + (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.14-64\python.exe"))
     Write-Host ("    " + (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"))
     Write-Host "    C:\Program Files\Python312\python.exe"
     Write-Host ""
-    Write-Host "  Tip: create PythonPath.txt next to Install.bat containing that full path,"
+    Write-Host "  Tip: put that full path in PythonPath.txt next to Install.bat,"
     Write-Host "  then run Install.bat again (no prompt needed)."
     Write-Host ""
 
@@ -315,7 +327,7 @@ function Ensure-Python {
     }
 
     # 4) Auto-detect
-    Write-Info "Looking for Python 3.11+ with tkinter..."
+    Write-Info "Looking for Python 3.11 or newer with tkinter (3.14 OK)..."
     Show-PythonDiagnostics
     foreach ($c in (Get-PythonCandidates)) {
         if ($c -match 'py\.exe$') {
@@ -384,8 +396,9 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v5)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v6)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
+Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host ""
 
 if (-not (Test-Path (Join-Path $PayloadRoot "flow_review_downloader\main.py"))) {
