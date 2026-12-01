@@ -5,6 +5,9 @@
   Copies the app into %LOCALAPPDATA%\Programs\FlowReviewDownloader,
   creates a local Python venv, installs dependencies, and adds Desktop
   + Start Menu shortcuts. No GitHub or developer tools required.
+
+  NOTE: Keep this file ASCII-only. Windows PowerShell 5.1 mis-parses UTF-8
+  punctuation (em dashes, ellipses) when the script has no BOM.
 #>
 [CmdletBinding()]
 param(
@@ -19,19 +22,23 @@ $InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
 $IconPath = Join-Path $InstallRoot "assets\Review_Downloader.ico"
 $Launcher = Join-Path $InstallRoot "launch.bat"
 
-function Write-Info($msg) { Write-Host "  $msg" -ForegroundColor Cyan }
-function Write-Ok($msg)   { Write-Host "  $msg" -ForegroundColor Green }
-function Write-Warn($msg) { Write-Host "  $msg" -ForegroundColor Yellow }
-function Write-Err($msg)  { Write-Host "  $msg" -ForegroundColor Red }
+function Write-Info([string]$msg) { Write-Host ("  " + $msg) -ForegroundColor Cyan }
+function Write-Ok([string]$msg)   { Write-Host ("  " + $msg) -ForegroundColor Green }
+function Write-Warn([string]$msg) { Write-Host ("  " + $msg) -ForegroundColor Yellow }
+function Write-Err([string]$msg)  { Write-Host ("  " + $msg) -ForegroundColor Red }
 
 function Test-PythonVersion([string]$Exe) {
     try {
-        $out = & $Exe -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+        # Single-quoted -c payload so PowerShell does not parse Python operators.
+        $out = & $Exe -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>$null
         if (-not $out) { return $false }
         $parts = $out.Trim().Split('.')
-        $major = [int]$parts[0]; $minor = [int]$parts[1]
+        $major = [int]$parts[0]
+        $minor = [int]$parts[1]
         return ($major -gt 3) -or ($major -eq 3 -and $minor -ge 11)
-    } catch { return $false }
+    } catch {
+        return $false
+    }
 }
 
 function Find-Python {
@@ -39,7 +46,7 @@ function Find-Python {
     if (Get-Command py -ErrorAction SilentlyContinue) {
         foreach ($v in @("-3.13", "-3.12", "-3.11", "-3")) {
             try {
-                $p = & py $v -c "import sys; print(sys.executable)" 2>$null
+                $p = & py $v -c 'import sys; print(sys.executable)' 2>$null
                 if ($p) { $candidates += $p.Trim() }
             } catch {}
         }
@@ -60,7 +67,7 @@ function Ensure-Python {
 
     Write-Warn "Python 3.11+ was not found on this PC."
     if ($SkipPythonInstallPrompt) {
-        throw "Python 3.11+ is required. Install from https://www.python.org/downloads/windows/ (check 'Add python.exe to PATH'), then run Install.bat again."
+        throw "Python 3.11+ is required. Install from https://www.python.org/downloads/windows/ (check Add python.exe to PATH), then run Install.bat again."
     }
 
     $winget = Get-Command winget -ErrorAction SilentlyContinue
@@ -76,7 +83,7 @@ function Ensure-Python {
         throw "Install cancelled. Install Python 3.12, then run Install.bat again."
     }
 
-    Write-Info "Installing Python.Python.3.12 via winget…"
+    Write-Info "Installing Python.Python.3.12 via winget..."
     & winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
                 [System.Environment]::GetEnvironmentVariable("Path", "User")
@@ -90,25 +97,29 @@ function Ensure-Python {
 
 function Copy-Payload {
     if (-not (Test-Path $PayloadRoot)) {
-        throw "Package is incomplete — missing 'app' folder next to Install.bat."
+        throw "Package is incomplete - missing 'app' folder next to Install.bat."
     }
-    Write-Info "Installing files to $InstallRoot"
+    Write-Info ("Installing files to " + $InstallRoot)
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
-    # Mirror payload; keep existing .venv if present (recreated below anyway)
-    $exclude = @(".venv", "__pycache__", "*.pyc")
     if (Get-Command robocopy -ErrorAction SilentlyContinue) {
         & robocopy $PayloadRoot $InstallRoot /E /XD .venv __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
         # robocopy exit codes 0-7 are success
         if ($LASTEXITCODE -ge 8) {
-            throw "File copy failed (robocopy exit $LASTEXITCODE)"
+            throw ("File copy failed (robocopy exit " + $LASTEXITCODE + ")")
         }
     } else {
         Copy-Item -Path (Join-Path $PayloadRoot "*") -Destination $InstallRoot -Recurse -Force
     }
 }
 
-function New-AppShortcut([string]$ShortcutPath, [string]$Target, [string]$WorkDir, [string]$Icon) {
+function New-AppShortcut {
+    param(
+        [string]$ShortcutPath,
+        [string]$Target,
+        [string]$WorkDir,
+        [string]$Icon
+    )
     $dir = Split-Path -Parent $ShortcutPath
     if (-not (Test-Path $dir)) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -120,31 +131,31 @@ function New-AppShortcut([string]$ShortcutPath, [string]$Target, [string]$WorkDi
     $sc.WindowStyle = 7
     $sc.Description = "Autodesk Flow Daily Review Downloader"
     if ($Icon -and (Test-Path $Icon)) {
-        $sc.IconLocation = "$Icon,0"
+        $sc.IconLocation = ($Icon + ",0")
     }
     $sc.Save()
 }
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader — Install" -ForegroundColor White
-Write-Host "  =================================" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install" -ForegroundColor White
+Write-Host "  ================================" -ForegroundColor White
 Write-Host ""
 
 if (-not (Test-Path (Join-Path $PayloadRoot "flow_review_downloader\main.py"))) {
     throw "Corrupt package: flow_review_downloader missing under app\"
 }
 if (-not (Test-Path (Join-Path $PayloadRoot "assets\Review_Downloader.ico"))) {
-    Write-Warn "Icon file missing — shortcuts will use a default icon."
+    Write-Warn "Icon file missing - shortcuts will use a default icon."
 }
 
 $python = Ensure-Python
-Write-Ok "Using Python: $python"
-& $python -c "import sys; print('  ' + sys.version.split()[0])"
+Write-Ok ("Using Python: " + $python)
+& $python -c 'import sys; print("  " + sys.version.split()[0])'
 
 Copy-Payload
 
-# Ensure launch.bat exists in install root
+# Write launch.bat with an ASCII here-string (single-quoted) so %VARS% stay literal.
 $launchBat = @'
 @echo off
 setlocal
@@ -175,36 +186,36 @@ endlocal
 '@
 Set-Content -Path $Launcher -Value $launchBat -Encoding ASCII
 
-Write-Info "Creating private Python environment…"
+Write-Info "Creating private Python environment..."
 $venvPython = Join-Path $InstallRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path $venvPython)) {
     & $python -m venv (Join-Path $InstallRoot ".venv")
 }
-Write-Info "Installing required libraries (first time may take a minute)…"
+Write-Info "Installing required libraries (first time may take a minute)..."
 & $venvPython -m pip install --upgrade pip | Out-Null
 & $venvPython -m pip install -r (Join-Path $InstallRoot "requirements.txt")
-& $venvPython -c "import tkinter, shotgun_api3, flow_review_downloader; print('  Runtime OK', flow_review_downloader.__version__)"
+& $venvPython -c 'import tkinter, shotgun_api3, flow_review_downloader; print("  Runtime OK", flow_review_downloader.__version__)'
 
-# Default first-run settings: demo mode on, remember install
+# Default first-run settings: demo mode on
 $appData = Join-Path $env:LOCALAPPDATA "FlowReviewDownloader"
 New-Item -ItemType Directory -Force -Path $appData | Out-Null
 $settingsPath = Join-Path $appData "settings.json"
 if (-not (Test-Path $settingsPath)) {
     $defaultOut = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "FlowReviews"
     New-Item -ItemType Directory -Force -Path $defaultOut | Out-Null
-    $settings = @{
-        demo_mode = $true
-        auth_method = "mock"
-        output_root = $defaultOut
-        project_id = 1001
-        project_name = "Demo Game"
-        reviewer_id = 42
+    $settingsObj = [ordered]@{
+        demo_mode     = $true
+        auth_method   = "mock"
+        output_root   = $defaultOut
+        project_id    = 1001
+        project_name  = "Demo Game"
+        reviewer_id   = 42
         reviewer_name = "Alex Reviewer"
         include_overdue = $false
-        timezone = "local"
-    } | ConvertTo-Json -Depth 5
-    Set-Content -Path $settingsPath -Value $settings -Encoding UTF8
-    Write-Info "Default output folder: $defaultOut"
+        timezone      = "local"
+    }
+    $settingsObj | ConvertTo-Json -Depth 5 | Set-Content -Path $settingsPath -Encoding ASCII
+    Write-Info ("Default output folder: " + $defaultOut)
 }
 
 $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
@@ -214,18 +225,16 @@ New-AppShortcut -ShortcutPath $startMenu -Target $Launcher -WorkDir $InstallRoot
 Write-Ok "Desktop shortcut created"
 Write-Ok "Start Menu shortcut created"
 
-Set-Content -Path (Join-Path $InstallRoot "INSTALLED.txt") -Value @"
-Installed: $(Get-Date -Format o)
-Package: $PackageRoot
-"@ -Encoding UTF8
+$stamp = Get-Date -Format o
+Set-Content -Path (Join-Path $InstallRoot "INSTALLED.txt") -Value ("Installed: " + $stamp + "`r`nPackage: " + $PackageRoot) -Encoding ASCII
 
 Write-Host ""
 Write-Ok "Installation finished."
 Write-Host "  Launch from the Desktop shortcut: Flow Review Downloader"
-Write-Host "  Program files: $InstallRoot"
+Write-Host ("  Program files: " + $InstallRoot)
 Write-Host ""
 
 if (-not $NoLaunch) {
-    Write-Info "Starting the app…"
+    Write-Info "Starting the app..."
     Start-Process -FilePath $Launcher -WorkingDirectory $InstallRoot
 }
