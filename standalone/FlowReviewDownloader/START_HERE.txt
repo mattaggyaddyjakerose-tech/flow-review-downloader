@@ -1,24 +1,23 @@
-Flow Review Downloader - standalone Windows package
-===================================================
+Flow Review Downloader - standalone Windows package (v4)
+========================================================
 
-1. Unzip / copy this whole "FlowReviewDownloader" folder onto the PC
-   (any location is fine - Desktop, Downloads, a USB stick, etc.).
+1. Unzip / copy this whole "FlowReviewDownloader" folder onto the PC.
 
 2. Double-click Install.bat
 
-3. When it finishes, use the Desktop shortcut
-   "Flow Review Downloader" like any other program.
+3. If it cannot use your existing Python, answer Y to install a private
+   Python 3.12.10 for this app only (official python.org build).
+   Internet access is required for that one-time download.
 
-That is it. No GitHub, no Cursor, no terminal commands.
+4. Use the Desktop shortcut "Flow Review Downloader".
+
+No GitHub, no Cursor, no manual PATH setup.
 
 Notes
 -----
-- First launch opens in Demo mode so you can try the workflow immediately.
-- On a studio machine with Flow / ShotGrid Create installed, open Settings
-  in the app to point at your Flow site and turn off Demo mode when ready.
-- Settings and logs live under:
-  %LOCALAPPDATA%\FlowReviewDownloader\
-- The program itself installs to:
+- Demo mode is on by default.
+- Program files:
   %LOCALAPPDATA%\Programs\FlowReviewDownloader\
-
-To remove the program later, double-click Uninstall.bat.
+- Settings/logs:
+  %LOCALAPPDATA%\FlowReviewDownloader\
+- Uninstall: double-click Uninstall.bat
