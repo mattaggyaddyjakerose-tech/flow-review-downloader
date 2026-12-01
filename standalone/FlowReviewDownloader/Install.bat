@@ -1,5 +1,5 @@
 @echo off
-title Flow Review Downloader — Install
+title Flow Review Downloader - Install
 cd /d "%~dp0"
 
 echo.
@@ -8,12 +8,19 @@ echo  ----------------------
 echo  Installing like a normal Windows program...
 echo.
 
+REM Refresh PATH from the registry so a just-installed Python is visible.
+for /f "skip=2 tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "MACHINE_PATH=%%B"
+for /f "skip=2 tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USER_PATH=%%B"
+if defined MACHINE_PATH set "PATH=%MACHINE_PATH%;%USER_PATH%;%PATH%"
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1"
 set "ERR=%ERRORLEVEL%"
 
 echo.
 if not "%ERR%"=="0" (
   echo  Install did not finish successfully. See messages above.
+  echo  If Python was already installed, do NOT press Y to install again.
+  echo  Close this window and run Install.bat once more, or reboot once.
   pause
   exit /b %ERR%
 )
