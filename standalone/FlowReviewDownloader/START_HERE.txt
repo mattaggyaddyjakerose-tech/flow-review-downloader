@@ -1,0 +1,24 @@
+Flow Review Downloader - standalone Windows package
+===================================================
+
+1. Unzip / copy this whole "FlowReviewDownloader" folder onto the PC
+   (any location is fine - Desktop, Downloads, a USB stick, etc.).
+
+2. Double-click Install.bat
+
+3. When it finishes, use the Desktop shortcut
+   "Flow Review Downloader" like any other program.
+
+That is it. No GitHub, no Cursor, no terminal commands.
+
+Notes
+-----
+- First launch opens in Demo mode so you can try the workflow immediately.
+- On a studio machine with Flow / ShotGrid Create installed, open Settings
+  in the app to point at your Flow site and turn off Demo mode when ready.
+- Settings and logs live under:
+  %LOCALAPPDATA%\FlowReviewDownloader\
+- The program itself installs to:
+  %LOCALAPPDATA%\Programs\FlowReviewDownloader\
+
+To remove the program later, double-click Uninstall.bat.
