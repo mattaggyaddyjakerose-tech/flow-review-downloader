@@ -1,19 +1,16 @@
-Flow Review Downloader - standalone Windows package (v9)
-========================================================
+Flow Review Downloader - standalone Windows package (v10)
+=========================================================
 
 1. Unzip / copy this whole FlowReviewDownloader folder onto the PC.
+2. Double-click Install.bat (re-run even if an older build is installed).
 
-2. Double-click Install.bat
+App 1.0.1 UI notes
+------------------
+- Project... opens a searchable project list (double-click or Select).
+- Reviewer... opens a searchable reviewer list.
+- Destination root has Browse... on the main window.
+- Demo mode shows sample projects/reviewers only. For studio data,
+  open Settings, turn off Demo mode, and enter Flow site + script auth.
 
-Python requirement: 3.11 or newer. Python 3.14 is supported.
-
-Multiple Pythons on one PC
---------------------------
-Install lists every usable python.exe it finds, then auto-selects
-the newest (for example 3.14 over 3.12).
-
-To force a specific interpreter instead:
-  Create PythonPath.txt next to Install.bat with ONE line:
-  the full path to that machine's python.exe
-
-No second Python install is performed.
+Taskbar icon: shortcuts now launch pythonw -m with the app .ico, and the
+app sets a Windows AppUserModelID so the taskbar should show the app icon.

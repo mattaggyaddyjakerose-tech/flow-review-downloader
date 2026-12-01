@@ -39,23 +39,38 @@ from .settings import (
 log = logging.getLogger(__name__)
 
 
+APP_USER_MODEL_ID = "Autodesk.FlowReviewDownloader.1.0"
+
+
 def icon_path() -> Path:
     return Path(__file__).resolve().parent.parent / "assets" / "Review_Downloader.ico"
+
+
+def configure_windows_app_identity() -> None:
+    """So the taskbar uses this app's identity/icon instead of pythonw.exe."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception as exc:
+        log.warning("Could not set AppUserModelID: %s", exc)
 
 
 def apply_window_icon(window: tk.Misc) -> None:
     path = icon_path()
     if not path.is_file():
-        log.warning("Supplied icon missing: %s — continuing without substitution", path)
+        log.warning("Supplied icon missing: %s - continuing without substitution", path)
         return
+    abs_path = str(path.resolve())
     try:
-        # Windows title-bar icon
-        window.iconbitmap(default=str(path))
+        window.iconbitmap(default=abs_path)
     except tk.TclError:
         try:
-            window.iconbitmap(str(path))
+            window.iconbitmap(abs_path)
         except tk.TclError:
-            log.warning("Could not apply window icon from %s", path)
+            log.warning("Could not apply window icon from %s", abs_path)
 
 
 class AppController:
@@ -86,9 +101,8 @@ class AppController:
         top = ttk.Frame(self.root)
         top.pack(fill=tk.X, **pad)
 
-        self.project_btn = ttk.Button(top, text="Project", command=self._on_project)
+        self.project_btn = ttk.Button(top, text="Project…", command=self._on_project)
         self.project_btn.pack(side=tk.LEFT)
-
         self.project_var = tk.StringVar(value="(no project)")
         ttk.Label(top, textvariable=self.project_var).pack(side=tk.LEFT, padx=8)
 
@@ -97,28 +111,39 @@ class AppController:
 
         body = ttk.Frame(self.root)
         body.pack(fill=tk.BOTH, expand=True, **pad)
+        body.columnconfigure(1, weight=1)
 
-        self.reviewer_var = tk.StringVar(value="Reviewer: —")
+        self.reviewer_var = tk.StringVar(value="(no reviewer)")
         self.date_var = tk.StringVar(value=format_review_date(date.today()))
-        self.dest_var = tk.StringVar(value=self.settings.output_root or "(choose output root in Settings)")
+        self.dest_var = tk.StringVar(value=self.settings.output_root or "(choose destination root)")
         self.status_var = tk.StringVar(value="Ready")
 
-        ttk.Label(body, textvariable=self.reviewer_var).grid(row=0, column=0, columnspan=3, sticky=tk.W)
+        ttk.Button(body, text="Reviewer…", command=self._on_reviewer).grid(
+            row=0, column=0, sticky=tk.W, pady=2
+        )
+        ttk.Label(body, textvariable=self.reviewer_var).grid(
+            row=0, column=1, columnspan=2, sticky=tk.W, padx=8
+        )
 
-        ttk.Label(body, text="Review date (DDMonYYYY):").grid(row=1, column=0, sticky=tk.W)
+        ttk.Label(body, text="Review date (DDMonYYYY):").grid(row=1, column=0, sticky=tk.W, pady=2)
         self.date_entry = ttk.Entry(body, textvariable=self.date_var, width=16)
         self.date_entry.grid(row=1, column=1, sticky=tk.W)
+        self.date_entry.bind("<FocusOut>", lambda _e: self._refresh_dest_preview())
+        self.date_entry.bind("<Return>", lambda _e: self._refresh_dest_preview())
         ttk.Button(body, text="Today", command=self._set_today).grid(row=1, column=2, sticky=tk.W)
 
-        ttk.Label(body, text="Destination root:").grid(row=2, column=0, sticky=tk.W)
+        ttk.Label(body, text="Destination root:").grid(row=2, column=0, sticky=tk.NW, pady=2)
         ttk.Label(body, textvariable=self.dest_var, wraplength=420).grid(
-            row=2, column=1, columnspan=2, sticky=tk.W
+            row=2, column=1, sticky=tk.W, padx=8
+        )
+        ttk.Button(body, text="Browse…", command=self._browse_destination).grid(
+            row=2, column=2, sticky=tk.W
         )
 
         self.overdue_var = tk.BooleanVar(value=self.settings.include_overdue)
         ttk.Checkbutton(
             body, text="Include overdue pending reviews", variable=self.overdue_var
-        ).grid(row=3, column=0, columnspan=3, sticky=tk.W)
+        ).grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=4)
 
         btns = ttk.Frame(self.root)
         btns.pack(fill=tk.X, **pad)
@@ -130,20 +155,19 @@ class AppController:
         ttk.Label(self.root, textvariable=self.status_var).pack(fill=tk.X, padx=8, pady=4)
 
     def _startup(self) -> None:
-        try:
-            self.reviewer = self.client.connect()
-            self.reviewer_var.set(
-                f"Reviewer: {self.reviewer.name}"
-                + (f" ({self.reviewer.login})" if self.reviewer.login else "")
-            )
-        except Exception as exc:
-            self.reviewer_var.set("Reviewer: (not authenticated)")
-            self.status_var.set(f"Auth: {exc}")
-
         if self.settings.demo_mode:
             self.demo_var.set("DEMO MODE")
         else:
             self.demo_var.set("LIVE")
+
+        try:
+            self.reviewer = self.client.connect()
+            self._set_reviewer_label(self.reviewer)
+        except Exception as exc:
+            self.reviewer_var.set("(not authenticated — click Reviewer or Settings)")
+            self.status_var.set(f"Auth: {exc}")
+            if not self.settings.demo_mode and not self.settings.reviewer_id:
+                self.root.after(200, self._on_reviewer)
 
         if self.settings.project_id:
             proj = self.client.get_project(self.settings.project_id)
@@ -164,9 +188,18 @@ class AppController:
             self._on_project()
 
         if not self.settings.output_root:
-            self._open_settings(first_run=True)
+            self._browse_destination(required=True)
 
         self._refresh_dest_preview()
+
+    def _set_reviewer_label(self, reviewer: Optional[ReviewerInfo]) -> None:
+        if not reviewer:
+            self.reviewer_var.set("(no reviewer)")
+            return
+        label = reviewer.name or f"id {reviewer.id}"
+        if reviewer.login:
+            label = f"{label} ({reviewer.login})"
+        self.reviewer_var.set(label)
 
     def _set_today(self) -> None:
         self.date_var.set(format_review_date(date.today()))
@@ -180,7 +213,7 @@ class AppController:
     def _refresh_dest_preview(self) -> None:
         root = self.settings.output_root
         if not root:
-            self.dest_var.set("(choose output root in Settings)")
+            self.dest_var.set("(choose destination root)")
             return
         try:
             d = self._parse_date()
@@ -188,6 +221,24 @@ class AppController:
             self.dest_var.set(str(path))
         except Exception:
             self.dest_var.set(root)
+
+    def _browse_destination(self, required: bool = False) -> None:
+        if self._busy_download:
+            messagebox.showinfo(APP_NAME, "Cannot change destination while a download is in progress.")
+            return
+        initial = self.settings.output_root or str(Path.home() / "Documents")
+        path = filedialog.askdirectory(
+            title="Choose destination root for review folders",
+            initialdir=initial if Path(initial).exists() else None,
+        )
+        if not path:
+            if required and not self.settings.output_root:
+                messagebox.showwarning(APP_NAME, "A destination root is required before downloading.")
+            return
+        self.settings.output_root = path
+        save_settings(self.settings, self.app_data_dir)
+        self._refresh_dest_preview()
+        self.status_var.set("Destination root updated")
 
     def _on_project(self) -> None:
         if self._busy_download:
@@ -198,6 +249,14 @@ class AppController:
         except Exception as exc:
             messagebox.showerror(APP_NAME, f"Could not list projects:\n{exc}")
             return
+        if not projects:
+            messagebox.showwarning(
+                APP_NAME,
+                "No projects were returned for this account.\n"
+                "In DEMO MODE only sample projects appear. Turn off Demo mode in Settings "
+                "and connect to your Flow site for studio projects.",
+            )
+            return
         picker = ProjectPicker(self.root, projects, self.project)
         self.root.wait_window(picker)
         if picker.cleared:
@@ -207,7 +266,7 @@ class AppController:
             save_settings(self.settings, self.app_data_dir)
             self.project_var.set("(no project)")
             self.preview = None
-            self.status_var.set("Project cleared — previous preview invalidated")
+            self.status_var.set("Project cleared - previous preview invalidated")
             return
         if picker.selected:
             self.project = picker.selected
@@ -216,7 +275,40 @@ class AppController:
             save_settings(self.settings, self.app_data_dir)
             self.project_var.set(f"{picker.selected.name} (id {picker.selected.id})")
             self.preview = None
-            self.status_var.set("Project updated — previous preview invalidated")
+            self.status_var.set("Project updated - previous preview invalidated")
+
+    def _on_reviewer(self) -> None:
+        if self._busy_download:
+            messagebox.showinfo(APP_NAME, "Cannot switch reviewer while a download is in progress.")
+            return
+        try:
+            reviewers = self.client.list_reviewers()
+        except Exception as exc:
+            messagebox.showerror(
+                APP_NAME,
+                f"Could not list reviewers:\n{exc}\n\n"
+                "Configure Flow site / script auth in Settings first (live mode).",
+            )
+            return
+        if not reviewers:
+            messagebox.showwarning(APP_NAME, "No active HumanUser reviewers were returned.")
+            return
+        picker = ReviewerPicker(self.root, reviewers, self.reviewer)
+        self.root.wait_window(picker)
+        if not picker.selected:
+            return
+        self.reviewer = picker.selected
+        self.settings.reviewer_id = picker.selected.id
+        self.settings.reviewer_name = picker.selected.name
+        save_settings(self.settings, self.app_data_dir)
+        try:
+            self.client = create_client(self.settings)
+            self.reviewer = self.client.connect()
+        except Exception as exc:
+            self.status_var.set(str(exc))
+        self._set_reviewer_label(self.reviewer)
+        self.preview = None
+        self.status_var.set("Reviewer updated - previous preview invalidated")
 
     def _open_settings(self, first_run: bool = False) -> None:
         dlg = SettingsDialog(self.root, self.settings, first_run=first_run)
@@ -229,9 +321,13 @@ class AppController:
             self.demo_var.set("DEMO MODE" if self.settings.demo_mode else "LIVE")
             try:
                 self.reviewer = self.client.connect()
-                self.reviewer_var.set(f"Reviewer: {self.reviewer.name}")
+                self._set_reviewer_label(self.reviewer)
             except Exception as exc:
                 self.status_var.set(str(exc))
+            if self.settings.project_id:
+                self.project = self.client.get_project(self.settings.project_id)
+                if self.project:
+                    self.project_var.set(f"{self.project.name} (id {self.project.id})")
             self._refresh_dest_preview()
 
     def _run_diagnostics(self) -> None:
@@ -332,36 +428,123 @@ class ProjectPicker(tk.Toplevel):
         self.title("Select project")
         self.selected: Optional[ProjectInfo] = None
         self.cleared = False
+        self._all = list(projects)
+        self._visible: list[ProjectInfo] = []
+        self._current = current
         apply_window_icon(self)
-        self.geometry("420x360")
+        self.geometry("480x420")
         self.transient(master)
         self.grab_set()
 
         ttk.Label(self, text="Projects accessible to this account:").pack(anchor=tk.W, padx=8, pady=4)
-        self.listbox = tk.Listbox(self, height=12)
+        filter_row = ttk.Frame(self)
+        filter_row.pack(fill=tk.X, padx=8)
+        ttk.Label(filter_row, text="Filter:").pack(side=tk.LEFT)
+        self.filter_var = tk.StringVar()
+        ent = ttk.Entry(filter_row, textvariable=self.filter_var)
+        ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+        ent.bind("<KeyRelease>", lambda _e: self._repopulate())
+
+        self.listbox = tk.Listbox(self, height=14, exportselection=False)
         self.listbox.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
-        self._projects = projects
-        for p in projects:
-            self.listbox.insert(tk.END, f"{p.name}  [id {p.id}]")
-            if current and p.id == current.id:
-                self.listbox.selection_set(tk.END)
+        self.listbox.bind("<Double-Button-1>", lambda _e: self._ok())
+        self.listbox.bind("<Return>", lambda _e: self._ok())
 
         btns = ttk.Frame(self)
         btns.pack(fill=tk.X, padx=8, pady=8)
         ttk.Button(btns, text="Clear saved project", command=self._clear).pack(side=tk.LEFT)
         ttk.Button(btns, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
         ttk.Button(btns, text="Select", command=self._ok).pack(side=tk.RIGHT, padx=4)
+        self._repopulate()
+        ent.focus_set()
+
+    def _repopulate(self) -> None:
+        q = self.filter_var.get().strip().lower()
+        self.listbox.delete(0, tk.END)
+        self._visible = []
+        for p in self._all:
+            label = f"{p.name}  [id {p.id}]"
+            if q and q not in label.lower() and q not in (p.code or "").lower():
+                continue
+            self._visible.append(p)
+            self.listbox.insert(tk.END, label)
+            if self._current and p.id == self._current.id:
+                self.listbox.selection_set(tk.END)
+                self.listbox.see(tk.END)
+        if self._visible and not self.listbox.curselection():
+            self.listbox.selection_set(0)
 
     def _ok(self) -> None:
         sel = self.listbox.curselection()
         if not sel:
-            messagebox.showinfo(APP_NAME, "Select a project or Clear.")
+            messagebox.showinfo(APP_NAME, "Highlight a project, then click Select (or double-click).")
             return
-        self.selected = self._projects[sel[0]]
+        self.selected = self._visible[sel[0]]
         self.destroy()
 
     def _clear(self) -> None:
         self.cleared = True
+        self.destroy()
+
+
+class ReviewerPicker(tk.Toplevel):
+    def __init__(
+        self, master, reviewers: list[ReviewerInfo], current: Optional[ReviewerInfo]
+    ) -> None:
+        super().__init__(master)
+        self.title("Select reviewer")
+        self.selected: Optional[ReviewerInfo] = None
+        self._all = list(reviewers)
+        self._visible: list[ReviewerInfo] = []
+        self._current = current
+        apply_window_icon(self)
+        self.geometry("480x420")
+        self.transient(master)
+        self.grab_set()
+
+        ttk.Label(self, text="Active HumanUser reviewers:").pack(anchor=tk.W, padx=8, pady=4)
+        filter_row = ttk.Frame(self)
+        filter_row.pack(fill=tk.X, padx=8)
+        ttk.Label(filter_row, text="Filter:").pack(side=tk.LEFT)
+        self.filter_var = tk.StringVar()
+        ent = ttk.Entry(filter_row, textvariable=self.filter_var)
+        ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+        ent.bind("<KeyRelease>", lambda _e: self._repopulate())
+
+        self.listbox = tk.Listbox(self, height=14, exportselection=False)
+        self.listbox.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
+        self.listbox.bind("<Double-Button-1>", lambda _e: self._ok())
+        self.listbox.bind("<Return>", lambda _e: self._ok())
+
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=8, pady=8)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Select", command=self._ok).pack(side=tk.RIGHT, padx=4)
+        self._repopulate()
+        ent.focus_set()
+
+    def _repopulate(self) -> None:
+        q = self.filter_var.get().strip().lower()
+        self.listbox.delete(0, tk.END)
+        self._visible = []
+        for r in self._all:
+            label = f"{r.name}  ({r.login or 'no login'})  [id {r.id}]"
+            if q and q not in label.lower():
+                continue
+            self._visible.append(r)
+            self.listbox.insert(tk.END, label)
+            if self._current and r.id == self._current.id:
+                self.listbox.selection_set(tk.END)
+                self.listbox.see(tk.END)
+        if self._visible and not self.listbox.curselection():
+            self.listbox.selection_set(0)
+
+    def _ok(self) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Highlight a reviewer, then click Select (or double-click).")
+            return
+        self.selected = self._visible[sel[0]]
         self.destroy()
 
 
@@ -979,7 +1162,9 @@ def _fmt_size(n: Optional[int]) -> str:
 
 
 def run_app(app_data_dir: Optional[Path] = None) -> None:
+    configure_windows_app_identity()
     root = tk.Tk()
+    apply_window_icon(root)
     # ttk theme
     try:
         style = ttk.Style()
@@ -990,4 +1175,6 @@ def run_app(app_data_dir: Optional[Path] = None) -> None:
     except tk.TclError:
         pass
     AppController(root, app_data_dir=app_data_dir)
+    # Re-apply after window is mapped so the taskbar picks up the .ico.
+    root.after(300, lambda: apply_window_icon(root))
     root.mainloop()

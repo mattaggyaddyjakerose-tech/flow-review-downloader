@@ -28,7 +28,17 @@ class MockFlowClient(FlowClient):
         self.settings = settings or AppSettings(demo_mode=True, auth_method="mock")
         self.fixture_root = fixture_root or Path(__file__).resolve().parent.parent / "fixtures" / "mock_data"
         self.fixture_root.mkdir(parents=True, exist_ok=True)
-        self._reviewer = ReviewerInfo(id=42, name="Alex Reviewer", login="areviewer")
+        self._reviewers = [
+            ReviewerInfo(id=42, name="Alex Reviewer", login="areviewer"),
+            ReviewerInfo(id=43, name="Sam Artist", login="samartist"),
+            ReviewerInfo(id=44, name="Jordan Lead", login="jlead"),
+        ]
+        self._reviewer = self._reviewers[0]
+        if self.settings.reviewer_id:
+            for r in self._reviewers:
+                if r.id == self.settings.reviewer_id:
+                    self._reviewer = r
+                    break
         self._projects = [
             ProjectInfo(id=1001, name="Demo Game", code="DEMO"),
             ProjectInfo(id=1002, name="Other Title", code="OTHER"),
@@ -36,6 +46,11 @@ class MockFlowClient(FlowClient):
         self._ensure_fixtures()
 
     def connect(self) -> ReviewerInfo:
+        if self.settings.reviewer_id:
+            for r in self._reviewers:
+                if r.id == self.settings.reviewer_id:
+                    self._reviewer = r
+                    break
         return self._reviewer
 
     def list_projects(self) -> list[ProjectInfo]:
@@ -49,6 +64,16 @@ class MockFlowClient(FlowClient):
 
     def current_reviewer(self) -> ReviewerInfo:
         return self._reviewer
+
+    def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
+        q = (query or "").strip().lower()
+        if not q:
+            return list(self._reviewers)
+        return [
+            r
+            for r in self._reviewers
+            if q in (r.name or "").lower() or q in (r.login or "").lower()
+        ]
 
     def discover_schema(self) -> SchemaDiagnostic:
         return SchemaDiagnostic(
@@ -75,7 +100,9 @@ class MockFlowClient(FlowClient):
     ) -> list[dict[str, Any]]:
         if project_id != 1001:
             return []
-        if reviewer_id != self._reviewer.id:
+        # Demo catalog is shared across the mock reviewers so picker changes are testable.
+        known_ids = {r.id for r in self._reviewers}
+        if reviewer_id not in known_ids:
             return []
 
         start = _parse_iso(day_start_utc)

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v9).
+  One-click install of Flow Review Downloader for Windows (v10).
 
   Finds Python 3.11 or newer (including 3.14) via:
     1) Optional PythonPath.txt next to Install.bat (full path to python.exe)
@@ -491,6 +491,7 @@ function New-AppShortcut {
     param(
         [string]$ShortcutPath,
         [string]$Target,
+        [string]$Arguments = "",
         [string]$WorkDir,
         [string]$Icon
     )
@@ -501,8 +502,9 @@ function New-AppShortcut {
     $wsh = New-Object -ComObject WScript.Shell
     $sc = $wsh.CreateShortcut($ShortcutPath)
     $sc.TargetPath = $Target
+    if ($Arguments) { $sc.Arguments = $Arguments }
     $sc.WorkingDirectory = $WorkDir
-    $sc.WindowStyle = 7
+    $sc.WindowStyle = 1
     $sc.Description = "Autodesk Flow Daily Review Downloader"
     if ($Icon -and (Test-Path $Icon)) {
         $sc.IconLocation = ($Icon + ",0")
@@ -512,7 +514,7 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v9)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v10)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -661,8 +663,13 @@ Set-Content -Path (Join-Path $InstallRoot "python_used.txt") -Value $python -Enc
 
 $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
-New-AppShortcut -ShortcutPath $desktop -Target $Launcher -WorkDir $InstallRoot -Icon $IconPath
-New-AppShortcut -ShortcutPath $startMenu -Target $Launcher -WorkDir $InstallRoot -Icon $IconPath
+$venvPythonw = Join-Path $venvDir "Scripts\pythonw.exe"
+$shortcutTarget = $venvPythonw
+if (-not (Test-Path -LiteralPath $shortcutTarget)) { $shortcutTarget = $venvPython }
+# Point the .lnk at pythonw -m ... with the app .ico so Windows can bind the taskbar
+# icon to this process (app also sets AppUserModelID at startup).
+New-AppShortcut -ShortcutPath $desktop -Target $shortcutTarget -Arguments "-m flow_review_downloader" -WorkDir $InstallRoot -Icon $IconPath
+New-AppShortcut -ShortcutPath $startMenu -Target $shortcutTarget -Arguments "-m flow_review_downloader" -WorkDir $InstallRoot -Icon $IconPath
 Write-Ok "Desktop shortcut created"
 Write-Ok "Start Menu shortcut created"
 

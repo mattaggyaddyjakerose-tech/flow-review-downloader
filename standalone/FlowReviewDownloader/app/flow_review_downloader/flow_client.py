@@ -49,6 +49,10 @@ class FlowClient(ABC):
         ...
 
     @abstractmethod
+    def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
+        """Return HumanUser reviewers (optionally filtered by name/login)."""
+
+    @abstractmethod
     def discover_schema(self) -> SchemaDiagnostic:
         ...
 
@@ -175,6 +179,41 @@ class LiveFlowClient(FlowClient):
             self.connect()
         assert self._reviewer is not None
         return self._reviewer
+
+    def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
+        sg = self._require()
+        q = (query or "").strip()
+        if q:
+            filters: Any = {
+                "filter_operator": "and",
+                "filters": [
+                    ["sg_status_list", "is", "act"],
+                    {
+                        "filter_operator": "or",
+                        "filters": [
+                            ["name", "contains", q],
+                            ["login", "contains", q],
+                        ],
+                    },
+                ],
+            }
+        else:
+            filters = [["sg_status_list", "is", "act"]]
+        rows = sg.find(
+            "HumanUser",
+            filters,
+            ["id", "name", "login"],
+            order=[{"field_name": "name", "direction": "asc"}],
+            limit=200,
+        )
+        return [
+            ReviewerInfo(
+                id=r["id"],
+                name=r.get("name") or str(r["id"]),
+                login=r.get("login"),
+            )
+            for r in rows
+        ]
 
     def discover_schema(self) -> SchemaDiagnostic:
         sg = self._require()
