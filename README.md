@@ -2,6 +2,16 @@
 
 Windows desktop utility for external art reviewers. It opens Autodesk Flow Production Tracking Create (when installed), discovers the work assigned to you for a selected review day, lets you confirm which Maya Binary (`.mb`) and Substance 3D Painter (`.spp`) files to retrieve, and downloads only the checked payloads into a dated review folder.
 
+## Standalone install (no GitHub)
+
+For studio machines, use the packaged folder — no developer tools required:
+
+1. Copy `standalone/FlowReviewDownloader/` to the PC (or unzip `FlowReviewDownloader-standalone.zip`).
+2. Double-click **`Install.bat`**.
+3. Launch from the Desktop / Start Menu shortcut **Flow Review Downloader**.
+
+The installer places the program under `%LOCALAPPDATA%\Programs\FlowReviewDownloader`, creates shortcuts with the supplied icon, and starts in **Demo mode** so you can try it immediately. Uninstall with `Uninstall.bat`.
+
 **Demo mode works immediately with no Flow account.** Live mode requires studio-approved ShotGrid / Flow API credentials and a verified review-queue field mapping.
 
 ## What it does / does not do

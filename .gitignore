@@ -50,3 +50,7 @@ Desktop.ini
 # Windows installer leftovers
 *.msi
 Python*.exe
+
+# Generated standalone zip (folder under standalone/ is source of truth)
+standalone/*.zip
+web/
