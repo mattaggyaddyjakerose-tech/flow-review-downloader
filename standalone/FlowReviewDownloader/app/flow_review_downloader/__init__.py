@@ -1,5 +1,5 @@
 """Autodesk Flow Production Tracking — Daily Review Downloader."""
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 APP_NAME = "Flow Review Downloader"
 APP_DATA_DIRNAME = "FlowReviewDownloader"

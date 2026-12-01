@@ -13,11 +13,20 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 
+from urllib.parse import urlparse
+
 from . import APP_NAME, __version__
 from .archive_service import ArchiveLimits, eligible_payload_members, list_zip_members
 from .download_manager import DownloadManager, ProgressCallback
 from .filters import FilterConfig
-from .flow_client import FlowAuthError, FlowError, create_client, launch_flow_create
+from .flow_client import (
+    FlowAuthError,
+    FlowError,
+    FlowReviewerRequiredError,
+    LiveFlowClient,
+    create_client,
+    launch_flow_create,
+)
 from .models import (
     PreviewResult,
     ProjectInfo,
@@ -33,7 +42,9 @@ from .settings import (
     load_settings,
     save_settings,
     script_api_key_secret_name,
+    session_token_secret_name,
     store_secret,
+    user_password_secret_name,
 )
 
 log = logging.getLogger(__name__)
@@ -107,7 +118,8 @@ class AppController:
         ttk.Label(top, textvariable=self.project_var).pack(side=tk.LEFT, padx=8)
 
         self.demo_var = tk.StringVar(value="")
-        ttk.Label(top, textvariable=self.demo_var, foreground="#a60").pack(side=tk.RIGHT)
+        self.mode_label = ttk.Label(top, textvariable=self.demo_var, foreground="#a60")
+        self.mode_label.pack(side=tk.RIGHT)
 
         body = ttk.Frame(self.root)
         body.pack(fill=tk.BOTH, expand=True, **pad)
@@ -154,38 +166,69 @@ class AppController:
 
         ttk.Label(self.root, textvariable=self.status_var).pack(fill=tk.X, padx=8, pady=4)
 
-    def _startup(self) -> None:
+    def _refresh_mode_badge(self) -> None:
         if self.settings.demo_mode:
-            self.demo_var.set("DEMO MODE")
-        else:
-            self.demo_var.set("LIVE")
+            self.demo_var.set("DEMO MODE (sample data)")
+            self.mode_label.configure(foreground="#a60")
+            return
+        site = (self.settings.site_url or "").strip()
+        if not site:
+            self.demo_var.set("LIVE (not configured — open Settings)")
+            self.mode_label.configure(foreground="#b00")
+            return
+        host = urlparse(site if "://" in site else "https://" + site).hostname or site
+        self.demo_var.set(f"LIVE — {host}")
+        self.mode_label.configure(foreground="#060")
 
+    def _startup(self) -> None:
+        self._refresh_mode_badge()
+
+        # In live mode without a configured site yet, don't loop on auth errors at startup.
+        if not self.settings.demo_mode and not (self.settings.site_url or "").strip():
+            self.project = None
+            self.reviewer = None
+            self.project_var.set("(configure Flow in Settings)")
+            self.reviewer_var.set("(configure Flow in Settings)")
+            self.status_var.set("Live mode: open Settings to enter your Flow URL and credentials")
+            self._refresh_dest_preview()
+            return
+
+        connected = False
         try:
             self.reviewer = self.client.connect()
             self._set_reviewer_label(self.reviewer)
+            connected = True
+        except FlowReviewerRequiredError as exc:
+            self.reviewer = None
+            self.reviewer_var.set("(click Reviewer… to select)")
+            self.status_var.set(str(exc))
+            connected = True
         except Exception as exc:
-            self.reviewer_var.set("(not authenticated — click Reviewer or Settings)")
+            self.reviewer = None
+            self.reviewer_var.set("(not connected — check Settings)")
             self.status_var.set(f"Auth: {exc}")
-            if not self.settings.demo_mode and not self.settings.reviewer_id:
-                self.root.after(200, self._on_reviewer)
 
-        if self.settings.project_id:
-            proj = self.client.get_project(self.settings.project_id)
-            if proj is None:
-                messagebox.showwarning(
-                    APP_NAME,
-                    f"Stored project id {self.settings.project_id} is not accessible. "
-                    "Select a project.",
-                )
-                self.settings.project_id = None
-                self.settings.project_name = ""
-                save_settings(self.settings, self.app_data_dir)
-                self._on_project()
+        if connected:
+            if self.settings.project_id:
+                try:
+                    proj = self.client.get_project(self.settings.project_id)
+                except Exception:
+                    proj = None
+                if proj is None:
+                    self.settings.project_id = None
+                    self.settings.project_name = ""
+                    save_settings(self.settings, self.app_data_dir)
+                    self.project = None
+                    self.project_var.set("(click Project… to select)")
+                    self._on_project()
+                else:
+                    self.project = proj
+                    self.project_var.set(f"{proj.name} (id {proj.id})")
             else:
-                self.project = proj
-                self.project_var.set(f"{proj.name} (id {proj.id})")
+                self._on_project()
         else:
-            self._on_project()
+            self.project = None
+            self.project_var.set("(not connected)")
 
         if not self.settings.output_root:
             self._browse_destination(required=True)
@@ -246,6 +289,16 @@ class AppController:
             return
         try:
             projects = self.client.list_projects()
+        except FlowAuthError as exc:
+            if not self.settings.demo_mode and messagebox.askyesno(
+                APP_NAME,
+                f"Could not connect to Flow to list projects:\n{exc}\n\n"
+                "Open Settings to configure your Flow site and credentials?",
+            ):
+                self._open_settings()
+            else:
+                messagebox.showerror(APP_NAME, f"Could not list projects:\n{exc}")
+            return
         except Exception as exc:
             messagebox.showerror(APP_NAME, f"Could not list projects:\n{exc}")
             return
@@ -257,7 +310,9 @@ class AppController:
                 "and connect to your Flow site for studio projects.",
             )
             return
-        picker = ProjectPicker(self.root, projects, self.project)
+        picker = ProjectPicker(
+            self.root, projects, self.project, demo_mode=self.settings.demo_mode
+        )
         self.root.wait_window(picker)
         if picker.cleared:
             self.project = None
@@ -283,17 +338,25 @@ class AppController:
             return
         try:
             reviewers = self.client.list_reviewers()
-        except Exception as exc:
-            messagebox.showerror(
+        except FlowAuthError as exc:
+            if not self.settings.demo_mode and messagebox.askyesno(
                 APP_NAME,
-                f"Could not list reviewers:\n{exc}\n\n"
-                "Configure Flow site / script auth in Settings first (live mode).",
-            )
+                f"Could not connect to Flow to list reviewers:\n{exc}\n\n"
+                "Open Settings to configure your Flow site and credentials?",
+            ):
+                self._open_settings()
+            else:
+                messagebox.showerror(APP_NAME, f"Could not list reviewers:\n{exc}")
+            return
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Could not list reviewers:\n{exc}")
             return
         if not reviewers:
             messagebox.showwarning(APP_NAME, "No active HumanUser reviewers were returned.")
             return
-        picker = ReviewerPicker(self.root, reviewers, self.reviewer)
+        picker = ReviewerPicker(
+            self.root, reviewers, self.reviewer, demo_mode=self.settings.demo_mode
+        )
         self.root.wait_window(picker)
         if not picker.selected:
             return
@@ -311,24 +374,87 @@ class AppController:
         self.status_var.set("Reviewer updated - previous preview invalidated")
 
     def _open_settings(self, first_run: bool = False) -> None:
+        was_demo = self.settings.demo_mode
         dlg = SettingsDialog(self.root, self.settings, first_run=first_run)
         self.root.wait_window(dlg)
-        if dlg.result:
-            self.settings = dlg.result
-            save_settings(self.settings, self.app_data_dir)
-            self.client = create_client(self.settings)
-            self.overdue_var.set(self.settings.include_overdue)
-            self.demo_var.set("DEMO MODE" if self.settings.demo_mode else "LIVE")
-            try:
-                self.reviewer = self.client.connect()
-                self._set_reviewer_label(self.reviewer)
-            except Exception as exc:
-                self.status_var.set(str(exc))
+        if not dlg.result:
+            return
+
+        self.settings = dlg.result
+        switched_mode = was_demo != self.settings.demo_mode
+        if switched_mode:
+            # Clear stale IDs from the other mode so Demo projects/reviewers never bleed into Live.
+            self.project = None
+            self.reviewer = None
+            self.preview = None
+            self.settings.project_id = None
+            self.settings.project_name = ""
+            if was_demo and not self.settings.demo_mode:
+                # Only clear demo reviewer id (42/43/44) if user didn't explicitly type a new live id.
+                if self.settings.reviewer_id in (42, 43, 44):
+                    self.settings.reviewer_id = None
+                    self.settings.reviewer_name = ""
+            else:
+                self.settings.reviewer_id = None
+                self.settings.reviewer_name = ""
+            self.project_var.set("(no project)")
+            self.reviewer_var.set("(no reviewer)")
+
+        save_settings(self.settings, self.app_data_dir)
+        self.client = create_client(self.settings)
+        self.overdue_var.set(self.settings.include_overdue)
+        self._refresh_mode_badge()
+        self._refresh_dest_preview()
+
+        connected = False
+        try:
+            self.reviewer = self.client.connect()
+            self._set_reviewer_label(self.reviewer)
+            if self.reviewer:
+                self.settings.reviewer_id = self.reviewer.id
+                self.settings.reviewer_name = self.reviewer.name
+                save_settings(self.settings, self.app_data_dir)
+            connected = True
+            self.status_var.set(
+                "DEMO MODE active" if self.settings.demo_mode else "Connected to live Flow"
+            )
+        except FlowReviewerRequiredError as exc:
+            self.reviewer = None
+            self.reviewer_var.set("(click Reviewer… to select)")
+            self.status_var.set(str(exc))
+            connected = True
+        except Exception as exc:
+            self.reviewer = None
+            self.reviewer_var.set("(not connected — check Settings)")
+            self.project = None
+            self.project_var.set("(not connected)")
+            self.status_var.set(f"Auth: {exc}")
+            messagebox.showerror(
+                APP_NAME,
+                f"Settings saved, but Flow connection failed:\n\n{exc}",
+            )
+            return
+
+        if connected:
             if self.settings.project_id:
-                self.project = self.client.get_project(self.settings.project_id)
+                try:
+                    self.project = self.client.get_project(self.settings.project_id)
+                except Exception:
+                    self.project = None
                 if self.project:
                     self.project_var.set(f"{self.project.name} (id {self.project.id})")
-            self._refresh_dest_preview()
+                else:
+                    self.settings.project_id = None
+                    self.settings.project_name = ""
+                    self.project_var.set("(click Project… to select)")
+            else:
+                self.project_var.set("(click Project… to select)")
+            if switched_mode and not self.settings.demo_mode:
+                messagebox.showinfo(
+                    APP_NAME,
+                    "Connected to live Flow!\n\n"
+                    "Now click 'Project…' and 'Reviewer…' to select your Flow project and user.",
+                )
 
     def _run_diagnostics(self) -> None:
         try:
@@ -360,6 +486,11 @@ class AppController:
         if not self.reviewer:
             try:
                 self.reviewer = self.client.connect()
+                self._set_reviewer_label(self.reviewer)
+            except FlowReviewerRequiredError:
+                messagebox.showwarning(APP_NAME, "Select a reviewer first.")
+                self._on_reviewer()
+                return
             except Exception as exc:
                 messagebox.showerror(APP_NAME, f"Authentication failed:\n{exc}")
                 return
@@ -423,9 +554,15 @@ class AppController:
 
 
 class ProjectPicker(tk.Toplevel):
-    def __init__(self, master, projects: list[ProjectInfo], current: Optional[ProjectInfo]) -> None:
+    def __init__(
+        self,
+        master,
+        projects: list[ProjectInfo],
+        current: Optional[ProjectInfo],
+        demo_mode: bool = False,
+    ) -> None:
         super().__init__(master)
-        self.title("Select project")
+        self.title("Select project" + (" (DEMO MODE)" if demo_mode else " (Live Flow)"))
         self.selected: Optional[ProjectInfo] = None
         self.cleared = False
         self._all = list(projects)
@@ -436,7 +573,12 @@ class ProjectPicker(tk.Toplevel):
         self.transient(master)
         self.grab_set()
 
-        ttk.Label(self, text="Projects accessible to this account:").pack(anchor=tk.W, padx=8, pady=4)
+        header_text = (
+            "Sample DEMO projects (turn off Demo mode in Settings for live Flow):"
+            if demo_mode
+            else "Projects accessible on your live Flow site:"
+        )
+        ttk.Label(self, text=header_text).pack(anchor=tk.W, padx=8, pady=4)
         filter_row = ttk.Frame(self)
         filter_row.pack(fill=tk.X, padx=8)
         ttk.Label(filter_row, text="Filter:").pack(side=tk.LEFT)
@@ -489,10 +631,14 @@ class ProjectPicker(tk.Toplevel):
 
 class ReviewerPicker(tk.Toplevel):
     def __init__(
-        self, master, reviewers: list[ReviewerInfo], current: Optional[ReviewerInfo]
+        self,
+        master,
+        reviewers: list[ReviewerInfo],
+        current: Optional[ReviewerInfo],
+        demo_mode: bool = False,
     ) -> None:
         super().__init__(master)
-        self.title("Select reviewer")
+        self.title("Select reviewer" + (" (DEMO MODE)" if demo_mode else " (Live Flow)"))
         self.selected: Optional[ReviewerInfo] = None
         self._all = list(reviewers)
         self._visible: list[ReviewerInfo] = []
@@ -502,7 +648,12 @@ class ReviewerPicker(tk.Toplevel):
         self.transient(master)
         self.grab_set()
 
-        ttk.Label(self, text="Active HumanUser reviewers:").pack(anchor=tk.W, padx=8, pady=4)
+        header_text = (
+            "Sample DEMO users (turn off Demo mode in Settings for live Flow):"
+            if demo_mode
+            else "Active HumanUser reviewers on your live Flow site:"
+        )
+        ttk.Label(self, text=header_text).pack(anchor=tk.W, padx=8, pady=4)
         filter_row = ttk.Frame(self)
         filter_row.pack(fill=tk.X, padx=8)
         ttk.Label(filter_row, text="Filter:").pack(side=tk.LEFT)
@@ -554,92 +705,122 @@ class SettingsDialog(tk.Toplevel):
         self.title("Settings" + (" — first run" if first_run else ""))
         self.result: Optional[AppSettings] = None
         apply_window_icon(self)
-        self.geometry("560x520")
+        self.geometry("620x590")
         self.transient(master)
         self.grab_set()
 
         self._settings = settings
         frm = ttk.Frame(self)
         frm.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
+        frm.columnconfigure(1, weight=1)
 
         self.demo_var = tk.BooleanVar(value=settings.demo_mode)
         ttk.Checkbutton(
             frm,
-            text="Demo mode (mock data — no Flow account required)",
+            text="Demo mode (sample data — no Flow account required)",
             variable=self.demo_var,
-        ).grid(row=0, column=0, columnspan=3, sticky=tk.W)
+            command=self._sync_auth_ui,
+        ).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, 6))
 
-        ttk.Label(frm, text="Flow site URL:").grid(row=1, column=0, sticky=tk.W)
+        ttk.Label(frm, text="Flow site URL:").grid(row=1, column=0, sticky=tk.W, pady=2)
         self.site_var = tk.StringVar(value=settings.site_url)
-        ttk.Entry(frm, textvariable=self.site_var, width=48).grid(row=1, column=1, columnspan=2, sticky=tk.EW)
+        self.site_entry = ttk.Entry(frm, textvariable=self.site_var, width=48)
+        self.site_entry.grid(row=1, column=1, columnspan=2, sticky=tk.EW, pady=2)
 
-        ttk.Label(frm, text="Auth method:").grid(row=2, column=0, sticky=tk.W)
-        self.auth_var = tk.StringVar(value=settings.auth_method)
-        ttk.Combobox(
-            frm, textvariable=self.auth_var, values=["mock", "script"], state="readonly", width=16
-        ).grid(row=2, column=1, sticky=tk.W)
+        ttk.Label(frm, text="Auth method:").grid(row=2, column=0, sticky=tk.W, pady=2)
+        initial_auth = (settings.auth_method or "script").strip().lower()
+        if initial_auth not in ("script", "user", "session"):
+            initial_auth = "script"
+        self.auth_var = tk.StringVar(value=initial_auth)
+        self.auth_combo = ttk.Combobox(
+            frm,
+            textvariable=self.auth_var,
+            values=["script", "user", "session"],
+            state="readonly",
+            width=16,
+        )
+        self.auth_combo.grid(row=2, column=1, sticky=tk.W, pady=2)
+        self.auth_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_auth_ui())
 
-        ttk.Label(frm, text="Script name:").grid(row=3, column=0, sticky=tk.W)
-        self.script_var = tk.StringVar(value=settings.script_name)
-        ttk.Entry(frm, textvariable=self.script_var, width=32).grid(row=3, column=1, sticky=tk.W)
-
-        ttk.Label(frm, text="Script API key:").grid(row=4, column=0, sticky=tk.W)
-        self.api_key_var = tk.StringVar(value="")
-        ttk.Entry(frm, textvariable=self.api_key_var, show="*", width=32).grid(row=4, column=1, sticky=tk.W)
-        ttk.Label(frm, text="(stored in OS keyring, leave blank to keep)").grid(
-            row=4, column=2, sticky=tk.W
+        self.auth_hint_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.auth_hint_var, foreground="#555", wraplength=440).grid(
+            row=3, column=1, columnspan=2, sticky=tk.W, pady=(0, 4)
         )
 
-        ttk.Label(frm, text="Reviewer HumanUser id:").grid(row=5, column=0, sticky=tk.W)
+        self.ident_label_var = tk.StringVar(value="Script name:")
+        ttk.Label(frm, textvariable=self.ident_label_var).grid(row=4, column=0, sticky=tk.W, pady=2)
+        initial_ident = (
+            settings.user_login if initial_auth == "user" else settings.script_name
+        )
+        self.ident_var = tk.StringVar(value=initial_ident)
+        self.ident_entry = ttk.Entry(frm, textvariable=self.ident_var, width=32)
+        self.ident_entry.grid(row=4, column=1, sticky=tk.EW, pady=2)
+
+        self.secret_label_var = tk.StringVar(value="Script API key:")
+        ttk.Label(frm, textvariable=self.secret_label_var).grid(row=5, column=0, sticky=tk.W, pady=2)
+        self.secret_var = tk.StringVar(value="")
+        self.secret_entry = ttk.Entry(frm, textvariable=self.secret_var, show="*", width=32)
+        self.secret_entry.grid(row=5, column=1, sticky=tk.EW, pady=2)
+        ttk.Label(frm, text="(stored in OS keyring, blank to keep)").grid(
+            row=5, column=2, sticky=tk.W, padx=(6, 0)
+        )
+
+        ttk.Label(frm, text="Reviewer HumanUser id:").grid(row=6, column=0, sticky=tk.W, pady=2)
         self.reviewer_id_var = tk.StringVar(
             value=str(settings.reviewer_id) if settings.reviewer_id else ""
         )
-        ttk.Entry(frm, textvariable=self.reviewer_id_var, width=16).grid(row=5, column=1, sticky=tk.W)
+        self.reviewer_id_entry = ttk.Entry(frm, textvariable=self.reviewer_id_var, width=16)
+        self.reviewer_id_entry.grid(row=6, column=1, sticky=tk.W, pady=2)
+        ttk.Label(frm, text="(optional — pick with Reviewer… on main window)").grid(
+            row=6, column=2, sticky=tk.W, padx=(6, 0)
+        )
 
-        ttk.Label(frm, text="Output root:").grid(row=6, column=0, sticky=tk.W)
+        ttk.Label(frm, text="Output root:").grid(row=7, column=0, sticky=tk.W, pady=2)
         self.out_var = tk.StringVar(value=settings.output_root)
-        ttk.Entry(frm, textvariable=self.out_var, width=40).grid(row=6, column=1, sticky=tk.EW)
-        ttk.Button(frm, text="Browse…", command=self._browse_out).grid(row=6, column=2, sticky=tk.W)
+        ttk.Entry(frm, textvariable=self.out_var, width=40).grid(row=7, column=1, sticky=tk.EW, pady=2)
+        ttk.Button(frm, text="Browse…", command=self._browse_out).grid(row=7, column=2, sticky=tk.W, padx=(6, 0))
 
-        ttk.Label(frm, text="Create.exe path:").grid(row=7, column=0, sticky=tk.W)
+        ttk.Label(frm, text="Create.exe path:").grid(row=8, column=0, sticky=tk.W, pady=2)
         self.create_var = tk.StringVar(value=settings.create_launch_path)
-        ttk.Entry(frm, textvariable=self.create_var, width=40).grid(row=7, column=1, sticky=tk.EW)
-        ttk.Button(frm, text="Browse…", command=self._browse_create).grid(row=7, column=2, sticky=tk.W)
+        ttk.Entry(frm, textvariable=self.create_var, width=40).grid(row=8, column=1, sticky=tk.EW, pady=2)
+        ttk.Button(frm, text="Browse…", command=self._browse_create).grid(row=8, column=2, sticky=tk.W, padx=(6, 0))
 
-        ttk.Label(frm, text="Timezone:").grid(row=8, column=0, sticky=tk.W)
+        ttk.Label(frm, text="Timezone:").grid(row=9, column=0, sticky=tk.W, pady=2)
         self.tz_var = tk.StringVar(value=settings.timezone)
-        ttk.Entry(frm, textvariable=self.tz_var, width=24).grid(row=8, column=1, sticky=tk.W)
+        ttk.Entry(frm, textvariable=self.tz_var, width=24).grid(row=9, column=1, sticky=tk.W, pady=2)
 
         self.skip_zip_var = tk.BooleanVar(value=settings.skip_unresolved_zips)
         ttk.Checkbutton(
             frm,
             text="Strict: skip unresolved ZIPs entirely (no inspection downloads)",
             variable=self.skip_zip_var,
-        ).grid(row=9, column=0, columnspan=3, sticky=tk.W)
+        ).grid(row=10, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         self.props_var = tk.BooleanVar(value=settings.treat_props_as_items)
         ttk.Checkbutton(
             frm,
             text="Treat Prop/Props as Items (only if verified for this project)",
             variable=self.props_var,
-        ).grid(row=10, column=0, columnspan=3, sticky=tk.W)
+        ).grid(row=11, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         ttk.Label(frm, text="Pending status codes (comma-separated):").grid(
-            row=11, column=0, sticky=tk.W
+            row=12, column=0, sticky=tk.W, pady=2
         )
         self.status_var = tk.StringVar(value=",".join(settings.queue.pending_statuses))
-        ttk.Entry(frm, textvariable=self.status_var, width=40).grid(row=11, column=1, columnspan=2, sticky=tk.EW)
+        ttk.Entry(frm, textvariable=self.status_var, width=40).grid(row=12, column=1, columnspan=2, sticky=tk.EW, pady=2)
 
-        ttk.Label(frm, text="Reviewer field:").grid(row=12, column=0, sticky=tk.W)
+        ttk.Label(frm, text="Reviewer field:").grid(row=13, column=0, sticky=tk.W, pady=2)
         self.rev_field_var = tk.StringVar(value=settings.queue.reviewer_field)
-        ttk.Entry(frm, textvariable=self.rev_field_var, width=32).grid(row=12, column=1, sticky=tk.W)
+        ttk.Entry(frm, textvariable=self.rev_field_var, width=32).grid(row=13, column=1, sticky=tk.W, pady=2)
 
-        ttk.Label(frm, text="Due date field:").grid(row=13, column=0, sticky=tk.W)
+        ttk.Label(frm, text="Due date field:").grid(row=14, column=0, sticky=tk.W, pady=2)
         self.due_field_var = tk.StringVar(value=settings.queue.due_date_field)
-        ttk.Entry(frm, textvariable=self.due_field_var, width=32).grid(row=13, column=1, sticky=tk.W)
+        ttk.Entry(frm, textvariable=self.due_field_var, width=32).grid(row=14, column=1, sticky=tk.W, pady=2)
 
         btns = ttk.Frame(self)
         btns.pack(fill=tk.X, padx=10, pady=8)
+        self.test_btn = ttk.Button(btns, text="Test Connection", command=self._test_connection)
+        self.test_btn.pack(side=tk.LEFT)
         ttk.Button(btns, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
         ttk.Button(btns, text="Save", command=self._save).pack(side=tk.RIGHT, padx=4)
 
@@ -647,8 +828,117 @@ class SettingsDialog(tk.Toplevel):
             ttk.Label(
                 self,
                 text="First run: choose an output folder. Demo mode is on by default.",
-                wraplength=520,
+                wraplength=560,
             ).pack(padx=10, pady=4)
+
+        self._last_auth = initial_auth
+        self._sync_auth_ui()
+
+    def _sync_auth_ui(self) -> None:
+        demo = bool(self.demo_var.get())
+        method = (self.auth_var.get() or "script").strip().lower()
+        if method not in ("script", "user", "session"):
+            method = "script"
+            self.auth_var.set(method)
+
+        # Preserve script_name vs user_login separately when switching auth_method.
+        if method != self._last_auth:
+            cur_val = self.ident_var.get().strip()
+            if self._last_auth == "script":
+                self._settings.script_name = cur_val
+            elif self._last_auth == "user":
+                self._settings.user_login = cur_val
+            if method == "script":
+                self.ident_var.set(self._settings.script_name)
+            elif method == "user":
+                self.ident_var.set(self._settings.user_login)
+            else:
+                self.ident_var.set("")
+            self._last_auth = method
+
+        if method == "script":
+            self.ident_label_var.set("Script name:")
+            self.secret_label_var.set("Script API key:")
+            self.auth_hint_var.set(
+                "Admin -> Scripts in Flow: enter Script Name + Application Key."
+            )
+        elif method == "user":
+            self.ident_label_var.set("User login / email:")
+            self.secret_label_var.set("PAT / Password:")
+            self.auth_hint_var.set(
+                "Your Flow login (or email) + Personal Access Token (Account Settings -> Personal Access Token)."
+            )
+        else:
+            self.ident_label_var.set("(not used):")
+            self.secret_label_var.set("Session token:")
+            self.auth_hint_var.set(
+                "Paste a Flow session token (used for SSO / Autodesk ID sites without a Script key)."
+            )
+
+        live_state = tk.DISABLED if demo else tk.NORMAL
+        combo_state = tk.DISABLED if demo else "readonly"
+        self.site_entry.configure(state=live_state)
+        self.auth_combo.configure(state=combo_state)
+        self.ident_entry.configure(state=tk.DISABLED if (demo or method == "session") else tk.NORMAL)
+        self.secret_entry.configure(state=live_state)
+        self.test_btn.configure(state=live_state)
+        if demo:
+            self.auth_hint_var.set("Uncheck Demo mode above to connect to your live Autodesk Flow site.")
+
+    def _build_candidate_settings(self) -> tuple[AppSettings, str]:
+        from dataclasses import replace
+
+        s = replace(self._settings)
+        s.queue = replace(self._settings.queue)
+        s.demo_mode = bool(self.demo_var.get())
+        site = self.site_var.get().strip().rstrip("/")
+        if site and not site.startswith(("http://", "https://")):
+            site = "https://" + site
+        s.site_url = site
+        method = (self.auth_var.get() or "script").strip().lower()
+        if s.demo_mode:
+            s.auth_method = "mock"
+        else:
+            s.auth_method = method if method in ("script", "user", "session") else "script"
+
+        ident = self.ident_var.get().strip()
+        if s.auth_method == "script":
+            s.script_name = ident
+        elif s.auth_method == "user":
+            s.user_login = ident
+
+        s.output_root = self.out_var.get().strip()
+        s.create_launch_path = self.create_var.get().strip()
+        s.timezone = self.tz_var.get().strip() or "local"
+        s.skip_unresolved_zips = bool(self.skip_zip_var.get())
+        s.treat_props_as_items = bool(self.props_var.get())
+        rid = self.reviewer_id_var.get().strip()
+        s.reviewer_id = int(rid) if rid.isdigit() else None
+        s.queue.pending_statuses = [
+            p.strip() for p in self.status_var.get().split(",") if p.strip()
+        ]
+        s.queue.reviewer_field = self.rev_field_var.get().strip()
+        s.queue.due_date_field = self.due_field_var.get().strip()
+        return s, self.secret_var.get().strip()
+
+    def _test_connection(self) -> None:
+        candidate, secret = self._build_candidate_settings()
+        if candidate.demo_mode:
+            messagebox.showinfo(APP_NAME, "Demo mode is checked — uncheck it to test a live Flow connection.")
+            return
+        try:
+            self.configure(cursor="watch")
+            self.update_idletasks()
+            client = LiveFlowClient(candidate, secret_override=secret or None)
+            ok, msg, auto_rev = client.test_connection()
+        finally:
+            self.configure(cursor="")
+        if ok:
+            if auto_rev and not self.reviewer_id_var.get().strip():
+                self.reviewer_id_var.set(str(auto_rev.id))
+            messagebox.showinfo("Flow Connection Test — OK", msg)
+        else:
+            messagebox.showerror("Flow Connection Test — Failed", msg)
 
     def _browse_out(self) -> None:
         path = filedialog.askdirectory(title="Review output root")
@@ -664,30 +954,40 @@ class SettingsDialog(tk.Toplevel):
             self.create_var.set(path)
 
     def _save(self) -> None:
-        s = self._settings
-        s.demo_mode = bool(self.demo_var.get())
-        s.site_url = self.site_var.get().strip()
-        s.auth_method = "mock" if s.demo_mode else self.auth_var.get().strip() or "script"
-        s.script_name = self.script_var.get().strip()
-        s.output_root = self.out_var.get().strip()
-        s.create_launch_path = self.create_var.get().strip()
-        s.timezone = self.tz_var.get().strip() or "local"
-        s.skip_unresolved_zips = bool(self.skip_zip_var.get())
-        s.treat_props_as_items = bool(self.props_var.get())
-        rid = self.reviewer_id_var.get().strip()
-        s.reviewer_id = int(rid) if rid.isdigit() else None
-        s.queue.pending_statuses = [
-            p.strip() for p in self.status_var.get().split(",") if p.strip()
-        ]
-        s.queue.reviewer_field = self.rev_field_var.get().strip()
-        s.queue.due_date_field = self.due_field_var.get().strip()
+        s, secret = self._build_candidate_settings()
 
         if not s.output_root:
             messagebox.showwarning(APP_NAME, "Output root is required.")
             return
-        api_key = self.api_key_var.get()
-        if api_key and s.site_url and s.script_name:
-            store_secret(script_api_key_secret_name(s.site_url, s.script_name), api_key)
+
+        if not s.demo_mode:
+            if not s.site_url:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "Flow site URL is required in Live mode.\n"
+                    "Example: https://yourstudio.shotgrid.autodesk.com",
+                )
+                return
+            if s.auth_method == "script" and not s.script_name:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "Script name is required for 'script' auth (or switch Auth method to 'user' or 'session').",
+                )
+                return
+            if s.auth_method == "user" and not s.user_login:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "User login / email is required for 'user' auth.",
+                )
+                return
+
+        if secret and s.site_url:
+            if s.auth_method == "script" and s.script_name:
+                store_secret(script_api_key_secret_name(s.site_url, s.script_name), secret)
+            elif s.auth_method == "user" and s.user_login:
+                store_secret(user_password_secret_name(s.site_url, s.user_login), secret)
+            elif s.auth_method == "session":
+                store_secret(session_token_secret_name(s.site_url), secret)
 
         self.result = s
         self.destroy()

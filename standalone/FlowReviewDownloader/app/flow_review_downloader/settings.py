@@ -48,9 +48,11 @@ class QueueMapping:
 @dataclass
 class AppSettings:
     site_url: str = ""
-    auth_method: str = "script"  # script | session | mock
+    auth_method: str = "script"  # script | user | session | mock
     # Script-user login name only — never the API key
     script_name: str = ""
+    # HumanUser login/email for 'user' auth — never the password/PAT
+    user_login: str = ""
     project_id: Optional[int] = None
     project_name: str = ""
     output_root: str = ""
@@ -117,7 +119,11 @@ def load_settings(app_data_dir: Optional[Path] = None) -> AppSettings:
         data = json.load(fh)
     if not isinstance(data, dict):
         raise ValueError(f"Corrupt settings file: {path}")
-    return AppSettings.from_dict(data)
+    settings = AppSettings.from_dict(data)
+    # Recover cleanly if an older build saved demo_mode=False with auth_method='mock'.
+    if not settings.demo_mode and settings.auth_method == "mock":
+        settings.auth_method = "script"
+    return settings
 
 
 def save_settings(settings: AppSettings, app_data_dir: Optional[Path] = None) -> Path:
@@ -223,3 +229,11 @@ def delete_secret(key: str) -> None:
 
 def script_api_key_secret_name(site_url: str, script_name: str) -> str:
     return f"script_api_key::{site_url.strip().rstrip('/')}::{script_name}"
+
+
+def user_password_secret_name(site_url: str, user_login: str) -> str:
+    return f"user_password::{site_url.strip().rstrip('/')}::{user_login}"
+
+
+def session_token_secret_name(site_url: str) -> str:
+    return f"session_token::{site_url.strip().rstrip('/')}"

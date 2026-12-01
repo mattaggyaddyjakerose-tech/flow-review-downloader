@@ -16,7 +16,13 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from .models import ProjectInfo, ReviewerInfo, SchemaDiagnostic, SourceFile
-from .settings import AppSettings, load_secret, script_api_key_secret_name
+from .settings import (
+    AppSettings,
+    load_secret,
+    script_api_key_secret_name,
+    session_token_secret_name,
+    user_password_secret_name,
+)
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +33,10 @@ class FlowError(Exception):
 
 class FlowAuthError(FlowError):
     pass
+
+
+class FlowReviewerRequiredError(FlowAuthError):
+    """Transport is authenticated to Flow, but no HumanUser reviewer is selected yet."""
 
 
 class FlowClient(ABC):
@@ -51,6 +61,10 @@ class FlowClient(ABC):
     @abstractmethod
     def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
         """Return HumanUser reviewers (optionally filtered by name/login)."""
+
+    @abstractmethod
+    def test_connection(self) -> tuple[bool, str, Optional[ReviewerInfo]]:
+        """Verify connection without requiring a reviewer. Returns (ok, message, auto_reviewer)."""
 
     @abstractmethod
     def discover_schema(self) -> SchemaDiagnostic:
@@ -79,7 +93,7 @@ class FlowClient(ABC):
 
 
 def create_client(settings: AppSettings) -> FlowClient:
-    if settings.demo_mode or settings.auth_method == "mock":
+    if settings.demo_mode:
         from .mock_flow_client import MockFlowClient
 
         return MockFlowClient(settings)
@@ -89,68 +103,156 @@ def create_client(settings: AppSettings) -> FlowClient:
 class LiveFlowClient(FlowClient):
     """Production adapter using shotgun_api3 (read-only usage)."""
 
-    def __init__(self, settings: AppSettings) -> None:
+    def __init__(
+        self, settings: AppSettings, secret_override: Optional[str] = None
+    ) -> None:
         self.settings = settings
+        self._secret_override = secret_override
         self._sg = None
         self._reviewer: Optional[ReviewerInfo] = None
 
-    def connect(self) -> ReviewerInfo:
+    def _connect_transport(self):
+        """Establish and verify the shotgun_api3 session without requiring reviewer_id."""
+        if self._sg is not None:
+            return self._sg
         try:
             import shotgun_api3
         except ImportError as exc:
             raise FlowError(
-                "shotgun_api3 is not installed. Run setup.ps1 / pip install -r requirements.txt"
+                "shotgun_api3 is not installed. Run Install.bat or pip install -r requirements.txt"
             ) from exc
 
         site = (self.settings.site_url or "").strip().rstrip("/")
         if not site:
-            raise FlowAuthError("Flow site URL is not configured")
-        if self.settings.auth_method != "script":
             raise FlowAuthError(
-                f"Auth method {self.settings.auth_method!r} is not implemented in this build; "
-                "use script-user credentials or demo mode"
+                "Flow site URL is not configured. Open Settings and enter your Flow URL "
+                "(for example https://yourstudio.shotgrid.autodesk.com)."
             )
-        script_name = (self.settings.script_name or "").strip()
-        if not script_name:
-            raise FlowAuthError("Script name is not configured")
-        api_key = load_secret(script_api_key_secret_name(site, script_name))
-        if not api_key:
-            raise FlowAuthError(
-                "Script API key not found in credential storage. "
-                "Enter it in Settings — it is never stored in settings.json."
-            )
+        if not site.startswith(("http://", "https://")):
+            site = "https://" + site
+
+        method = (self.settings.auth_method or "script").strip().lower()
+        if method == "mock":
+            method = "script"
+
         try:
-            self._sg = shotgun_api3.Shotgun(site, script_name, api_key)
-            # Prefer an explicit reviewer identity stored after human login mapping.
-            # Script users are not human reviewers; settings.reviewer_id must be set.
-            if self.settings.reviewer_id:
-                user = self._sg.find_one(
-                    "HumanUser",
-                    [["id", "is", self.settings.reviewer_id]],
-                    ["id", "name", "login"],
-                )
-                if not user:
+            if method == "script":
+                script_name = (self.settings.script_name or "").strip()
+                if not script_name:
                     raise FlowAuthError(
-                        f"Stored reviewer id {self.settings.reviewer_id} is not accessible"
+                        "Script name is not configured. Open Settings and enter your Flow Script name "
+                        "(or switch Auth method to 'user' or 'session')."
                     )
-                self._reviewer = ReviewerInfo(
-                    id=user["id"], name=user.get("name") or "", login=user.get("login")
+                api_key = self._secret_override or load_secret(
+                    script_api_key_secret_name(site, script_name)
                 )
+                if not api_key:
+                    raise FlowAuthError(
+                        "Script API key not found in credential storage. "
+                        "Enter it in Settings — it is never stored in settings.json."
+                    )
+                sg = shotgun_api3.Shotgun(site, script_name=script_name, api_key=api_key)
+            elif method == "user":
+                user_login = (self.settings.user_login or "").strip()
+                if not user_login:
+                    raise FlowAuthError(
+                        "User login / email is not configured. Open Settings and enter your Flow login."
+                    )
+                password = self._secret_override or load_secret(
+                    user_password_secret_name(site, user_login)
+                )
+                if not password:
+                    raise FlowAuthError(
+                        "Personal Access Token / password not found in credential storage. "
+                        "Enter it in Settings — it is never stored in settings.json."
+                    )
+                sg = shotgun_api3.Shotgun(site, login=user_login, password=password)
+            elif method == "session":
+                token = self._secret_override or load_secret(
+                    session_token_secret_name(site)
+                )
+                if not token:
+                    raise FlowAuthError(
+                        "Session token not found in credential storage. "
+                        "Enter it in Settings — it is never stored in settings.json."
+                    )
+                sg = shotgun_api3.Shotgun(site, session_token=token)
             else:
                 raise FlowAuthError(
-                    "Reviewer identity is not configured. During setup, select the "
-                    "HumanUser who performs reviews (script users are not reviewers)."
+                    f"Unsupported auth method {method!r}; choose script, user, or session in Settings."
                 )
-            return self._reviewer
+
+            # Authenticated read verifies URL + credentials immediately.
+            sg.find("Project", [["is_template", "is", False]], ["id"], limit=1)
+            self._sg = sg
+            return self._sg
         except FlowAuthError:
             raise
         except Exception as exc:
-            raise FlowAuthError(f"Authentication failed: {exc}") from exc
+            raise FlowAuthError(f"Authentication to {site} failed: {exc}") from exc
 
     def _require(self):
-        if self._sg is None:
-            self.connect()
-        return self._sg
+        return self._connect_transport()
+
+    def _resolve_reviewer(self, sg) -> Optional[ReviewerInfo]:
+        if self.settings.reviewer_id:
+            user = sg.find_one(
+                "HumanUser",
+                [["id", "is", self.settings.reviewer_id]],
+                ["id", "name", "login"],
+            )
+            if user:
+                return ReviewerInfo(
+                    id=user["id"], name=user.get("name") or "", login=user.get("login")
+                )
+        method = (self.settings.auth_method or "").strip().lower()
+        if method == "user" and (self.settings.user_login or "").strip():
+            login = self.settings.user_login.strip()
+            user = sg.find_one(
+                "HumanUser",
+                {
+                    "filter_operator": "or",
+                    "filters": [
+                        ["login", "is", login],
+                        ["email", "is", login],
+                    ],
+                },
+                ["id", "name", "login"],
+            )
+            if user:
+                return ReviewerInfo(
+                    id=user["id"], name=user.get("name") or "", login=user.get("login")
+                )
+        return None
+
+    def connect(self) -> ReviewerInfo:
+        sg = self._connect_transport()
+        resolved = self._resolve_reviewer(sg)
+        if resolved is None:
+            if self.settings.reviewer_id:
+                raise FlowReviewerRequiredError(
+                    f"Connected to Flow, but stored reviewer id {self.settings.reviewer_id} "
+                    "was not found. Click 'Reviewer...' to select your user."
+                )
+            raise FlowReviewerRequiredError(
+                "Connected to Flow! Click 'Reviewer...' to select your HumanUser name."
+            )
+        self._reviewer = resolved
+        return self._reviewer
+
+    def test_connection(self) -> tuple[bool, str, Optional[ReviewerInfo]]:
+        try:
+            sg = self._connect_transport()
+            projects = self.list_projects()
+            auto_rev = self._resolve_reviewer(sg)
+            msg = f"Connected to {self.settings.site_url.strip()} — found {len(projects)} project(s)."
+            if auto_rev:
+                msg += f"\nMatched reviewer: {auto_rev.name} ({auto_rev.login or auto_rev.id})"
+            else:
+                msg += "\nClick 'Project...' and 'Reviewer...' on the main window after saving."
+            return True, msg, auto_rev
+        except Exception as exc:
+            return False, str(exc), None
 
     def list_projects(self) -> list[ProjectInfo]:
         sg = self._require()
@@ -217,7 +319,11 @@ class LiveFlowClient(FlowClient):
 
     def discover_schema(self) -> SchemaDiagnostic:
         sg = self._require()
-        reviewer = self.current_reviewer()
+        reviewer: Optional[ReviewerInfo] = None
+        try:
+            reviewer = self.current_reviewer()
+        except FlowReviewerRequiredError:
+            reviewer = None
         projects = self.list_projects()
         notes: list[str] = []
         entity_types: list[str] = []

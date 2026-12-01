@@ -166,3 +166,49 @@ def test_launch_create_reports_missing():
     ok, msg = client.launch_create()
     assert ok is False
     assert "Could not find" in msg or "missing" in msg.lower() or "Failed" in msg or "DEMO" in msg
+
+
+def test_live_mode_never_uses_mock_client_even_with_stale_auth_method(tmp_path: Path):
+    from flow_review_downloader.flow_client import LiveFlowClient, create_client
+
+    s = AppSettings(demo_mode=False, auth_method="mock", output_root=str(tmp_path))
+    save_settings(s, tmp_path)
+    loaded = load_settings(tmp_path)
+    assert loaded.demo_mode is False
+    assert loaded.auth_method == "script"
+    assert isinstance(create_client(s), LiveFlowClient)
+    assert isinstance(create_client(loaded), LiveFlowClient)
+
+
+def test_live_client_lists_projects_and_reviewers_without_reviewer_id():
+    import pytest
+    from flow_review_downloader.flow_client import FlowReviewerRequiredError, LiveFlowClient
+
+    class FakeSG:
+        def find(self, entity, filters, fields, **kwargs):
+            if entity == "Project":
+                return [{"id": 7, "name": "Studio Project", "code": "SP"}]
+            if entity == "HumanUser":
+                return [{"id": 99, "name": "Matt Goldman", "login": "mgoldman"}]
+            return []
+
+        def find_one(self, entity, filters, fields):
+            return None
+
+    settings = AppSettings(
+        demo_mode=False,
+        site_url="https://studio.shotgrid.autodesk.com",
+        auth_method="script",
+        script_name="review_dl",
+        reviewer_id=None,
+    )
+    client = LiveFlowClient(settings)
+    client._sg = FakeSG()
+
+    projects = client.list_projects()
+    assert len(projects) == 1 and projects[0].name == "Studio Project"
+    reviewers = client.list_reviewers()
+    assert len(reviewers) == 1 and reviewers[0].login == "mgoldman"
+    with pytest.raises(FlowReviewerRequiredError):
+        client.connect()
+

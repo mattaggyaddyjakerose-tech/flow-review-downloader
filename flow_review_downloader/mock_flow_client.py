@@ -75,6 +75,13 @@ class MockFlowClient(FlowClient):
             if q in (r.name or "").lower() or q in (r.login or "").lower()
         ]
 
+    def test_connection(self) -> tuple[bool, str, Optional[ReviewerInfo]]:
+        return (
+            True,
+            f"DEMO MODE active — {len(self._projects)} sample project(s), no live Flow calls.",
+            self._reviewer,
+        )
+
     def discover_schema(self) -> SchemaDiagnostic:
         return SchemaDiagnostic(
             site_url="https://demo.example.shotgunstudio.com",
