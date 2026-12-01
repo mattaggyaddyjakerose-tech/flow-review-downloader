@@ -8,7 +8,7 @@ $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Down
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
 
 Write-Host ""
-Write-Host "  Flow Review Downloader — Uninstall" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Uninstall" -ForegroundColor White
 Write-Host ""
 
 foreach ($p in @($desktop, $startMenu)) {
