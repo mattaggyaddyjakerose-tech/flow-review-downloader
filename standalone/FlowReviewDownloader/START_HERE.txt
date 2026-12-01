@@ -1,23 +1,19 @@
-Flow Review Downloader - standalone Windows package (v4)
+Flow Review Downloader - standalone Windows package (v5)
 ========================================================
 
-1. Unzip / copy this whole "FlowReviewDownloader" folder onto the PC.
+1. Unzip / copy this whole FlowReviewDownloader folder onto the PC.
 
 2. Double-click Install.bat
 
-3. If it cannot use your existing Python, answer Y to install a private
-   Python 3.12.10 for this app only (official python.org build).
-   Internet access is required for that one-time download.
+3. If Install cannot auto-find Python, either:
+   a) Choose option 1/2 when prompted (paste path or Browse), or
+   b) Create PythonPath.txt next to Install.bat with one line, e.g.
+      C:\Users\YOU\AppData\Local\Programs\Python\Python312\python.exe
+      (see PythonPath.txt.example)
 
 4. Use the Desktop shortcut "Flow Review Downloader".
 
-No GitHub, no Cursor, no manual PATH setup.
+v5 does NOT install a second Python. It uses the one you point to.
+Your workstation Python needs 3.11+ with tkinter (tcl/tk) enabled.
 
-Notes
------
-- Demo mode is on by default.
-- Program files:
-  %LOCALAPPDATA%\Programs\FlowReviewDownloader\
-- Settings/logs:
-  %LOCALAPPDATA%\FlowReviewDownloader\
-- Uninstall: double-click Uninstall.bat
+No GitHub required for daily use after you have this folder.

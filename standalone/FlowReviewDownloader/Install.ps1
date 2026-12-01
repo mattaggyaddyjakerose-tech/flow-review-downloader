@@ -1,31 +1,31 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v4).
+  One-click install of Flow Review Downloader for Windows (v5).
 
-  Finds an existing Python 3.11+ via PATH / registry / common folders.
-  If none is usable, silently installs a private copy of official Python
-  3.12.10 into this app's LocalAppData folder (includes Tcl/Tk for the GUI).
+  Finds Python 3.11+ via:
+    1) PythonPath.txt next to Install.bat (full path to python.exe)
+    2) FLOW_REVIEW_PYTHON environment variable
+    3) PATH / registry / common folders
+    4) Prompt: paste path or browse for python.exe
+
+  Does NOT install a second Python. You point it at the workstation copy.
 
   NOTE: Keep this file ASCII-only for Windows PowerShell 5.1.
 #>
 [CmdletBinding()]
 param(
-    [switch]$SkipPythonInstallPrompt,
-    [switch]$NoLaunch,
-    [switch]$ForcePrivatePython
+    [string]$PythonExe = "",
+    [switch]$NoLaunch
 )
 
 $ErrorActionPreference = "Stop"
 $PackageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PayloadRoot = Join-Path $PackageRoot "app"
 $InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
-$PrivatePythonDir = Join-Path $InstallRoot "runtime\python"
-$PrivatePythonExe = Join-Path $PrivatePythonDir "python.exe"
 $IconPath = Join-Path $InstallRoot "assets\Review_Downloader.ico"
 $Launcher = Join-Path $InstallRoot "launch.bat"
-$PythonInstallerUrl = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe"
-$PythonInstallerName = "python-3.12.10-amd64.exe"
+$PythonPathFile = Join-Path $PackageRoot "PythonPath.txt"
 
 function Write-Info([string]$msg) { Write-Host ("  " + $msg) -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host ("  " + $msg) -ForegroundColor Green }
@@ -39,15 +39,22 @@ function Refresh-ProcessPath {
     $env:Path = $machine + ";" + $user
 }
 
+function Get-PythonVersionLabel([string]$Exe) {
+    try {
+        $out = & $Exe -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>$null
+        if ($out) { return ($out | Select-Object -First 1).ToString().Trim() }
+    } catch {}
+    return ""
+}
+
 function Test-PythonVersion([string]$Exe) {
     try {
         if (-not $Exe) { return $false }
         if ($Exe -match 'WindowsApps') { return $false }
         if (-not (Test-Path -LiteralPath $Exe)) { return $false }
-        $out = & $Exe -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>$null
-        if (-not $out) { return $false }
-        $line = ($out | Select-Object -First 1).ToString().Trim()
-        $parts = $line.Split('.')
+        $label = Get-PythonVersionLabel $Exe
+        if (-not $label) { return $false }
+        $parts = $label.Split('.')
         if ($parts.Count -lt 2) { return $false }
         $major = [int]$parts[0]
         $minor = [int]$parts[1]
@@ -58,12 +65,47 @@ function Test-PythonVersion([string]$Exe) {
 }
 
 function Test-PythonHasTk([string]$Exe) {
+    # Do not trust $LASTEXITCODE alone under PowerShell redirects.
     try {
-        & $Exe -c 'import tkinter' 2>$null | Out-Null
-        return ($LASTEXITCODE -eq 0)
+        $out = & $Exe -c 'import tkinter; print("TK_OK")' 2>&1 | Out-String
+        return ($out -match 'TK_OK')
     } catch {
         return $false
     }
+}
+
+function Resolve-PythonCandidate([string]$PathOrDir) {
+    if (-not $PathOrDir) { return $null }
+    $p = $PathOrDir.Trim().Trim('"')
+    if (-not $p) { return $null }
+    if (Test-Path -LiteralPath $p -PathType Container) {
+        $exe = Join-Path $p "python.exe"
+        if (Test-Path -LiteralPath $exe) { return $exe }
+        return $null
+    }
+    if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    return $null
+}
+
+function Assert-UsablePython([string]$Exe) {
+    if (-not $Exe) { throw "No python.exe path provided." }
+    if ($Exe -match 'WindowsApps') {
+        throw "That path is the Windows Store Python stub (WindowsApps), which is not usable. Choose the real python.exe under Local\Programs\Python\..."
+    }
+    if (-not (Test-Path -LiteralPath $Exe)) {
+        throw ("File not found: " + $Exe)
+    }
+    if (-not (Test-PythonVersion $Exe)) {
+        $label = Get-PythonVersionLabel $Exe
+        if ($label) {
+            throw ("Need Python 3.11 or newer. This one reports: " + $label)
+        }
+        throw ("Could not run that python.exe as Python 3.11+: " + $Exe)
+    }
+    if (-not (Test-PythonHasTk $Exe)) {
+        throw ("That Python is missing tkinter (GUI support): " + $Exe + "`r`nRe-run the official Python installer and enable tcl/tk and IDLE, or pick another python.exe.")
+    }
+    return $Exe
 }
 
 function Find-PythonFromRegistry {
@@ -84,7 +126,6 @@ function Find-PythonFromRegistry {
                 if ($props.ExecutablePath) { $exe = [string]$props.ExecutablePath }
                 if (-not $exe) {
                     $dir = [string]$props."(default)"
-                    if (-not $dir) { $dir = [string]$props.ExecutablePath }
                     if ($dir) {
                         $cand = Join-Path $dir "python.exe"
                         if (Test-Path $cand) { $exe = $cand }
@@ -97,18 +138,11 @@ function Find-PythonFromRegistry {
     return $found
 }
 
-function Find-Python {
+function Get-PythonCandidates {
     Refresh-ProcessPath
     $candidates = New-Object System.Collections.Generic.List[string]
 
-    # Prefer a previously installed private runtime for this app.
-    if (Test-Path -LiteralPath $PrivatePythonExe) {
-        [void]$candidates.Add($PrivatePythonExe)
-    }
-
-    foreach ($exe in (Find-PythonFromRegistry)) {
-        [void]$candidates.Add($exe)
-    }
+    foreach ($exe in (Find-PythonFromRegistry)) { [void]$candidates.Add($exe) }
 
     $pyCmd = Get-Command py -ErrorAction SilentlyContinue
     if ($pyCmd -and $pyCmd.Source -notmatch 'WindowsApps') {
@@ -154,7 +188,6 @@ function Find-Python {
         if (Test-Path -LiteralPath $g) { [void]$candidates.Add($g) }
     }
 
-    # Shallow search under LocalAppData Programs\Python only (fast, no Program Files recurse).
     $localPyRoot = Join-Path $env:LOCALAPPDATA "Programs\Python"
     if (Test-Path $localPyRoot) {
         Get-ChildItem -Path $localPyRoot -Filter "python.exe" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
@@ -162,7 +195,129 @@ function Find-Python {
             ForEach-Object { [void]$candidates.Add($_.FullName) }
     }
 
-    foreach ($c in ($candidates | Select-Object -Unique)) {
+    return @($candidates | Select-Object -Unique)
+}
+
+function Show-PythonDiagnostics {
+    $cands = Get-PythonCandidates
+    if (-not $cands -or $cands.Count -eq 0) {
+        Write-Warn "Auto-detect found no python.exe candidates."
+        Write-Warn "Common cause: Python is installed but not on PATH, or only the WindowsApps stub exists."
+        return
+    }
+    Write-Info "Auto-detect candidates:"
+    foreach ($c in $cands) {
+        $ver = Get-PythonVersionLabel $c
+        $verOk = Test-PythonVersion $c
+        $tkOk = $false
+        if ($verOk) { $tkOk = Test-PythonHasTk $c }
+        $status = "reject"
+        if ($verOk -and $tkOk) { $status = "OK" }
+        elseif ($verOk -and -not $tkOk) { $status = "no tkinter" }
+        elseif ($c -match 'WindowsApps') { $status = "WindowsApps stub" }
+        elseif (-not $ver) { $status = "cannot run" }
+        else { $status = ("too old: " + $ver) }
+        Write-Host ("    [" + $status + "] " + $c + $(if ($ver) { "  (" + $ver + ")" } else { "" }))
+    }
+}
+
+function Read-PythonPathFile {
+    if (-not (Test-Path -LiteralPath $PythonPathFile)) { return $null }
+    $line = (Get-Content -LiteralPath $PythonPathFile -ErrorAction SilentlyContinue |
+        Where-Object { $_ -and $_.Trim() -and (-not $_.Trim().StartsWith("#")) } |
+        Select-Object -First 1)
+    if (-not $line) { return $null }
+    return (Resolve-PythonCandidate $line)
+}
+
+function Browse-ForPython {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Filter = "Python executable (python.exe)|python.exe|All files (*.*)|*.*"
+        $dlg.Title = "Select python.exe for Flow Review Downloader"
+        $dlg.CheckFileExists = $true
+        $start = Join-Path $env:LOCALAPPDATA "Programs\Python"
+        if (Test-Path $start) { $dlg.InitialDirectory = $start }
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dlg.FileName
+        }
+    } catch {
+        Write-Warn "Browse dialog unavailable in this session; paste the full path instead."
+    }
+    return $null
+}
+
+function Prompt-ForPython {
+    Write-Host ""
+    Write-Host "  Could not auto-select a usable Python 3.11+ with tkinter."
+    Write-Host "  Point Install at your workstation python.exe."
+    Write-Host ""
+    Write-Host "  Examples:"
+    Write-Host ("    " + (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"))
+    Write-Host "    C:\Program Files\Python312\python.exe"
+    Write-Host ""
+    Write-Host "  Tip: create PythonPath.txt next to Install.bat containing that full path,"
+    Write-Host "  then run Install.bat again (no prompt needed)."
+    Write-Host ""
+
+    while ($true) {
+        Write-Host "  Options:"
+        Write-Host "    1) Paste full path to python.exe"
+        Write-Host "    2) Browse for python.exe"
+        Write-Host "    3) Cancel"
+        $choice = Read-Host "  Choose [1/2/3]"
+        if ($choice -eq "3" -or $choice -match '^(c|cancel)$') {
+            throw "Install cancelled."
+        }
+        $picked = $null
+        if ($choice -eq "2" -or $choice -match '^(b|browse)$') {
+            $picked = Browse-ForPython
+        } else {
+            $raw = Read-Host "  Full path to python.exe"
+            $picked = Resolve-PythonCandidate $raw
+        }
+        if (-not $picked) {
+            Write-Warn "No file selected. Try again."
+            continue
+        }
+        try {
+            $ok = Assert-UsablePython $picked
+            # Persist for next run
+            Set-Content -Path $PythonPathFile -Value $ok -Encoding ASCII
+            Write-Ok ("Saved choice to PythonPath.txt: " + $ok)
+            return $ok
+        } catch {
+            Write-Warn $_.Exception.Message
+        }
+    }
+}
+
+function Ensure-Python {
+    # 1) -PythonExe argument
+    if ($PythonExe) {
+        $resolved = Resolve-PythonCandidate $PythonExe
+        return (Assert-UsablePython $resolved)
+    }
+
+    # 2) PythonPath.txt
+    $fromFile = Read-PythonPathFile
+    if ($fromFile) {
+        Write-Info ("Using PythonPath.txt: " + $fromFile)
+        return (Assert-UsablePython $fromFile)
+    }
+
+    # 3) Environment variable
+    if ($env:FLOW_REVIEW_PYTHON) {
+        $fromEnv = Resolve-PythonCandidate $env:FLOW_REVIEW_PYTHON
+        Write-Info ("Using FLOW_REVIEW_PYTHON: " + $fromEnv)
+        return (Assert-UsablePython $fromEnv)
+    }
+
+    # 4) Auto-detect
+    Write-Info "Looking for Python 3.11+ with tkinter..."
+    Show-PythonDiagnostics
+    foreach ($c in (Get-PythonCandidates)) {
         if ($c -match 'py\.exe$') {
             try {
                 $resolved = & $c -3 -c 'import sys; print(sys.executable)' 2>$null
@@ -179,84 +334,10 @@ function Find-Python {
             return $c
         }
     }
-    return $null
-}
 
-function Install-PrivatePython {
-    Write-Info "Installing a private Python 3.12.10 for this app (official python.org build)..."
-    New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
-    New-Item -ItemType Directory -Force -Path $PrivatePythonDir | Out-Null
-
-    $tmp = Join-Path $env:TEMP $PythonInstallerName
-    Write-Info ("Downloading " + $PythonInstallerUrl)
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $PythonInstallerUrl -OutFile $tmp -UseBasicParsing
-    } catch {
-        throw ("Could not download Python installer. Check internet access. Details: " + $_.Exception.Message)
-    }
-    if (-not (Test-Path $tmp)) {
-        throw "Python installer download failed (file missing)."
-    }
-
-    # Quiet install into our private folder, with Tcl/Tk, no PATH changes required.
-    $args = @(
-        "/quiet",
-        "InstallAllUsers=0",
-        ("TargetDir=" + $PrivatePythonDir),
-        "PrependPath=0",
-        "Include_launcher=0",
-        "InstallLauncherAllUsers=0",
-        "Include_pip=1",
-        "Include_tcltk=1",
-        "Include_test=0",
-        "Include_doc=0",
-        "AssociateFiles=0",
-        "Shortcuts=0",
-        "SimpleInstall=1"
-    )
-    Write-Info ("Running silent installer into " + $PrivatePythonDir)
-    $p = Start-Process -FilePath $tmp -ArgumentList $args -Wait -PassThru
-    if ($p.ExitCode -ne 0) {
-        throw ("Private Python installer failed with exit code " + $p.ExitCode)
-    }
-
-    if (-not (Test-Path -LiteralPath $PrivatePythonExe)) {
-        throw ("Private Python install finished but python.exe is missing at " + $PrivatePythonExe)
-    }
-    if (-not (Test-PythonVersion $PrivatePythonExe)) {
-        throw "Private Python install is present but is not Python 3.11+."
-    }
-    if (-not (Test-PythonHasTk $PrivatePythonExe)) {
-        throw "Private Python install is missing tkinter/GUI support."
-    }
-    Write-Ok ("Private Python ready: " + $PrivatePythonExe)
-    return $PrivatePythonExe
-}
-
-function Ensure-Python {
-    if (-not $ForcePrivatePython) {
-        Write-Info "Looking for Python 3.11+ (PATH, registry, common folders)..."
-        $python = Find-Python
-        if ($python) { return $python }
-        Write-Warn "No usable system Python with tkinter was found."
-    }
-
-    if ($SkipPythonInstallPrompt -and -not $ForcePrivatePython) {
-        throw "Python 3.11+ with tkinter is required."
-    }
-
-    Write-Host ""
-    Write-Host "  This app will install its own private Python 3.12.10 under:"
-    Write-Host ("  " + $PrivatePythonDir)
-    Write-Host "  (official python.org build, includes GUI support; does not require PATH)"
-    if (-not $ForcePrivatePython) {
-        $answer = Read-Host "  Continue? [Y/n]"
-        if ($answer -match '^(n|no)$') {
-            throw "Install cancelled."
-        }
-    }
-    return (Install-PrivatePython)
+    # 5) Ask the user
+    Write-Warn "No auto-detected Python passed the version + tkinter checks."
+    return (Prompt-ForPython)
 }
 
 function Copy-Payload {
@@ -267,7 +348,6 @@ function Copy-Payload {
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
     if (Get-Command robocopy -ErrorAction SilentlyContinue) {
-        # Do not use /MIR so private runtime\python is preserved.
         & robocopy $PayloadRoot $InstallRoot /E /XD .venv __pycache__ runtime /XF *.pyc /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
         if ($LASTEXITCODE -ge 8) {
             throw ("File copy failed (robocopy exit " + $LASTEXITCODE + ")")
@@ -304,7 +384,7 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v4)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v5)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host ""
 
@@ -353,11 +433,10 @@ endlocal
 '@
 Set-Content -Path $Launcher -Value $launchBat -Encoding ASCII
 
-Write-Info "Creating private Python environment (.venv)..."
+Write-Info "Creating private app virtual environment (.venv) from your Python..."
 $venvDir = Join-Path $InstallRoot ".venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
 if (Test-Path $venvDir) {
-    # Recreate if it was built with a missing/broken interpreter.
     try {
         if (-not (Test-PythonVersion $venvPython)) {
             Remove-Item -Recurse -Force $venvDir
@@ -370,7 +449,7 @@ if (-not (Test-Path $venvPython)) {
     & $python -m venv $venvDir
 }
 if (-not (Test-Path $venvPython)) {
-    throw "Failed to create .venv."
+    throw "Failed to create .venv from the selected Python."
 }
 
 Write-Info "Installing required libraries (first time may take a minute)..."
@@ -404,6 +483,9 @@ if (-not (Test-Path $settingsPath)) {
     $settingsObj | ConvertTo-Json -Depth 5 | Set-Content -Path $settingsPath -Encoding ASCII
     Write-Info ("Default output folder: " + $defaultOut)
 }
+
+# Remember selected interpreter for support/debug
+Set-Content -Path (Join-Path $InstallRoot "python_used.txt") -Value $python -Encoding ASCII
 
 $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
