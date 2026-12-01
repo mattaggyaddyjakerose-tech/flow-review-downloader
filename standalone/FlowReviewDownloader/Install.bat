@@ -1,5 +1,5 @@
 @echo off
-title Flow Review Downloader - Install v8
+title Flow Review Downloader - Install v9
 cd /d "%~dp0"
 
 echo.

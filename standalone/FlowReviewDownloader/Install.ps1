@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v8).
+  One-click install of Flow Review Downloader for Windows (v9).
 
   Finds Python 3.11 or newer (including 3.14) via:
     1) Optional PythonPath.txt next to Install.bat (full path to python.exe)
@@ -512,7 +512,7 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v8)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v9)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -542,6 +542,8 @@ $launchBat = @'
 @echo off
 setlocal
 set "ROOT=%~dp0"
+rem Ensure trailing-slash ROOT is on PYTHONPATH so -m can import the app package.
+set "PYTHONPATH=%ROOT%"
 set "VENV_PY=%ROOT%.venv\Scripts\python.exe"
 set "VENV_PYW=%ROOT%.venv\Scripts\pythonw.exe"
 set "LOGDIR=%LOCALAPPDATA%\FlowReviewDownloader\logs"
@@ -598,14 +600,33 @@ if ($LASTEXITCODE -ne 0) {
     throw "pip install failed. Check your network connection and run Install.bat again."
 }
 
-# Never use powershell -c quoting for this check; run a temp script with app cwd.
+# Make the app package importable from the venv (temp probe scripts live under %TEMP%,
+# so cwd alone does not put InstallRoot on sys.path).
+$siteDir = Join-Path $venvDir "Lib\site-packages"
+if (-not (Test-Path -LiteralPath $siteDir)) {
+    throw ("venv site-packages missing: " + $siteDir)
+}
+Set-Content -LiteralPath (Join-Path $siteDir "flow_review_downloader.pth") -Value $InstallRoot -Encoding ASCII
+
+# Never use powershell -c quoting for this check; run a temp script.
+# Insert InstallRoot explicitly - running a temp .py puts %TEMP% on sys.path[0], not cwd.
+$appPathForPy = $InstallRoot -replace '\\', '/'
 $runtimeCheck = @(
+    "import sys",
+    ("sys.path.insert(0, '" + $appPathForPy + "')"),
     "import tkinter",
     "import shotgun_api3",
     "import flow_review_downloader",
     "print('Runtime OK ' + flow_review_downloader.__version__)"
 ) -join "`r`n"
-$rt = Invoke-PythonCapture -Exe $venvPython -Code $runtimeCheck -WorkingDirectory $InstallRoot
+$prevPythonPath = $env:PYTHONPATH
+$env:PYTHONPATH = $InstallRoot
+try {
+    $rt = Invoke-PythonCapture -Exe $venvPython -Code $runtimeCheck -WorkingDirectory $InstallRoot
+} finally {
+    if ($null -eq $prevPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+    else { $env:PYTHONPATH = $prevPythonPath }
+}
 if ($rt.ExitCode -ne 0 -or ($rt.StdOut -notmatch 'Runtime OK')) {
     Write-Warn ("stdout: " + (($rt.StdOut | Out-String).Trim()))
     Write-Warn ("stderr: " + (($rt.StdErr | Out-String).Trim()))
