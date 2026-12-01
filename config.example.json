@@ -1,0 +1,39 @@
+{
+  "site_url": "https://YOUR_STUDIO.shotgunstudio.com",
+  "auth_method": "script",
+  "script_name": "flow_review_downloader",
+  "project_id": null,
+  "project_name": "",
+  "output_root": "D:/Reviews",
+  "create_launch_path": "C:/Program Files/Autodesk/ShotGrid Create/ShotGrid Create.exe",
+  "timezone": "local",
+  "include_overdue": false,
+  "demo_mode": false,
+  "skip_unresolved_zips": false,
+  "transfer_concurrency": 2,
+  "treat_props_as_items": false,
+  "category_aliases": {
+    "weapon": "Weapons",
+    "weapons": "Weapons",
+    "environment": "Environment",
+    "environments": "Environment",
+    "env": "Environment",
+    "item": "Items",
+    "items": "Items",
+    "vehicle": "Vehicles",
+    "vehicles": "Vehicles"
+  },
+  "queue": {
+    "primary_entity": "Version",
+    "pending_statuses": ["rev", "pending_review"],
+    "reviewer_field": "sg_reviewer",
+    "due_date_field": "sg_review_date",
+    "include_overdue_default": false,
+    "playlist_name_pattern": "",
+    "notes": "Confirm field names with schema discovery / studio admin before live use. Script API keys are stored in the OS credential store, never in this file."
+  },
+  "reviewer_id": null,
+  "reviewer_name": "",
+  "trusted_network_roots": [],
+  "approved_download_hosts": []
+}

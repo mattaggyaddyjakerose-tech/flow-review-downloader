@@ -1,0 +1,52 @@
+# Secrets and local credentials
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+credentials.json
+secrets/
+
+# Application user data (never commit studio settings)
+FlowReviewDownloader/
+*.local.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs, manifests, temp
+*.log
+logs/
+temp/
+tmp/
+.staging/
+*.partial
+
+# Local review output
+Review_*/
+fixtures/local/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Windows installer leftovers
+*.msi
+Python*.exe

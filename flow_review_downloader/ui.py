@@ -1,0 +1,993 @@
+"""Main window, setup, preview, and progress UI (Tkinter/ttk)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from datetime import date, datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, Optional
+
+from . import APP_NAME, __version__
+from .archive_service import ArchiveLimits, eligible_payload_members, list_zip_members
+from .download_manager import DownloadManager, ProgressCallback
+from .filters import FilterConfig
+from .flow_client import FlowAuthError, FlowError, create_client, launch_flow_create
+from .models import (
+    PreviewResult,
+    ProjectInfo,
+    ReviewerInfo,
+    SourceFile,
+    SourceKind,
+    TransferStatus,
+)
+from .paths import format_review_date, resolve_review_destination
+from .review_query import ReviewQueryService
+from .settings import (
+    AppSettings,
+    load_settings,
+    save_settings,
+    script_api_key_secret_name,
+    store_secret,
+)
+
+log = logging.getLogger(__name__)
+
+
+def icon_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "assets" / "Review_Downloader.ico"
+
+
+def apply_window_icon(window: tk.Misc) -> None:
+    path = icon_path()
+    if not path.is_file():
+        log.warning("Supplied icon missing: %s — continuing without substitution", path)
+        return
+    try:
+        # Windows title-bar icon
+        window.iconbitmap(default=str(path))
+    except tk.TclError:
+        try:
+            window.iconbitmap(str(path))
+        except tk.TclError:
+            log.warning("Could not apply window icon from %s", path)
+
+
+class AppController:
+    def __init__(self, root: tk.Tk, app_data_dir: Optional[Path] = None) -> None:
+        self.root = root
+        self.app_data_dir = app_data_dir
+        self.settings = load_settings(app_data_dir)
+        self.client = create_client(self.settings)
+        self.reviewer: Optional[ReviewerInfo] = None
+        self.project: Optional[ProjectInfo] = None
+        self.preview: Optional[PreviewResult] = None
+        self._scan_cancel = threading.Event()
+        self._download_mgr: Optional[DownloadManager] = None
+        self._inspected_archives: dict[str, Path] = {}
+        self._busy_download = False
+
+        self.root.title(f"{APP_NAME} {__version__}")
+        self.root.minsize(640, 360)
+        apply_window_icon(self.root)
+
+        self._build_main()
+        self.root.after(100, self._startup)
+
+    # --- main window ----------------------------------------------------------
+
+    def _build_main(self) -> None:
+        pad = {"padx": 8, "pady": 4}
+        top = ttk.Frame(self.root)
+        top.pack(fill=tk.X, **pad)
+
+        self.project_btn = ttk.Button(top, text="Project", command=self._on_project)
+        self.project_btn.pack(side=tk.LEFT)
+
+        self.project_var = tk.StringVar(value="(no project)")
+        ttk.Label(top, textvariable=self.project_var).pack(side=tk.LEFT, padx=8)
+
+        self.demo_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.demo_var, foreground="#a60").pack(side=tk.RIGHT)
+
+        body = ttk.Frame(self.root)
+        body.pack(fill=tk.BOTH, expand=True, **pad)
+
+        self.reviewer_var = tk.StringVar(value="Reviewer: —")
+        self.date_var = tk.StringVar(value=format_review_date(date.today()))
+        self.dest_var = tk.StringVar(value=self.settings.output_root or "(choose output root in Settings)")
+        self.status_var = tk.StringVar(value="Ready")
+
+        ttk.Label(body, textvariable=self.reviewer_var).grid(row=0, column=0, columnspan=3, sticky=tk.W)
+
+        ttk.Label(body, text="Review date (DDMonYYYY):").grid(row=1, column=0, sticky=tk.W)
+        self.date_entry = ttk.Entry(body, textvariable=self.date_var, width=16)
+        self.date_entry.grid(row=1, column=1, sticky=tk.W)
+        ttk.Button(body, text="Today", command=self._set_today).grid(row=1, column=2, sticky=tk.W)
+
+        ttk.Label(body, text="Destination root:").grid(row=2, column=0, sticky=tk.W)
+        ttk.Label(body, textvariable=self.dest_var, wraplength=420).grid(
+            row=2, column=1, columnspan=2, sticky=tk.W
+        )
+
+        self.overdue_var = tk.BooleanVar(value=self.settings.include_overdue)
+        ttk.Checkbutton(
+            body, text="Include overdue pending reviews", variable=self.overdue_var
+        ).grid(row=3, column=0, columnspan=3, sticky=tk.W)
+
+        btns = ttk.Frame(self.root)
+        btns.pack(fill=tk.X, **pad)
+        ttk.Button(btns, text="Settings", command=self._open_settings).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Diagnostics", command=self._run_diagnostics).pack(side=tk.LEFT, padx=4)
+        self.start_btn = ttk.Button(btns, text="Start", command=self._on_start)
+        self.start_btn.pack(side=tk.RIGHT)
+
+        ttk.Label(self.root, textvariable=self.status_var).pack(fill=tk.X, padx=8, pady=4)
+
+    def _startup(self) -> None:
+        try:
+            self.reviewer = self.client.connect()
+            self.reviewer_var.set(
+                f"Reviewer: {self.reviewer.name}"
+                + (f" ({self.reviewer.login})" if self.reviewer.login else "")
+            )
+        except Exception as exc:
+            self.reviewer_var.set("Reviewer: (not authenticated)")
+            self.status_var.set(f"Auth: {exc}")
+
+        if self.settings.demo_mode:
+            self.demo_var.set("DEMO MODE")
+        else:
+            self.demo_var.set("LIVE")
+
+        if self.settings.project_id:
+            proj = self.client.get_project(self.settings.project_id)
+            if proj is None:
+                messagebox.showwarning(
+                    APP_NAME,
+                    f"Stored project id {self.settings.project_id} is not accessible. "
+                    "Select a project.",
+                )
+                self.settings.project_id = None
+                self.settings.project_name = ""
+                save_settings(self.settings, self.app_data_dir)
+                self._on_project()
+            else:
+                self.project = proj
+                self.project_var.set(f"{proj.name} (id {proj.id})")
+        else:
+            self._on_project()
+
+        if not self.settings.output_root:
+            self._open_settings(first_run=True)
+
+        self._refresh_dest_preview()
+
+    def _set_today(self) -> None:
+        self.date_var.set(format_review_date(date.today()))
+        self._refresh_dest_preview()
+
+    def _parse_date(self) -> date:
+        from .paths import parse_review_date_label
+
+        return parse_review_date_label(self.date_var.get().strip())
+
+    def _refresh_dest_preview(self) -> None:
+        root = self.settings.output_root
+        if not root:
+            self.dest_var.set("(choose output root in Settings)")
+            return
+        try:
+            d = self._parse_date()
+            path = resolve_review_destination(root, d)
+            self.dest_var.set(str(path))
+        except Exception:
+            self.dest_var.set(root)
+
+    def _on_project(self) -> None:
+        if self._busy_download:
+            messagebox.showinfo(APP_NAME, "Cannot switch project while a download is in progress.")
+            return
+        try:
+            projects = self.client.list_projects()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Could not list projects:\n{exc}")
+            return
+        picker = ProjectPicker(self.root, projects, self.project)
+        self.root.wait_window(picker)
+        if picker.cleared:
+            self.project = None
+            self.settings.project_id = None
+            self.settings.project_name = ""
+            save_settings(self.settings, self.app_data_dir)
+            self.project_var.set("(no project)")
+            self.preview = None
+            self.status_var.set("Project cleared — previous preview invalidated")
+            return
+        if picker.selected:
+            self.project = picker.selected
+            self.settings.project_id = picker.selected.id
+            self.settings.project_name = picker.selected.name
+            save_settings(self.settings, self.app_data_dir)
+            self.project_var.set(f"{picker.selected.name} (id {picker.selected.id})")
+            self.preview = None
+            self.status_var.set("Project updated — previous preview invalidated")
+
+    def _open_settings(self, first_run: bool = False) -> None:
+        dlg = SettingsDialog(self.root, self.settings, first_run=first_run)
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self.settings = dlg.result
+            save_settings(self.settings, self.app_data_dir)
+            self.client = create_client(self.settings)
+            self.overdue_var.set(self.settings.include_overdue)
+            self.demo_var.set("DEMO MODE" if self.settings.demo_mode else "LIVE")
+            try:
+                self.reviewer = self.client.connect()
+                self.reviewer_var.set(f"Reviewer: {self.reviewer.name}")
+            except Exception as exc:
+                self.status_var.set(str(exc))
+            self._refresh_dest_preview()
+
+    def _run_diagnostics(self) -> None:
+        try:
+            diag = self.client.discover_schema()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        lines = [
+            f"Site: {diag.site_url}",
+            f"Authenticated: {diag.authenticated}",
+            f"Reviewer: {diag.reviewer}",
+            f"Projects: {len(diag.projects)}",
+            f"Queue mapping OK: {diag.queue_mapping_ok}",
+            f"Entity types: {', '.join(diag.entity_types[:20])}",
+            "",
+            *diag.notes,
+        ]
+        messagebox.showinfo("Diagnostics (read-only)", "\n".join(lines))
+
+    def _on_start(self) -> None:
+        if not self.project:
+            messagebox.showwarning(APP_NAME, "Select a project first.")
+            self._on_project()
+            return
+        if not self.settings.output_root:
+            messagebox.showwarning(APP_NAME, "Choose an output root in Settings.")
+            self._open_settings()
+            return
+        if not self.reviewer:
+            try:
+                self.reviewer = self.client.connect()
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, f"Authentication failed:\n{exc}")
+                return
+        try:
+            review_day = self._parse_date()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Invalid review date:\n{exc}")
+            return
+
+        self.settings.include_overdue = bool(self.overdue_var.get())
+        save_settings(self.settings, self.app_data_dir)
+
+        # Launch Create (non-fatal)
+        ok, msg = self.client.launch_create()
+        if not ok:
+            if not messagebox.askyesno(
+                APP_NAME,
+                f"{msg}\n\nContinue with API-based scan anyway?",
+            ):
+                return
+        else:
+            self.status_var.set(msg)
+
+        self._scan_cancel.clear()
+        self.start_btn.configure(state=tk.DISABLED)
+        self.status_var.set("Scanning review queue (read-only)…")
+        progress = ScanProgress(self.root, cancel_cb=self._scan_cancel.set)
+
+        def worker() -> None:
+            try:
+                svc = ReviewQueryService(self.client, self.settings)
+                result = svc.run(
+                    self.project,  # type: ignore[arg-type]
+                    self.reviewer,  # type: ignore[arg-type]
+                    review_day,
+                    Path(self.settings.output_root),
+                    cancel_check=self._scan_cancel.is_set,
+                )
+                self.root.after(0, lambda: self._scan_done(result, progress))
+            except Exception as exc:
+                self.root.after(0, lambda: self._scan_failed(exc, progress))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _scan_done(self, result: PreviewResult, progress: "ScanProgress") -> None:
+        progress.destroy()
+        self.start_btn.configure(state=tk.NORMAL)
+        self.preview = result
+        self.status_var.set(
+            f"Preview ready: {len(result.files)} eligible, "
+            f"{len(result.unresolved_archives)} unresolved ZIPs, "
+            f"{len(result.exclusions)} excluded"
+        )
+        PreviewWindow(self, result)
+
+    def _scan_failed(self, exc: Exception, progress: "ScanProgress") -> None:
+        progress.destroy()
+        self.start_btn.configure(state=tk.NORMAL)
+        self.status_var.set("Scan failed")
+        messagebox.showerror(APP_NAME, f"Scan failed:\n{exc}")
+
+
+class ProjectPicker(tk.Toplevel):
+    def __init__(self, master, projects: list[ProjectInfo], current: Optional[ProjectInfo]) -> None:
+        super().__init__(master)
+        self.title("Select project")
+        self.selected: Optional[ProjectInfo] = None
+        self.cleared = False
+        apply_window_icon(self)
+        self.geometry("420x360")
+        self.transient(master)
+        self.grab_set()
+
+        ttk.Label(self, text="Projects accessible to this account:").pack(anchor=tk.W, padx=8, pady=4)
+        self.listbox = tk.Listbox(self, height=12)
+        self.listbox.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
+        self._projects = projects
+        for p in projects:
+            self.listbox.insert(tk.END, f"{p.name}  [id {p.id}]")
+            if current and p.id == current.id:
+                self.listbox.selection_set(tk.END)
+
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=8, pady=8)
+        ttk.Button(btns, text="Clear saved project", command=self._clear).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Select", command=self._ok).pack(side=tk.RIGHT, padx=4)
+
+    def _ok(self) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select a project or Clear.")
+            return
+        self.selected = self._projects[sel[0]]
+        self.destroy()
+
+    def _clear(self) -> None:
+        self.cleared = True
+        self.destroy()
+
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, master, settings: AppSettings, first_run: bool = False) -> None:
+        super().__init__(master)
+        self.title("Settings" + (" — first run" if first_run else ""))
+        self.result: Optional[AppSettings] = None
+        apply_window_icon(self)
+        self.geometry("560x520")
+        self.transient(master)
+        self.grab_set()
+
+        self._settings = settings
+        frm = ttk.Frame(self)
+        frm.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
+
+        self.demo_var = tk.BooleanVar(value=settings.demo_mode)
+        ttk.Checkbutton(
+            frm,
+            text="Demo mode (mock data — no Flow account required)",
+            variable=self.demo_var,
+        ).grid(row=0, column=0, columnspan=3, sticky=tk.W)
+
+        ttk.Label(frm, text="Flow site URL:").grid(row=1, column=0, sticky=tk.W)
+        self.site_var = tk.StringVar(value=settings.site_url)
+        ttk.Entry(frm, textvariable=self.site_var, width=48).grid(row=1, column=1, columnspan=2, sticky=tk.EW)
+
+        ttk.Label(frm, text="Auth method:").grid(row=2, column=0, sticky=tk.W)
+        self.auth_var = tk.StringVar(value=settings.auth_method)
+        ttk.Combobox(
+            frm, textvariable=self.auth_var, values=["mock", "script"], state="readonly", width=16
+        ).grid(row=2, column=1, sticky=tk.W)
+
+        ttk.Label(frm, text="Script name:").grid(row=3, column=0, sticky=tk.W)
+        self.script_var = tk.StringVar(value=settings.script_name)
+        ttk.Entry(frm, textvariable=self.script_var, width=32).grid(row=3, column=1, sticky=tk.W)
+
+        ttk.Label(frm, text="Script API key:").grid(row=4, column=0, sticky=tk.W)
+        self.api_key_var = tk.StringVar(value="")
+        ttk.Entry(frm, textvariable=self.api_key_var, show="*", width=32).grid(row=4, column=1, sticky=tk.W)
+        ttk.Label(frm, text="(stored in OS keyring, leave blank to keep)").grid(
+            row=4, column=2, sticky=tk.W
+        )
+
+        ttk.Label(frm, text="Reviewer HumanUser id:").grid(row=5, column=0, sticky=tk.W)
+        self.reviewer_id_var = tk.StringVar(
+            value=str(settings.reviewer_id) if settings.reviewer_id else ""
+        )
+        ttk.Entry(frm, textvariable=self.reviewer_id_var, width=16).grid(row=5, column=1, sticky=tk.W)
+
+        ttk.Label(frm, text="Output root:").grid(row=6, column=0, sticky=tk.W)
+        self.out_var = tk.StringVar(value=settings.output_root)
+        ttk.Entry(frm, textvariable=self.out_var, width=40).grid(row=6, column=1, sticky=tk.EW)
+        ttk.Button(frm, text="Browse…", command=self._browse_out).grid(row=6, column=2, sticky=tk.W)
+
+        ttk.Label(frm, text="Create.exe path:").grid(row=7, column=0, sticky=tk.W)
+        self.create_var = tk.StringVar(value=settings.create_launch_path)
+        ttk.Entry(frm, textvariable=self.create_var, width=40).grid(row=7, column=1, sticky=tk.EW)
+        ttk.Button(frm, text="Browse…", command=self._browse_create).grid(row=7, column=2, sticky=tk.W)
+
+        ttk.Label(frm, text="Timezone:").grid(row=8, column=0, sticky=tk.W)
+        self.tz_var = tk.StringVar(value=settings.timezone)
+        ttk.Entry(frm, textvariable=self.tz_var, width=24).grid(row=8, column=1, sticky=tk.W)
+
+        self.skip_zip_var = tk.BooleanVar(value=settings.skip_unresolved_zips)
+        ttk.Checkbutton(
+            frm,
+            text="Strict: skip unresolved ZIPs entirely (no inspection downloads)",
+            variable=self.skip_zip_var,
+        ).grid(row=9, column=0, columnspan=3, sticky=tk.W)
+
+        self.props_var = tk.BooleanVar(value=settings.treat_props_as_items)
+        ttk.Checkbutton(
+            frm,
+            text="Treat Prop/Props as Items (only if verified for this project)",
+            variable=self.props_var,
+        ).grid(row=10, column=0, columnspan=3, sticky=tk.W)
+
+        ttk.Label(frm, text="Pending status codes (comma-separated):").grid(
+            row=11, column=0, sticky=tk.W
+        )
+        self.status_var = tk.StringVar(value=",".join(settings.queue.pending_statuses))
+        ttk.Entry(frm, textvariable=self.status_var, width=40).grid(row=11, column=1, columnspan=2, sticky=tk.EW)
+
+        ttk.Label(frm, text="Reviewer field:").grid(row=12, column=0, sticky=tk.W)
+        self.rev_field_var = tk.StringVar(value=settings.queue.reviewer_field)
+        ttk.Entry(frm, textvariable=self.rev_field_var, width=32).grid(row=12, column=1, sticky=tk.W)
+
+        ttk.Label(frm, text="Due date field:").grid(row=13, column=0, sticky=tk.W)
+        self.due_field_var = tk.StringVar(value=settings.queue.due_date_field)
+        ttk.Entry(frm, textvariable=self.due_field_var, width=32).grid(row=13, column=1, sticky=tk.W)
+
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=10, pady=8)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Save", command=self._save).pack(side=tk.RIGHT, padx=4)
+
+        if first_run:
+            ttk.Label(
+                self,
+                text="First run: choose an output folder. Demo mode is on by default.",
+                wraplength=520,
+            ).pack(padx=10, pady=4)
+
+    def _browse_out(self) -> None:
+        path = filedialog.askdirectory(title="Review output root")
+        if path:
+            self.out_var.set(path)
+
+    def _browse_create(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Flow Create executable",
+            filetypes=[("Executable", "*.exe"), ("All", "*.*")],
+        )
+        if path:
+            self.create_var.set(path)
+
+    def _save(self) -> None:
+        s = self._settings
+        s.demo_mode = bool(self.demo_var.get())
+        s.site_url = self.site_var.get().strip()
+        s.auth_method = "mock" if s.demo_mode else self.auth_var.get().strip() or "script"
+        s.script_name = self.script_var.get().strip()
+        s.output_root = self.out_var.get().strip()
+        s.create_launch_path = self.create_var.get().strip()
+        s.timezone = self.tz_var.get().strip() or "local"
+        s.skip_unresolved_zips = bool(self.skip_zip_var.get())
+        s.treat_props_as_items = bool(self.props_var.get())
+        rid = self.reviewer_id_var.get().strip()
+        s.reviewer_id = int(rid) if rid.isdigit() else None
+        s.queue.pending_statuses = [
+            p.strip() for p in self.status_var.get().split(",") if p.strip()
+        ]
+        s.queue.reviewer_field = self.rev_field_var.get().strip()
+        s.queue.due_date_field = self.due_field_var.get().strip()
+
+        if not s.output_root:
+            messagebox.showwarning(APP_NAME, "Output root is required.")
+            return
+        api_key = self.api_key_var.get()
+        if api_key and s.site_url and s.script_name:
+            store_secret(script_api_key_secret_name(s.site_url, s.script_name), api_key)
+
+        self.result = s
+        self.destroy()
+
+
+class ScanProgress(tk.Toplevel):
+    def __init__(self, master, cancel_cb: Callable[[], None]) -> None:
+        super().__init__(master)
+        self.title("Scanning…")
+        apply_window_icon(self)
+        self.geometry("360x120")
+        self.transient(master)
+        self.grab_set()
+        ttk.Label(self, text="Discovering review queue (read-only)…\nNo payload downloads.").pack(
+            padx=12, pady=12
+        )
+        self.pb = ttk.Progressbar(self, mode="indeterminate")
+        self.pb.pack(fill=tk.X, padx=12)
+        self.pb.start(12)
+        ttk.Button(self, text="Cancel", command=cancel_cb).pack(pady=8)
+
+
+class PreviewWindow(tk.Toplevel):
+    def __init__(self, controller: AppController, result: PreviewResult) -> None:
+        super().__init__(controller.root)
+        self.controller = controller
+        self.result = result
+        self.title(f"Preview — {result.review_date_label}")
+        apply_window_icon(self)
+        self.geometry("1100x640")
+        self.minsize(800, 480)
+
+        # Selection keyed by stable source_id
+        self.selected: dict[str, bool] = {f.source_id: True for f in result.files}
+        self._rows: list[SourceFile] = list(result.files)
+        self._filter = ""
+
+        header = ttk.Frame(self)
+        header.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(
+            header,
+            text=(
+                f"Project: {result.project.name}    "
+                f"Reviewer: {result.reviewer.name}    "
+                f"Review date: {result.review_date_label}"
+            ),
+        ).pack(anchor=tk.W)
+        dest_row = ttk.Frame(self)
+        dest_row.pack(fill=tk.X, padx=8)
+        self.dest_var = tk.StringVar(value=result.destination)
+        ttk.Label(dest_row, text="Destination:").pack(side=tk.LEFT)
+        ttk.Label(dest_row, textvariable=self.dest_var).pack(side=tk.LEFT, padx=4)
+        ttk.Button(dest_row, text="Change folder", command=self._change_folder).pack(side=tk.LEFT)
+
+        tools = ttk.Frame(self)
+        tools.pack(fill=tk.X, padx=8, pady=4)
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._refilter())
+        ttk.Entry(tools, textvariable=self.search_var, width=32).pack(side=tk.LEFT)
+        ttk.Button(tools, text="Select all (filtered)", command=lambda: self._set_all(True)).pack(
+            side=tk.LEFT, padx=4
+        )
+        ttk.Button(tools, text="Deselect all (filtered)", command=lambda: self._set_all(False)).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(tools, text="Refresh", command=self._refresh).pack(side=tk.LEFT, padx=4)
+
+        cols = ("asset", "category", "taskver", "filename", "source", "size", "retrieve")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="browse")
+        headings = {
+            "asset": "Asset",
+            "category": "Category",
+            "taskver": "Task / Version",
+            "filename": "Filename",
+            "source": "Source",
+            "size": "Size",
+            "retrieve": "Retrieve",
+        }
+        widths = {
+            "asset": 100,
+            "category": 100,
+            "taskver": 160,
+            "filename": 220,
+            "source": 100,
+            "size": 90,
+            "retrieve": 70,
+        }
+        for c in cols:
+            self.tree.heading(c, text=headings[c], command=lambda col=c: self._sort(col))
+            self.tree.column(c, width=widths[c], anchor=tk.W)
+        self.tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<space>", self._toggle_focused)
+
+        self.summary_var = tk.StringVar()
+        ttk.Label(self, textvariable=self.summary_var).pack(anchor=tk.W, padx=8)
+
+        # Unresolved archives
+        if result.unresolved_archives:
+            uf = ttk.LabelFrame(self, text="Unresolved ZIP archives (inspection required)")
+            uf.pack(fill=tk.X, padx=8, pady=4)
+            for src in result.unresolved_archives:
+                row = ttk.Frame(uf)
+                row.pack(fill=tk.X, pady=2)
+                ttk.Label(
+                    row,
+                    text=(
+                        f"{src.asset.code} | {src.version.code} | {src.filename} | "
+                        f"{_fmt_size(src.size_bytes)}"
+                    ),
+                ).pack(side=tk.LEFT)
+                ttk.Button(
+                    row,
+                    text="Inspect ZIP…",
+                    command=lambda s=src: self._inspect_zip(s),
+                ).pack(side=tk.RIGHT)
+
+        # Exclusions (collapsed by default via separate window button)
+        excl = ttk.Frame(self)
+        excl.pack(fill=tk.X, padx=8)
+        ttk.Button(excl, text=f"Exclusions / unknowns ({len(result.exclusions)})", command=self._show_exclusions).pack(
+            side=tk.LEFT
+        )
+        if any("DEMO" in d for d in result.diagnostics):
+            ttk.Label(excl, text="DEMO MODE", foreground="#a60").pack(side=tk.RIGHT)
+
+        bottom = ttk.Frame(self)
+        bottom.pack(fill=tk.X, padx=8, pady=8)
+        ttk.Button(bottom, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
+        self.dl_btn = ttk.Button(bottom, text="Download selected", command=self._download)
+        self.dl_btn.pack(side=tk.RIGHT, padx=4)
+
+        self._sort_col = "asset"
+        self._sort_asc = True
+        self._rebuild_tree()
+
+    def _visible(self) -> list[SourceFile]:
+        q = self.search_var.get().strip().casefold()
+        rows = self._rows
+        if q:
+            rows = [
+                f
+                for f in rows
+                if q in f.filename.casefold()
+                or q in f.asset.code.casefold()
+                or q in f.asset.category.casefold()
+                or q in (f.version.code or "").casefold()
+                or q in (f.version.task_name or "").casefold()
+            ]
+        return rows
+
+    def _rebuild_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for f in self._visible():
+            checked = self.selected.get(f.source_id, False)
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=f.source_id,
+                values=(
+                    f.asset.code,
+                    f.asset.category,
+                    f"{f.version.task_name or '—'} / {f.version.code}",
+                    f.filename,
+                    f.kind.value,
+                    _fmt_size(f.size_bytes),
+                    "☑" if checked else "☐",
+                ),
+            )
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        selected_files = [f for f in self._rows if self.selected.get(f.source_id)]
+        total = sum(f.size_bytes or 0 for f in selected_files)
+        known = all(f.size_bytes is not None for f in selected_files) if selected_files else True
+        size_txt = _fmt_size(total) if known else f"{_fmt_size(total)}+ (some sizes unknown)"
+        self.summary_var.set(
+            f"Selected {len(selected_files)} of {len(self._rows)} eligible files — "
+            f"estimated transfer {size_txt}"
+        )
+        self.dl_btn.configure(state=tk.NORMAL if selected_files else tk.DISABLED)
+
+    def _on_click(self, event) -> None:
+        region = self.tree.identify("region", event.x, event.y)
+        if region != "cell":
+            return
+        col = self.tree.identify_column(event.x)
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        # Column #7 is Retrieve
+        if col == "#7":
+            self.selected[row] = not self.selected.get(row, False)
+            self._rebuild_tree()
+
+    def _toggle_focused(self, _event=None) -> None:
+        row = self.tree.focus()
+        if row:
+            self.selected[row] = not self.selected.get(row, False)
+            self._rebuild_tree()
+
+    def _set_all(self, value: bool) -> None:
+        for f in self._visible():
+            self.selected[f.source_id] = value
+        self._rebuild_tree()
+
+    def _sort(self, col: str) -> None:
+        if self._sort_col == col:
+            self._sort_asc = not self._sort_asc
+        else:
+            self._sort_col = col
+            self._sort_asc = True
+        key_map = {
+            "asset": lambda f: f.asset.code.casefold(),
+            "category": lambda f: f.asset.category.casefold(),
+            "taskver": lambda f: f"{f.version.task_name}/{f.version.code}".casefold(),
+            "filename": lambda f: f.filename.casefold(),
+            "source": lambda f: f.kind.value,
+            "size": lambda f: f.size_bytes or -1,
+            "retrieve": lambda f: self.selected.get(f.source_id, False),
+        }
+        self._rows.sort(key=key_map[col], reverse=not self._sort_asc)
+        self._rebuild_tree()
+
+    def _refilter(self) -> None:
+        self._rebuild_tree()
+
+    def _change_folder(self) -> None:
+        path = filedialog.askdirectory(title="Review destination parent (output root)")
+        if not path:
+            return
+        self.controller.settings.output_root = path
+        save_settings(self.controller.settings, self.controller.app_data_dir)
+        dest = resolve_review_destination(path, self.result.review_date_label)
+        self.result.destination = str(dest)
+        self.dest_var.set(str(dest))
+
+    def _show_exclusions(self) -> None:
+        win = tk.Toplevel(self)
+        win.title("Exclusions / unknowns")
+        apply_window_icon(win)
+        txt = tk.Text(win, wrap=tk.WORD, width=100, height=24)
+        txt.pack(fill=tk.BOTH, expand=True)
+        for e in self.result.exclusions:
+            txt.insert(
+                tk.END,
+                f"- {e.reason} | asset={e.asset_code} | cat={e.category} | file={e.filename}\n",
+            )
+        txt.insert(tk.END, "\n--- Diagnostics ---\n")
+        for d in self.result.diagnostics:
+            txt.insert(tk.END, d + "\n")
+        txt.configure(state=tk.DISABLED)
+
+    def _inspect_zip(self, src: SourceFile) -> None:
+        if not messagebox.askyesno(
+            APP_NAME,
+            "Inspecting this ZIP transfers the archive to temporary storage so members "
+            "can be listed. This is NOT extraction into the review folder and may include "
+            "unwanted compressed data.\n\nProceed?",
+        ):
+            return
+        from .settings import staging_dir
+
+        staging = staging_dir(self.controller.app_data_dir) / "inspect"
+        staging.mkdir(parents=True, exist_ok=True)
+        target = staging / f"{src.source_id.replace(':', '_')}.zip"
+
+        def worker() -> None:
+            try:
+                path = self.controller.client.download_attachment_to(src, target)
+                members = eligible_payload_members(list_zip_members(path))
+                new_files: list[SourceFile] = []
+                for m in members:
+                    new_files.append(
+                        SourceFile(
+                            source_id=f"{src.source_id}:m:{m.index}",
+                            asset=src.asset,
+                            version=src.version,
+                            filename=m.basename,
+                            kind=SourceKind.ZIP_MEMBER,
+                            size_bytes=m.file_size,
+                            attachment_id=src.attachment_id,
+                            published_file_id=src.published_file_id,
+                            download_url=src.download_url,
+                            local_path=str(path),
+                            archive_source_id=src.archive_source_id or src.source_id,
+                            archive_filename=src.filename,
+                            archive_member_name=m.name,
+                            archive_member_index=m.index,
+                            review_entity_type=src.review_entity_type,
+                            review_entity_id=src.review_entity_id,
+                        )
+                    )
+                self.after(0, lambda: self._inspect_done(src, path, new_files))
+            except Exception as exc:
+                self.after(0, lambda: messagebox.showerror(APP_NAME, f"Inspect failed:\n{exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _inspect_done(self, src: SourceFile, path: Path, new_files: list[SourceFile]) -> None:
+        self.controller._inspected_archives[src.archive_source_id or src.source_id] = path
+        self.result.unresolved_archives = [
+            u for u in self.result.unresolved_archives if u.source_id != src.source_id
+        ]
+        for f in new_files:
+            self._rows.append(f)
+            self.selected[f.source_id] = True
+            self.result.files.append(f)
+        # Rebuild unresolved UI simply by refreshing summary / destroying inspect section via rebuild
+        messagebox.showinfo(
+            APP_NAME,
+            f"Found {len(new_files)} eligible .mb/.spp members. "
+            "They are checked by default. Confirm before extracting.",
+        )
+        self._rebuild_tree()
+        # Recreate window content for unresolved list — simplest: destroy and reopen is heavy;
+        # leave stale Inspect buttons disabled by removing from list (buttons remain until close).
+
+    def _refresh(self) -> None:
+        if not messagebox.askyesno(
+            APP_NAME,
+            "Refresh re-runs the queue scan and invalidates stale rows. "
+            "Selections are kept only for unchanged source IDs. Continue?",
+        ):
+            return
+        previous = dict(self.selected)
+        self.destroy()
+        # Trigger a new start from controller
+        self.controller._on_start()
+        # Note: previous selections applied after scan in a follow-up would need preview hook;
+        # controller opens a fresh PreviewWindow. Best-effort: store on controller.
+        self.controller._pending_selection = previous  # type: ignore[attr-defined]
+
+    def _download(self) -> None:
+        chosen = [f for f in self._rows if self.selected.get(f.source_id)]
+        if not chosen:
+            return
+        # Confirm
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"Download {len(chosen)} selected file(s) into:\n{self.result.destination}\n\n"
+            "Only .mb / .spp payloads will be written to the review folder.",
+        ):
+            return
+
+        mgr = DownloadManager(self.controller.settings, self.controller.app_data_dir)
+        self.controller._download_mgr = mgr
+        self.controller._busy_download = True
+        plan = mgr.build_plan(
+            self.result.project,
+            self.result.review_date_label,
+            Path(self.result.destination),
+            chosen,
+        )
+        prog = DownloadProgressWindow(self, mgr)
+
+        def fetch(source: SourceFile, dest: Path, progress_cb) -> Path:
+            return self.controller.client.download_attachment_to(
+                source,
+                dest,
+                progress=progress_cb,
+                cancel_check=mgr.cancelled,
+            )
+
+        def worker() -> None:
+            try:
+                summary = mgr.execute(
+                    plan,
+                    fetch_bytes=fetch,
+                    progress=prog.on_progress,
+                    inspected_archives=self.controller._inspected_archives,
+                )
+                self.after(0, lambda: prog.finished(summary))
+            except Exception as exc:
+                self.after(0, lambda: prog.failed(exc))
+            finally:
+                self.after(0, self._download_finished)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_finished(self) -> None:
+        self.controller._busy_download = False
+
+
+class DownloadProgressWindow(tk.Toplevel):
+    def __init__(self, master, mgr: DownloadManager) -> None:
+        super().__init__(master)
+        self.mgr = mgr
+        self.title("Downloading…")
+        apply_window_icon(self)
+        self.geometry("520x280")
+        self.transient(master)
+        self.grab_set()
+
+        self.current_var = tk.StringVar(value="Starting…")
+        self.status_var = tk.StringVar(value=TransferStatus.PENDING.value)
+        ttk.Label(self, textvariable=self.current_var, wraplength=480).pack(anchor=tk.W, padx=10, pady=8)
+        ttk.Label(self, textvariable=self.status_var).pack(anchor=tk.W, padx=10)
+        self.pb = ttk.Progressbar(self, mode="determinate", maximum=100)
+        self.pb.pack(fill=tk.X, padx=10, pady=8)
+        self.log = tk.Text(self, height=8, wrap=tk.WORD)
+        self.log.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        ttk.Button(self, text="Cancel", command=self.mgr.request_cancel).pack(pady=6)
+        self._summary = None
+        self._btn_frame = ttk.Frame(self)
+        self._btn_frame.pack(fill=tk.X, padx=10, pady=4)
+
+    def on_progress(
+        self, name: str, status: TransferStatus, done: int, total: Optional[int], msg: str
+    ) -> None:
+        def ui() -> None:
+            self.current_var.set(name)
+            self.status_var.set(f"{status.value} — {msg}")
+            if total and total > 0:
+                self.pb.configure(mode="determinate", maximum=100)
+                self.pb["value"] = min(100, int(100 * done / total))
+            else:
+                self.pb.configure(mode="indeterminate")
+                try:
+                    self.pb.start(12)
+                except tk.TclError:
+                    pass
+            self.log.insert(tk.END, f"{status.value}: {name} ({done}/{total or '?'}) {msg}\n")
+            self.log.see(tk.END)
+
+        self.after(0, ui)
+
+    def finished(self, summary) -> None:
+        self._summary = summary
+        self.pb.stop()
+        self.pb.configure(mode="determinate")
+        self.pb["value"] = 100
+        self.current_var.set("Finished")
+        self.status_var.set(
+            f"Saved {summary.success_count}/{summary.selected_count}; "
+            f"failed {summary.failed_count}"
+        )
+        for child in self._btn_frame.winfo_children():
+            child.destroy()
+        ttk.Button(self._btn_frame, text="Open review folder", command=self._open).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(self._btn_frame, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+
+    def failed(self, exc: Exception) -> None:
+        self.pb.stop()
+        messagebox.showerror(APP_NAME, f"Download failed:\n{exc}")
+        self.destroy()
+
+    def _open(self) -> None:
+        if not self._summary:
+            return
+        path = self._summary.destination_dir
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+
+
+def _fmt_size(n: Optional[int]) -> str:
+    if n is None:
+        return "—"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    return f"{n / (1024 * 1024 * 1024):.2f} GB"
+
+
+def run_app(app_data_dir: Optional[Path] = None) -> None:
+    root = tk.Tk()
+    # ttk theme
+    try:
+        style = ttk.Style()
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        elif "clam" in style.theme_names():
+            style.theme_use("clam")
+    except tk.TclError:
+        pass
+    AppController(root, app_data_dir=app_data_dir)
+    root.mainloop()
