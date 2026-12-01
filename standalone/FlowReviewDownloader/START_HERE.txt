@@ -1,4 +1,4 @@
-Flow Review Downloader - standalone Windows package (v7)
+Flow Review Downloader - standalone Windows package (v8)
 ========================================================
 
 1. Unzip / copy this whole FlowReviewDownloader folder onto the PC.
@@ -7,13 +7,15 @@ Flow Review Downloader - standalone Windows package (v7)
 
 Python requirement: 3.11 or newer. Python 3.14 is supported.
 
-Install auto-detects python.exe on each workstation
-(registry, PATH, %LOCALAPPDATA%\Python\pythoncore-*, etc.).
-No Python path is hardcoded in the package.
+Multiple Pythons on one PC
+--------------------------
+Install lists every usable python.exe it finds, then auto-selects
+the newest (for example 3.14 over 3.12).
 
-Optional override if auto-detect fails:
-  Create PythonPath.txt next to Install.bat with one line:
+To force a specific interpreter instead:
+  Create PythonPath.txt next to Install.bat with ONE line:
   the full path to that machine's python.exe
-  (see PythonPath.txt.example)
+  Example:
+  C:\Users\YOU\AppData\Local\Python\pythoncore-3.14-64\python.exe
 
 No second Python install is performed.

@@ -1,15 +1,17 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v7).
+  One-click install of Flow Review Downloader for Windows (v8).
 
   Finds Python 3.11 or newer (including 3.14) via:
     1) Optional PythonPath.txt next to Install.bat (full path to python.exe)
     2) FLOW_REVIEW_PYTHON environment variable
     3) PATH / registry / common folders (no machine-specific hardcoding)
+       If several usable Pythons exist, picks the newest.
     4) Prompt: paste path or browse for python.exe
 
   Does NOT install a second Python. You point it at the workstation copy.
+  Avoids PowerShell -c quoting (that caused SyntaxError: '(' was never closed).
 
   NOTE: Keep this file ASCII-only for Windows PowerShell 5.1.
 #>
@@ -46,6 +48,7 @@ function Invoke-PythonCapture {
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
         [Parameter(Mandatory = $true)][string]$Code,
+        [string]$WorkingDirectory = "",
         [int]$TimeoutSec = 20
     )
     $result = [ordered]@{
@@ -66,9 +69,14 @@ function Invoke-PythonCapture {
         $outFile = Join-Path $env:TEMP ("frd_py_out_" + $tag + ".txt")
         $errFile = Join-Path $env:TEMP ("frd_py_err_" + $tag + ".txt")
         $codeFile = Join-Path $env:TEMP ("frd_py_code_" + $tag + ".py")
-        # Run a temp .py file so quoting never mangles -c arguments.
+        # Run a temp .py file so PowerShell never mangles -c quoting
+        # (that bug caused: SyntaxError: '(' was never closed).
         Set-Content -LiteralPath $codeFile -Value $Code -Encoding ASCII
-        $workDir = Split-Path -Parent $Exe
+        $workDir = $WorkingDirectory
+        if (-not $workDir) { $workDir = Split-Path -Parent $Exe }
+        if (-not $workDir -or -not (Test-Path -LiteralPath $workDir)) {
+            $workDir = $env:TEMP
+        }
         $p = Start-Process -FilePath $Exe `
             -ArgumentList @($codeFile) `
             -WorkingDirectory $workDir `
@@ -96,6 +104,16 @@ function Invoke-PythonCapture {
         }
     }
     return [pscustomobject]$result
+}
+
+function Convert-VersionToNumber([string]$Label) {
+    if (-not $Label) { return 0 }
+    $parts = $Label.Split('.')
+    $maj = 0; $min = 0; $pat = 0
+    if ($parts.Count -ge 1) { [void][int]::TryParse($parts[0], [ref]$maj) }
+    if ($parts.Count -ge 2) { [void][int]::TryParse($parts[1], [ref]$min) }
+    if ($parts.Count -ge 3) { [void][int]::TryParse($parts[2], [ref]$pat) }
+    return (($maj * 1000000) + ($min * 1000) + $pat)
 }
 
 function Get-PythonVersionLabel([string]$Exe) {
@@ -412,23 +430,37 @@ function Ensure-Python {
     # 4) Auto-detect on this workstation (registry / PATH / Local\Python\...)
     Write-Info "Looking for Python 3.11 or newer with tkinter (3.14 OK)..."
     Show-PythonDiagnostics
+
+    $usable = New-Object System.Collections.Generic.List[object]
     foreach ($c in (Get-PythonCandidates)) {
-        if ($c -match 'py\.exe$') {
+        $exe = $c
+        if ($c -match 'py\.exe$' -or $c -match '\\Launcher\\py\.exe$') {
             $r = Invoke-PythonCapture -Exe $c -Code "import sys; print(sys.executable)"
-            if ($r.ExitCode -eq 0 -and $r.StdOut) {
-                $resolved = ($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-                if ($resolved) {
-                    $resolved = $resolved.Trim()
-                    if ((Test-PythonVersion $resolved) -and (Test-PythonHasTk $resolved)) {
-                        return $resolved
-                    }
-                }
+            if ($r.ExitCode -ne 0 -or -not $r.StdOut) { continue }
+            $exe = (($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1) + "").Trim()
+            if (-not $exe) { continue }
+        }
+        if ($exe -match 'WindowsApps') { continue }
+        if (-not ((Test-PythonVersion $exe) -and (Test-PythonHasTk $exe))) { continue }
+        $label = Get-PythonVersionLabel $exe
+        [void]$usable.Add([pscustomobject]@{
+            Exe     = $exe
+            Version = $label
+            Rank    = (Convert-VersionToNumber $label)
+        })
+    }
+
+    $usable = @($usable | Sort-Object -Property Rank -Descending | Group-Object -Property Exe | ForEach-Object { $_.Group[0] })
+    if ($usable.Count -gt 0) {
+        if ($usable.Count -gt 1) {
+            Write-Info ("Found " + $usable.Count + " usable Pythons; selecting newest:")
+            foreach ($u in $usable) {
+                Write-Host ("    " + $u.Version + "  " + $u.Exe)
             }
-            continue
+            Write-Info "To force a different one, put its python.exe path in PythonPath.txt and rerun."
         }
-        if ((Test-PythonVersion $c) -and (Test-PythonHasTk $c)) {
-            return $c
-        }
+        Write-Ok ("Auto-selected Python " + $usable[0].Version)
+        return $usable[0].Exe
     }
 
     # 5) Ask the user
@@ -480,10 +512,10 @@ function New-AppShortcut {
 
 # --- main --------------------------------------------------------------------
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v7)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v8)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
-Write-Host "  Auto-detects python.exe on this PC (no hardcoded path)."
+Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
 Write-Host ""
 
 if (-not (Test-Path (Join-Path $PayloadRoot "flow_review_downloader\main.py"))) {
@@ -497,7 +529,12 @@ New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
 $python = Ensure-Python
 Write-Ok ("Using Python: " + $python)
-& $python -c 'import sys; print("  " + sys.version.split()[0])'
+$verProbe = Invoke-PythonCapture -Exe $python -Code "import sys; print(sys.version.split()[0])"
+if ($verProbe.ExitCode -eq 0 -and $verProbe.StdOut) {
+    Write-Host ("  " + (($verProbe.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1).Trim()))
+} else {
+    Write-Warn "Could not print interpreter version (continuing)."
+}
 
 Copy-Payload
 
@@ -534,14 +571,18 @@ Set-Content -Path $Launcher -Value $launchBat -Encoding ASCII
 Write-Info "Creating private app virtual environment (.venv) from your Python..."
 $venvDir = Join-Path $InstallRoot ".venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
-if (Test-Path $venvDir) {
-    try {
-        if (-not (Test-PythonVersion $venvPython)) {
-            Remove-Item -Recurse -Force $venvDir
-        }
-    } catch {
-        Remove-Item -Recurse -Force $venvDir -ErrorAction SilentlyContinue
+$pythonUsedFile = Join-Path $InstallRoot "python_used.txt"
+$rebuildVenv = $true
+if ((Test-Path $venvPython) -and (Test-Path $pythonUsedFile)) {
+    $prev = (Get-Content -LiteralPath $pythonUsedFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($prev -and ($prev.Trim() -eq $python) -and (Test-PythonVersion $venvPython) -and (Test-PythonHasTk $venvPython)) {
+        $rebuildVenv = $false
+        Write-Info "Reusing existing .venv (same Python)."
     }
+}
+if ($rebuildVenv -and (Test-Path $venvDir)) {
+    Write-Info "Recreating .venv for the selected Python..."
+    Remove-Item -Recurse -Force $venvDir -ErrorAction SilentlyContinue
 }
 if (-not (Test-Path $venvPython)) {
     & $python -m venv $venvDir
@@ -556,10 +597,22 @@ Write-Info "Installing required libraries (first time may take a minute)..."
 if ($LASTEXITCODE -ne 0) {
     throw "pip install failed. Check your network connection and run Install.bat again."
 }
-& $venvPython -c 'import tkinter, shotgun_api3, flow_review_downloader; print("  Runtime OK", flow_review_downloader.__version__)'
-if ($LASTEXITCODE -ne 0) {
+
+# Never use powershell -c quoting for this check; run a temp script with app cwd.
+$runtimeCheck = @(
+    "import tkinter",
+    "import shotgun_api3",
+    "import flow_review_downloader",
+    "print('Runtime OK ' + flow_review_downloader.__version__)"
+) -join "`r`n"
+$rt = Invoke-PythonCapture -Exe $venvPython -Code $runtimeCheck -WorkingDirectory $InstallRoot
+if ($rt.ExitCode -ne 0 -or ($rt.StdOut -notmatch 'Runtime OK')) {
+    Write-Warn ("stdout: " + (($rt.StdOut | Out-String).Trim()))
+    Write-Warn ("stderr: " + (($rt.StdErr | Out-String).Trim()))
+    if ($rt.Error) { Write-Warn ("error: " + $rt.Error) }
     throw "Runtime import check failed."
 }
+Write-Ok (($rt.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1).Trim())
 
 $appData = Join-Path $env:LOCALAPPDATA "FlowReviewDownloader"
 New-Item -ItemType Directory -Force -Path $appData | Out-Null

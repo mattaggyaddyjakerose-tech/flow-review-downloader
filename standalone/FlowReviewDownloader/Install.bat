@@ -1,5 +1,5 @@
 @echo off
-title Flow Review Downloader - Install v7
+title Flow Review Downloader - Install v8
 cd /d "%~dp0"
 
 echo.
@@ -8,9 +8,9 @@ echo  ----------------------
 echo  Installing like a normal Windows program...
 echo.
 echo  Python 3.11+ is required (3.14 is OK).
-echo  Install auto-detects Python on this PC.
+echo  If several Pythons are installed, Install picks the newest.
 echo  Optional override: create PythonPath.txt next to this file
-echo  with one line = full path to python.exe
+echo  with one line = full path to the python.exe you want.
 echo.
 
 for /f "skip=2 tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "MACHINE_PATH=%%B"
