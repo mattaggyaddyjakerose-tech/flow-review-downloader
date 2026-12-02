@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import subprocess
 import sys
 from abc import ABC, abstractmethod
@@ -91,6 +92,15 @@ class FlowClient(ABC):
         self, source: SourceFile, dest: Path, progress=None, cancel_check=None
     ) -> Path:
         ...
+
+    def inspect_zip_metadata(
+        self, source: SourceFile, limits=None
+    ) -> Optional[tuple[list[Any], Optional[int]]]:
+        """Read ZIP member metadata without downloading full payloads.
+
+        Returns (members, total_archive_bytes) on success, or None if not supported.
+        """
+        return None
 
     @abstractmethod
     def launch_create(self) -> tuple[bool, str]:
@@ -1015,63 +1025,7 @@ class LiveFlowClient(FlowClient):
         )
         return versions
 
-    def download_attachment_to(
-        self, source: SourceFile, dest: Path, progress=None, cancel_check=None
-    ) -> Path:
-        from .download_manager import DownloadCancelled, http_fetch_to_path
-
-        if source.local_path:
-            path = Path(source.local_path)
-            roots = [Path(r) for r in self.settings.trusted_network_roots]
-            if roots:
-                ok = False
-                resolved = path.resolve()
-                for root in roots:
-                    try:
-                        resolved.relative_to(root.resolve())
-                        ok = True
-                        break
-                    except ValueError:
-                        continue
-                if not ok:
-                    raise FlowError(f"Local path is outside trusted roots: {path}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            import shutil
-
-            shutil.copy2(path, dest)
-            return dest
-
-        url = source.download_url
-        sg = self._require()
-        if not url and source.attachment_id:
-            # shotgun_api3 Attachment download URL via find + this_file / download
-            att = sg.find_one(
-                "Attachment",
-                [["id", "is", source.attachment_id]],
-                ["id", "this_file", "filename"],
-            )
-            if not att:
-                raise FlowError(f"Attachment {source.attachment_id} not found")
-            this_file = att.get("this_file") or {}
-            url = this_file.get("url")
-        if not url and source.published_file_id:
-            pf = sg.find_one(
-                "PublishedFile",
-                [["id", "is", source.published_file_id]],
-                ["id", "path", "path_cache"],
-            )
-            if not pf:
-                raise FlowError(f"PublishedFile {source.published_file_id} not found")
-            path_info = pf.get("path") or {}
-            url = path_info.get("url")
-            local = path_info.get("local_path") or pf.get("path_cache")
-            if local and not url:
-                source = SourceFile(**{**source.__dict__, "local_path": local})
-                return self.download_attachment_to(source, dest, progress, cancel_check)
-
-        if not url:
-            raise FlowError(f"No downloadable URL for source {source.source_id}")
-
+    def _approved_hosts(self) -> list[str]:
         hosts = list(self.settings.approved_download_hosts)
         if not hosts and self.settings.site_url:
             host = urlparse(self.settings.site_url).hostname
@@ -1082,29 +1036,284 @@ class LiveFlowClient(FlowClient):
                 hosts.append("autodesk.com")
                 hosts.append("amazonaws.com")
                 hosts.append("cloudfront.net")
+        return hosts
 
-        return http_fetch_to_path(
-            url,
-            dest,
-            approved_hosts=hosts,
-            cancel_check=cancel_check or (lambda: False),
-            progress=progress,
-            expected_size=source.size_bytes,
-            filename=source.filename,
+    def _resolve_download_target(
+        self, source: SourceFile, *, force_refresh: bool = False
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Return (local_path, download_url) for a SourceFile, refreshing from Flow if needed."""
+        local_path = source.local_path
+        url = None if force_refresh else source.download_url
+        if local_path and not force_refresh and Path(local_path).is_file():
+            return local_path, url
+
+        if not url and (source.attachment_id or source.published_file_id):
+            sg = self._require()
+            if source.attachment_id:
+                att = sg.find_one(
+                    "Attachment",
+                    [["id", "is", source.attachment_id]],
+                    ["id", "this_file", "filename"],
+                )
+                if att:
+                    this_file = att.get("this_file") or {}
+                    url = str(this_file.get("url") or "").strip() or None
+                    if not local_path:
+                        local_path = (
+                            str(
+                                this_file.get("local_path_windows")
+                                or this_file.get("local_path")
+                                or ""
+                            ).strip()
+                            or None
+                        )
+            if not url and source.published_file_id:
+                pf = sg.find_one(
+                    "PublishedFile",
+                    [["id", "is", source.published_file_id]],
+                    ["id", "path", "path_cache"],
+                )
+                if pf:
+                    path_info = pf.get("path") or {}
+                    url = str(path_info.get("url") or "").strip() or None
+                    if not local_path:
+                        local_path = (
+                            str(
+                                path_info.get("local_path_windows")
+                                or path_info.get("local_path")
+                                or pf.get("path_cache")
+                                or ""
+                            ).strip()
+                            or None
+                        )
+        return local_path, url
+
+    def inspect_zip_metadata(
+        self, source: SourceFile, limits=None
+    ) -> Optional[tuple[list[Any], Optional[int]]]:
+        """Read ZIP central directory without downloading file payloads (local or HTTP Range)."""
+        from .archive_service import (
+            ArchiveError,
+            inspect_remote_zip_members,
+            list_zip_members,
         )
+
+        try:
+            local_path, url = self._resolve_download_target(source)
+        except Exception as exc:
+            log.debug("ZIP metadata target lookup failed for %s: %s", source.source_id, exc)
+            return None
+
+        if local_path:
+            lp = Path(local_path)
+            if lp.is_file():
+                try:
+                    self._check_trusted_local(lp)
+                    members = list_zip_members(lp, limits=limits)
+                    return members, lp.stat().st_size
+                except Exception as exc:
+                    log.warning("Local ZIP metadata inspect failed for %s: %s", source.filename, exc)
+                    return None
+
+        if not url:
+            return None
+
+        hosts = self._approved_hosts()
+        try:
+            return inspect_remote_zip_members(
+                url,
+                approved_hosts=hosts,
+                limits=limits,
+            )
+        except ArchiveError as exc:
+            # Retry once with a fresh Flow pre-signed URL if S3 returned 403/400
+            if ("HTTP 403" in str(exc) or "HTTP 400" in str(exc)) and (
+                source.attachment_id or source.published_file_id
+            ):
+                try:
+                    _, fresh_url = self._resolve_download_target(source, force_refresh=True)
+                    if fresh_url and fresh_url != url:
+                        return inspect_remote_zip_members(
+                            fresh_url,
+                            approved_hosts=hosts,
+                            limits=limits,
+                        )
+                except Exception:
+                    pass
+            log.info("Remote ZIP range inspect fallback for %s: %s", source.filename, exc)
+            return None
+        except Exception as exc:
+            log.info("Remote ZIP range inspect fallback for %s: %s", source.filename, exc)
+            return None
+
+    def _check_trusted_local(self, path: Path) -> None:
+        roots = [Path(r) for r in self.settings.trusted_network_roots]
+        if roots:
+            resolved = path.resolve()
+            for root in roots:
+                try:
+                    resolved.relative_to(root.resolve())
+                    return
+                except ValueError:
+                    continue
+            raise FlowError(f"Local path is outside trusted roots: {path}")
+
+    def download_attachment_to(
+        self, source: SourceFile, dest: Path, progress=None, cancel_check=None
+    ) -> Path:
+        from .download_manager import http_fetch_to_path
+
+        local_path, url = self._resolve_download_target(source)
+        if local_path and Path(local_path).is_file():
+            path = Path(local_path)
+            self._check_trusted_local(path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            import shutil
+
+            shutil.copy2(path, dest)
+            return dest
+
+        if not url:
+            raise FlowError(f"No downloadable URL for source {source.source_id}")
+
+        hosts = self._approved_hosts()
+        try:
+            return http_fetch_to_path(
+                url,
+                dest,
+                approved_hosts=hosts,
+                cancel_check=cancel_check or (lambda: False),
+                progress=progress,
+                expected_size=source.size_bytes,
+                filename=source.filename,
+            )
+        except IOError as exc:
+            # Refresh short-lived Flow S3 pre-signed URL once on HTTP 403/400
+            if ("HTTP 403" in str(exc) or "HTTP 400" in str(exc)) and (
+                source.attachment_id or source.published_file_id
+            ):
+                _, fresh_url = self._resolve_download_target(source, force_refresh=True)
+                if fresh_url and fresh_url != url:
+                    return http_fetch_to_path(
+                        fresh_url,
+                        dest,
+                        approved_hosts=hosts,
+                        cancel_check=cancel_check or (lambda: False),
+                        progress=progress,
+                        expected_size=source.size_bytes,
+                        filename=source.filename,
+                    )
+            raise
 
     def launch_create(self) -> tuple[bool, str]:
         return launch_flow_create(self.settings.create_launch_path)
 
 
+def _is_local_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.15) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _is_flow_create_running(configured_path: str = "") -> bool:
+    """Detect an already-running Flow Create / ShotGrid Create instance on Windows.
+
+    Launching a second copy causes Flow Create's 'Port 9006 already in use' websocket error.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    # Fast check: Flow Create's local integration websocket listens on 127.0.0.1:9006
+    if _is_local_port_listening(9006):
+        return True
+    target_names = {
+        "flow production tracking create.exe",
+        "shotgrid create.exe",
+        "shotguncreate.exe",
+        "shotgun create.exe",
+    }
+    if configured_path.strip():
+        target_names.add(Path(configured_path.strip()).name.lower())
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            text=True,
+            errors="ignore",
+            timeout=3,
+            creationflags=creationflags,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith('"'):
+                continue
+            proc_name = line.split('"', 2)[1].strip().lower()
+            if proc_name in target_names:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _focus_existing_create_window() -> bool:
+    """Best-effort bring an existing Flow Create window to the foreground on Windows."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        matched: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0 or length > 256:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip().lower()
+            if title == "create" or "shotgrid create" in title or "flow production tracking create" in title:
+                matched.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        if matched:
+            hwnd = matched[0]
+            SW_RESTORE = 9
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def launch_flow_create(configured_path: str = "") -> tuple[bool, str]:
     """Open Flow Create using a verified path or common Windows install locations.
 
-    Does not invent URI schemes or private CLI flags.
+    If Flow Create is already running, reuses the existing instance instead of spawning a
+    second copy (which triggers Flow Create's 'Port 9006 already in use' websocket error).
     """
     candidates: list[Path] = []
     if configured_path.strip():
-        candidates.append(Path(configured_path.strip()))
+        cfg = Path(configured_path.strip())
+        if not cfg.is_file():
+            return (
+                False,
+                f"Configured Flow Create path was not found: {cfg}. "
+                "Update the path in Settings, or continue with API-based scan.",
+            )
+        candidates.append(cfg)
+
+    if _is_flow_create_running(configured_path):
+        _focus_existing_create_window()
+        return True, "Flow Create is already running — reusing existing window"
 
     if sys.platform.startswith("win"):
         local = os.environ.get("LOCALAPPDATA", "")

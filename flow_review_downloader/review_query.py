@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from .archive_service import ArchiveLimits, eligible_payload_members
 from .filters import FilterConfig, filter_source_files
 from .flow_client import FlowClient, FlowError
 from .mock_flow_client import MockFlowClient, build_mock_source_files
@@ -98,6 +99,13 @@ class ReviewQueryService:
 
         files: list[SourceFile] = []
         unresolved: list[SourceFile] = []
+        zip_diag_notes: list[str] = []
+        archive_limits = ArchiveLimits(
+            max_archive_bytes=self.settings.max_archive_bytes,
+            max_members=self.settings.max_archive_members,
+            max_decompressed_bytes=self.settings.max_decompressed_bytes,
+            max_compression_ratio=self.settings.max_compression_ratio,
+        )
         for src in kept:
             if src.kind == SourceKind.UNRESOLVED_ZIP:
                 if self.settings.skip_unresolved_zips:
@@ -108,6 +116,79 @@ class ReviewQueryService:
                             asset_code=src.asset.code,
                             category=src.asset.category,
                         )
+                    )
+                    continue
+                if cancel_check and cancel_check():
+                    raise FlowError("Scan cancelled")
+                inspected = self.client.inspect_zip_metadata(src, limits=archive_limits)
+                if inspected is not None:
+                    members, total_archive_bytes = inspected
+                    eligible = eligible_payload_members(members)
+                    non_dir = [m for m in members if not m.is_dir]
+                    eligible_idx = {m.index for m in eligible}
+                    skipped_members = [m for m in non_dir if m.index not in eligible_idx]
+                    for m in eligible:
+                        files.append(
+                            SourceFile(
+                                source_id=f"{src.source_id}:m:{m.index}",
+                                asset=src.asset,
+                                version=src.version,
+                                filename=m.basename,
+                                kind=SourceKind.ZIP_MEMBER,
+                                size_bytes=m.file_size,
+                                attachment_id=src.attachment_id,
+                                published_file_id=src.published_file_id,
+                                download_url=src.download_url,
+                                local_path=src.local_path,
+                                archive_source_id=src.archive_source_id or src.source_id,
+                                archive_filename=src.filename,
+                                archive_member_name=m.name,
+                                archive_member_index=m.index,
+                                review_entity_type=src.review_entity_type,
+                                review_entity_id=src.review_entity_id,
+                            )
+                        )
+                    if skipped_members:
+                        ext_counts: dict[str, int] = {}
+                        for sm in skipped_members:
+                            ext = (Path(sm.name).suffix or "(no ext)").lower()
+                            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+                        ext_summary = ", ".join(
+                            f"{ext} ({cnt})"
+                            for ext, cnt in sorted(ext_counts.items(), key=lambda kv: -kv[1])[:8]
+                        )
+                        if not eligible:
+                            exclusions.append(
+                                ExclusionRecord(
+                                    reason=(
+                                        f"ZIP inspected ({len(non_dir)} file(s): {ext_summary}) — "
+                                        "no .mb or .spp files inside"
+                                    ),
+                                    filename=src.filename,
+                                    asset_code=src.asset.code,
+                                    category=src.asset.category,
+                                )
+                            )
+                        else:
+                            exclusions.append(
+                                ExclusionRecord(
+                                    reason=(
+                                        f"Excluded {len(skipped_members)} non-.mb/.spp member(s) "
+                                        f"inside {src.filename}: {ext_summary}"
+                                    ),
+                                    filename=src.filename,
+                                    asset_code=src.asset.code,
+                                    category=src.asset.category,
+                                )
+                            )
+                    size_note = (
+                        f"{total_archive_bytes / (1024 * 1024):.1f} MiB"
+                        if total_archive_bytes
+                        else "size unknown"
+                    )
+                    zip_diag_notes.append(
+                        f"Auto-inspected ZIP '{src.filename}' ({size_note}): "
+                        f"{len(eligible)} eligible .mb/.spp file(s) out of {len(non_dir)} total member(s)"
                     )
                 else:
                     unresolved.append(src)
@@ -123,6 +204,7 @@ class ReviewQueryService:
             f"Day window UTC: [{start_iso}, {end_iso})",
             f"Include overdue: {include_overdue}",
         ]
+        diagnostics.extend(zip_diag_notes)
         client_diags = list(getattr(self.client, "last_scan_diagnostics", []) or [])
         if client_diags:
             diagnostics.extend(client_diags)

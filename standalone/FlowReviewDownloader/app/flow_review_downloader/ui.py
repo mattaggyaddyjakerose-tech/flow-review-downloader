@@ -172,7 +172,9 @@ class AppController:
 
         self.overdue_var = tk.BooleanVar(value=self.settings.include_overdue)
         ttk.Checkbutton(
-            body, text="Include overdue pending reviews", variable=self.overdue_var
+            body,
+            text="Include all pending reviews (including earlier days)",
+            variable=self.overdue_var,
         ).grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=4)
 
         btns = ttk.Frame(self.root)
@@ -696,20 +698,9 @@ class AppController:
         self.settings.include_overdue = bool(self.overdue_var.get())
         save_settings(self.settings, self.app_data_dir)
 
-        # Launch Create (non-fatal)
-        ok, msg = self.client.launch_create()
-        if not ok:
-            if not messagebox.askyesno(
-                APP_NAME,
-                f"{msg}\n\nContinue with API-based scan anyway?",
-            ):
-                return
-        else:
-            self.status_var.set(msg)
-
         self._scan_cancel.clear()
         self.start_btn.configure(state=tk.DISABLED)
-        self.status_var.set("Scanning review queue (read-only)…")
+        self.status_var.set("Scanning ShotGrid review queue (read-only)…")
         progress = ScanProgress(self.root, cancel_cb=self._scan_cancel.set)
 
         def worker() -> None:
@@ -1216,19 +1207,10 @@ class SettingsDialog(tk.Toplevel):
             row=3, column=2, sticky=tk.W, padx=(6, 0)
         )
 
-        ttk.Label(frm, text="Create.exe path:").grid(row=4, column=0, sticky=tk.W, pady=2)
-        self.create_var = tk.StringVar(value=settings.create_launch_path)
-        ttk.Entry(frm, textvariable=self.create_var, width=40).grid(
-            row=4, column=1, sticky=tk.EW, pady=2
-        )
-        ttk.Button(frm, text="Browse…", command=self._browse_create).grid(
-            row=4, column=2, sticky=tk.W, padx=(6, 0)
-        )
-
-        ttk.Label(frm, text="Timezone:").grid(row=5, column=0, sticky=tk.W, pady=2)
+        ttk.Label(frm, text="Timezone:").grid(row=4, column=0, sticky=tk.W, pady=2)
         self.tz_var = tk.StringVar(value=settings.timezone)
         ttk.Entry(frm, textvariable=self.tz_var, width=24).grid(
-            row=5, column=1, sticky=tk.W, pady=2
+            row=4, column=1, sticky=tk.W, pady=2
         )
 
         self.skip_zip_var = tk.BooleanVar(value=settings.skip_unresolved_zips)
@@ -1236,14 +1218,14 @@ class SettingsDialog(tk.Toplevel):
             frm,
             text="Strict: skip unresolved ZIPs entirely (no inspection downloads)",
             variable=self.skip_zip_var,
-        ).grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=2)
+        ).grid(row=5, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         self.props_var = tk.BooleanVar(value=settings.treat_props_as_items)
         ttk.Checkbutton(
             frm,
             text="Treat Prop/Props as Items (only if verified for this project)",
             variable=self.props_var,
-        ).grid(row=7, column=0, columnspan=3, sticky=tk.W, pady=2)
+        ).grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         ttk.Label(frm, text="Pending status codes (comma-separated):").grid(
             row=8, column=0, sticky=tk.W, pady=2
@@ -1420,7 +1402,6 @@ class SettingsDialog(tk.Toplevel):
             s.script_name = self.script_name_var.get().strip()
 
         s.output_root = self.out_var.get().strip()
-        s.create_launch_path = self.create_var.get().strip()
         s.timezone = self.tz_var.get().strip() or "local"
         s.skip_unresolved_zips = bool(self.skip_zip_var.get())
         s.treat_props_as_items = bool(self.props_var.get())
@@ -1462,14 +1443,6 @@ class SettingsDialog(tk.Toplevel):
         path = filedialog.askdirectory(title="Review output root")
         if path:
             self.out_var.set(path)
-
-    def _browse_create(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Flow Create executable",
-            filetypes=[("Executable", "*.exe"), ("All", "*.*")],
-        )
-        if path:
-            self.create_var.set(path)
 
     def _save(self) -> None:
         s, secret = self._build_candidate_settings()
@@ -1562,7 +1535,16 @@ class PreviewWindow(tk.Toplevel):
         ttk.Button(tools, text="Deselect all (filtered)", command=lambda: self._set_all(False)).pack(
             side=tk.LEFT
         )
-        ttk.Button(tools, text="Refresh", command=self._refresh).pack(side=tk.LEFT, padx=4)
+        self.refresh_btn = ttk.Button(tools, text="Refresh", command=self._refresh)
+        self.refresh_btn.pack(side=tk.LEFT, padx=4)
+        self.preview_overdue_var = tk.BooleanVar(value=self.controller.settings.include_overdue)
+        ttk.Checkbutton(
+            tools,
+            text="Include earlier pending reviews",
+            variable=self.preview_overdue_var,
+            command=self._on_toggle_overdue,
+        ).pack(side=tk.LEFT, padx=(10, 0))
+        self._refreshing = False
 
         cols = ("asset", "category", "taskver", "filename", "source", "size", "retrieve")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="browse")
@@ -1576,12 +1558,12 @@ class PreviewWindow(tk.Toplevel):
             "retrieve": "Retrieve",
         }
         widths = {
-            "asset": 100,
-            "category": 100,
-            "taskver": 160,
-            "filename": 220,
-            "source": 100,
-            "size": 90,
+            "asset": 150,
+            "category": 95,
+            "taskver": 180,
+            "filename": 230,
+            "source": 180,
+            "size": 85,
             "retrieve": 70,
         }
         for c in cols:
@@ -1594,11 +1576,44 @@ class PreviewWindow(tk.Toplevel):
         self.summary_var = tk.StringVar()
         ttk.Label(self, textvariable=self.summary_var).pack(anchor=tk.W, padx=8)
 
-        # Unresolved archives
-        if result.unresolved_archives:
-            uf = ttk.LabelFrame(self, text="Unresolved ZIP archives (inspection required)")
-            uf.pack(fill=tk.X, padx=8, pady=4)
-            for src in result.unresolved_archives:
+        # Dynamic container for Unresolved ZIPs + Scan summary hints (rebuilt on refresh/inspect)
+        self._extras_frame = ttk.Frame(self)
+        self._extras_frame.pack(fill=tk.X, padx=8, pady=2)
+
+        # Exclusions & Diagnostics
+        excl = ttk.Frame(self)
+        excl.pack(fill=tk.X, padx=8)
+        self.excl_btn = ttk.Button(
+            excl,
+            text=f"Exclusions & Diagnostics ({len(result.exclusions)})",
+            command=self._show_exclusions,
+        )
+        self.excl_btn.pack(side=tk.LEFT)
+        if any("DEMO" in d for d in result.diagnostics):
+            ttk.Label(excl, text="DEMO MODE", foreground="#a60").pack(side=tk.RIGHT)
+
+        bottom = ttk.Frame(self)
+        bottom.pack(fill=tk.X, padx=8, pady=8)
+        ttk.Button(bottom, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
+        self.dl_btn = ttk.Button(bottom, text="Download selected", command=self._download)
+        self.dl_btn.pack(side=tk.RIGHT, padx=4)
+
+        self._sort_col = "asset"
+        self._sort_asc = True
+        self._rebuild_extras()
+        self._rebuild_tree()
+
+    def _rebuild_extras(self) -> None:
+        for child in self._extras_frame.winfo_children():
+            child.destroy()
+
+        if self.result.unresolved_archives:
+            uf = ttk.LabelFrame(
+                self._extras_frame,
+                text="Unresolved ZIP archives (server did not support fast header peek — click Inspect ZIP…)",
+            )
+            uf.pack(fill=tk.X, pady=4)
+            for src in self.result.unresolved_archives:
                 row = ttk.Frame(uf)
                 row.pack(fill=tk.X, pady=2)
                 ttk.Label(
@@ -1614,11 +1629,11 @@ class PreviewWindow(tk.Toplevel):
                     command=lambda s=src: self._inspect_zip(s),
                 ).pack(side=tk.RIGHT)
 
-        # Empty-queue hint banner so the user immediately sees Flow diagnostics (e.g., older pending reviews)
-        if not result.files and not result.unresolved_archives:
+        has_older_hint = any("older pending" in d for d in self.result.diagnostics)
+        if not self._rows or has_older_hint:
             hint_lines = [
                 d
-                for d in result.diagnostics
+                for d in self.result.diagnostics
                 if any(
                     k in d
                     for k in (
@@ -1626,40 +1641,45 @@ class PreviewWindow(tk.Toplevel):
                         "Pending-review",
                         "older pending",
                         "Linked files",
+                        "Auto-inspected ZIP",
                         "Note:",
                     )
                 )
             ]
+            if not self._rows and self.result.exclusions:
+                hint_lines.append(
+                    f"{len(self.result.exclusions)} item(s) excluded — click 'Exclusions & Diagnostics' below for details."
+                )
             if hint_lines:
-                hint_frame = ttk.LabelFrame(self, text="Scan summary")
-                hint_frame.pack(fill=tk.X, padx=8, pady=4)
+                hint_frame = ttk.LabelFrame(self._extras_frame, text="Scan summary")
+                hint_frame.pack(fill=tk.X, pady=4)
                 ttk.Label(
                     hint_frame,
                     text="\n".join(hint_lines),
                     justify=tk.LEFT,
                     wraplength=920,
                 ).pack(anchor=tk.W, padx=6, pady=4)
+                if has_older_hint and not self.preview_overdue_var.get():
+                    ttk.Button(
+                        hint_frame,
+                        text="Include earlier pending reviews & refresh",
+                        command=self._enable_overdue_and_refresh,
+                    ).pack(anchor=tk.W, padx=6, pady=(0, 6))
 
-        # Exclusions & Diagnostics
-        excl = ttk.Frame(self)
-        excl.pack(fill=tk.X, padx=8)
-        ttk.Button(
-            excl,
-            text=f"Exclusions & Diagnostics ({len(result.exclusions)})",
-            command=self._show_exclusions,
-        ).pack(side=tk.LEFT)
-        if any("DEMO" in d for d in result.diagnostics):
-            ttk.Label(excl, text="DEMO MODE", foreground="#a60").pack(side=tk.RIGHT)
+        self.excl_btn.configure(
+            text=f"Exclusions & Diagnostics ({len(self.result.exclusions)})"
+        )
 
-        bottom = ttk.Frame(self)
-        bottom.pack(fill=tk.X, padx=8, pady=8)
-        ttk.Button(bottom, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
-        self.dl_btn = ttk.Button(bottom, text="Download selected", command=self._download)
-        self.dl_btn.pack(side=tk.RIGHT, padx=4)
+    def _enable_overdue_and_refresh(self) -> None:
+        self.preview_overdue_var.set(True)
+        self._on_toggle_overdue()
 
-        self._sort_col = "asset"
-        self._sort_asc = True
-        self._rebuild_tree()
+    def _on_toggle_overdue(self) -> None:
+        val = bool(self.preview_overdue_var.get())
+        self.controller.settings.include_overdue = val
+        self.controller.overdue_var.set(val)
+        save_settings(self.controller.settings, self.controller.app_data_dir)
+        self._refresh()
 
     def _visible(self) -> list[SourceFile]:
         q = self.search_var.get().strip().casefold()
@@ -1680,6 +1700,11 @@ class PreviewWindow(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         for f in self._visible():
             checked = self.selected.get(f.source_id, False)
+            src_label = (
+                f"ZIP: {f.archive_filename}"
+                if f.kind == SourceKind.ZIP_MEMBER and f.archive_filename
+                else f.kind.value
+            )
             self.tree.insert(
                 "",
                 tk.END,
@@ -1689,7 +1714,7 @@ class PreviewWindow(tk.Toplevel):
                     f.asset.category,
                     f"{f.version.task_name or '—'} / {f.version.code}",
                     f.filename,
-                    f.kind.value,
+                    src_label,
                     _fmt_size(f.size_bytes),
                     "☑" if checked else "☐",
                 ),
@@ -1838,30 +1863,85 @@ class PreviewWindow(tk.Toplevel):
             self._rows.append(f)
             self.selected[f.source_id] = True
             self.result.files.append(f)
-        # Rebuild unresolved UI simply by refreshing summary / destroying inspect section via rebuild
+        self._rebuild_extras()
+        self._rebuild_tree()
         messagebox.showinfo(
             APP_NAME,
-            f"Found {len(new_files)} eligible .mb/.spp members. "
-            "They are checked by default. Confirm before extracting.",
+            f"Found {len(new_files)} eligible .mb/.spp member(s) in {src.filename}. "
+            "They are checked by default.",
         )
-        self._rebuild_tree()
-        # Recreate window content for unresolved list — simplest: destroy and reopen is heavy;
-        # leave stale Inspect buttons disabled by removing from list (buttons remain until close).
 
     def _refresh(self) -> None:
-        if not messagebox.askyesno(
-            APP_NAME,
-            "Refresh re-runs the queue scan and invalidates stale rows. "
-            "Selections are kept only for unchanged source IDs. Continue?",
-        ):
+        if self._refreshing:
             return
+        try:
+            review_day = self.controller._parse_date()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Invalid review date:\n{exc}")
+            return
+
+        self._refreshing = True
+        self.refresh_btn.configure(state=tk.DISABLED)
+        self.dl_btn.configure(state=tk.DISABLED)
+        self.summary_var.set("Refreshing ShotGrid review queue (read-only)…")
         previous = dict(self.selected)
-        self.destroy()
-        # Trigger a new start from controller
-        self.controller._on_start()
-        # Note: previous selections applied after scan in a follow-up would need preview hook;
-        # controller opens a fresh PreviewWindow. Best-effort: store on controller.
-        self.controller._pending_selection = previous  # type: ignore[attr-defined]
+
+        def worker() -> None:
+            try:
+                svc = ReviewQueryService(self.controller.client, self.controller.settings)
+                new_result = svc.run(
+                    self.result.project,
+                    self.result.reviewer,
+                    review_day,
+                    Path(self.controller.settings.output_root),
+                )
+                self.after(0, lambda r=new_result, p=previous: self._refresh_done(r, p))
+            except Exception as exc:
+                log.exception("Preview refresh failed")
+                err = exc
+                self.after(0, lambda e=err: self._refresh_failed(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_done(self, new_result: PreviewResult, previous: dict[str, bool]) -> None:
+        self._refreshing = False
+        try:
+            self.refresh_btn.configure(state=tk.NORMAL)
+        except tk.TclError:
+            return
+        self.result = new_result
+        self.controller.preview = new_result
+        self._rows = list(new_result.files)
+        self.selected = {
+            f.source_id: previous.get(f.source_id, True) for f in new_result.files
+        }
+        self.dest_var.set(new_result.destination)
+        self.title(f"Preview — {new_result.review_date_label}")
+        self._rebuild_extras()
+        self._rebuild_tree()
+        self.controller.status_var.set(
+            f"Preview refreshed: {len(new_result.files)} eligible, "
+            f"{len(new_result.unresolved_archives)} unresolved ZIPs, "
+            f"{len(new_result.exclusions)} excluded"
+        )
+
+    def _refresh_failed(self, exc: Exception) -> None:
+        self._refreshing = False
+        try:
+            self.refresh_btn.configure(state=tk.NORMAL)
+        except tk.TclError:
+            return
+        self._update_summary()
+        if isinstance(exc, FlowSessionExpiredError):
+            self.controller._refresh_mode_badge(session_needs_signin=True)
+            if not self.controller.settings.demo_mode and (self.controller.settings.site_url or "").strip():
+                if messagebox.askyesno(
+                    APP_NAME, f"{exc}\n\nSign in with Autodesk ID now?"
+                ):
+                    if self.controller._sign_in_autodesk():
+                        self._refresh()
+                return
+        messagebox.showerror(APP_NAME, f"Refresh failed:\n{exc}")
 
     def _download(self) -> None:
         chosen = [f for f in self._rows if self.selected.get(f.source_id)]

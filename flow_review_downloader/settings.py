@@ -38,7 +38,7 @@ class QueueMapping:
     # Optional due-date / timestamp field (created_at matches Flow Create submission date)
     due_date_field: str = "created_at"
     # Whether the authoritative queue includes overdue pending items by default
-    include_overdue_default: bool = False
+    include_overdue_default: bool = True
     # Playlist filter name when primary_entity is Playlist
     playlist_name_pattern: str = ""
     notes: str = (
@@ -61,7 +61,7 @@ class AppSettings:
     output_root: str = ""
     create_launch_path: str = ""
     timezone: str = "local"  # local | IANA name
-    include_overdue: bool = False
+    include_overdue: bool = True
     demo_mode: bool = True
     skip_unresolved_zips: bool = False
     max_archive_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB

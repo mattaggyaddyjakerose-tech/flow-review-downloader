@@ -1,0 +1,134 @@
+================================================================================
+FLOW REVIEW DOWNLOADER (FRD) - TELEGRAPHIC DEVLOG
+================================================================================
+Repo: mattaggyaddyjakerose-tech/flow-review-downloader
+Format: Chronological telegraphic summary of goals, bugs found, root causes,
+        revisions, and fixes. Kept up to date inside each standalone release ZIP.
+================================================================================
+
+[INIT / v1.0.0 - Baseline Build & Standalone Installer]
+- Goal: Windows desktop utility to pull daily Maya (.mb) and Substance Painter
+  (.spp) review deliverables from Autodesk Flow Production Tracking (ShotGrid)
+  for Weapons / Environment / Items / Vehicles (excluding Character & non-review
+  formats), into <OutputRoot>\Review_<DDMonYYYY>\. Read-only against Flow.
+- Built core Python/Tkinter app (flow_client, review_query, filters,
+  archive_service, download_manager, paths, settings, ui) + mock Demo Mode +
+  Windows one-click standalone installer (Install.bat / Install.ps1 /
+  Uninstall.ps1 / desktop shortcut).
+
+[v2 - v3 - PowerShell 5.1 & Python Discovery Fixes]
+- Issue: Install.ps1 failed to parse under Windows PowerShell 5.1 due to UTF-8
+  non-ASCII punctuation; START_HERE.txt accidentally cleared; winget install
+  looped when freshly installed Python wasn't yet on PATH.
+- Fix: Enforced strict ASCII in all .ps1/.bat/.txt files; restored
+  START_HERE.txt; refreshed PATH and scanned common install directories after
+  winget Python install.
+
+[v4 - v9 - Windows Python Runtime & App Import Hardening]
+- Issue: Multiple workstation Python layouts (Local\Python\pythoncore-3.14,
+  Microsoft Store alias stubs, hardcoded workstation PythonPath.txt, PowerShell
+  quoting causing Python -c SyntaxError, runtime verification failing to import
+  flow_review_downloader from app/).
+- Fix:
+  - v4: Added private python.org embeddable/runtime fallback.
+  - v5-v6: Supported Local\Python\pythoncore-* layout.
+  - v7: Dropped hardcoded PythonPath.txt; fixed Python probe.
+  - v8: Fixed python -c quoting SyntaxError; preferred newest real Python.
+  - v9: Set PYTHONPATH / working directory so flow_review_downloader imports
+    cleanly during post-install runtime verification.
+
+[v10 (App 1.0.1) - Project/Reviewer/Destination UX & Taskbar Icon]
+- Goal: Clean up main UI for real studio workflows.
+- Changes: Added persistent Project picker, Reviewer picker, live Destination
+  path preview, custom yellow/black app icon on window & Windows taskbar.
+
+[v11 (App 1.0.2) - Live Flow Mode vs Demo Mode & Auth Decoupling]
+- Issue: Switching off Demo Mode kept stale auth_method="mock" or failed to
+  connect when reviewer_id wasn't chosen yet; Demo project/reviewer leaked into
+  Live mode.
+- Fix: Auto-recovered auth_method when Demo Mode off; decoupled Flow transport
+  connect() from reviewer_id so Project/Reviewer pickers work before selecting
+  a reviewer; added Test Connection button; cleared stale demo selections on
+  Demo -> Live switch.
+
+[v12 (App 1.0.3) - Interactive Autodesk ID Sign-In]
+- Goal: Authenticate against SSO/Autodesk ID Flow sites without requiring
+  studio Script API keys or manual username/password entry.
+- Changes: Removed manual username/password fields; added interactive Chromium
+  (Edge/Chrome CDP) Autodesk ID sign-in dialog capturing Flow session cookie
+  into OS keyring.
+
+[v13 (App 1.0.4) - Autodesk ID 404 & App Session Launcher Fixes]
+- Issue: Autodesk ID login hit 404 on /auth/renew or hung on Autodesk App
+  Session Launcher redirect URLs; site URL with trailing paths broke API calls.
+- Fix: Switched renew endpoint to /auth/renew?product=toolkit; handled App
+  Session Launcher URLs + CDP cookie extraction/verification; normalized
+  site_url to origin-only (https://<host>).
+- Result (verified by user): Clean install, live connection to
+  pubgm.shotgrid.autodesk.com, matched Project Valor (id 122) and reviewer
+  Matt Goldman (mgoldman@pubg.com_manager).
+
+[v14 (App 1.0.5) - Infinite Scanning Hang & Live Flow Queue Discovery]
+- Issue: Pressing Start launched Flow Create, then FRD's "Scanning..." dialog
+  hung forever instead of opening Preview.
+- Root causes:
+  1) ui.py background thread error callback referenced Python's `exc` inside
+     root.after(0, lambda: ...) after `except` exited -> silent NameError under
+     pythonw.exe, leaving progress modal spinning forever (same bug in ZIP
+     inspect & download callbacks).
+  2) Default live QueueMapping queried non-existent placeholder fields
+     Version.sg_reviewer / Version.sg_review_date -> immediate ShotGrid Fault
+     (hidden by bug #1).
+  3) ReviewQueryService._sources_from_live_rows() was a stub returning 0 files.
+- Fix:
+  - Fixed all Tkinter background error closures (`err = exc; lambda e=err: ...`)
+    with logging + one-click session-expiry re-auth.
+  - Implemented real read-only Flow Create queue query in flow_client.py:
+    Task.task_reviewers -> active Tasks -> linked pending-review Versions ->
+    batch Asset.sg_asset_type, PublishedFile, Attachment, and Note Attachments;
+    added amazonaws.com & cloudfront.net to default approved download hosts.
+  - Implemented live SourceFile mapping in review_query.py + Exclusions &
+    Diagnostics viewer in PreviewWindow.
+- Result (verified by user): Scanning completed and found live Flow item
+  Ritual Weapon Asset Library / Ritual_AssetPack_FinalDelivery_01.zip!
+
+[v15 (App 1.0.6) - Eliminate Create Launch, Auto-Peek ZIPs, In-Place Refresh]
+- Issues reported on v14:
+  1) Launching Flow Create triggered "Cannot start websockets server. Port 9006
+     already in use!" and forced re-login on Refresh.
+  2) User decision: FRD does NOT need to open Flow Create at all — go straight
+     to the configured ShotGrid URL (Create is only for summary/feedback).
+  3) Preview table appeared empty because studio deliverables arrived inside a
+     .zip archive (Ritual_AssetPack_FinalDelivery_01.zip), which sat in a
+     separate bottom "Unresolved ZIP archives" box instead of listing its
+     .mb/.spp filenames in the main table.
+  4) Older pending reviews (1d, 12d) were hidden because "Include overdue
+     pending reviews" defaulted to unchecked.
+  5) Clicking Refresh showed a jarring confirmation popup ("invalidates stale
+     rows / unchanged source IDs"), destroyed Preview, and relaunched Create.
+  6) Latent Windows bug found during code review: DownloadManager used raw
+     source_id ("pf:12345") in staging filenames, containing illegal ':' on
+     Windows NTFS.
+- Fix:
+  - Removed Flow Create launch from Start (and removed Create.exe field from
+    Settings); Start now queries ShotGrid directly. (Also added running-process
+    / port-9006 guard inside launch_flow_create helper.)
+  - Added read-only HTTP Range ZIP Central Directory reader (HttpRangeReader /
+    inspect_remote_zip_members in archive_service.py) using GET + Range
+    (S3 pre-signed URL safe, ~64 KiB metadata read, zero payload download,
+    graceful fallback if server ignores Range). Live scans now auto-inspect
+    ZIPs and populate the main Preview table immediately with real .mb/.spp
+    filenames, sizes, and "ZIP: <archive>" source labels.
+  - Rewrote Preview Refresh to run cleanly in-place with NO scary dialog, NO
+    Create launch, and NO re-login; preserved selections by source_id.
+  - Defaulted "Include all pending reviews (including earlier days)" to True,
+    added a live toggle directly in the Preview toolbar, and surfaced a
+    one-click "Include earlier pending reviews & refresh" button in the Scan
+    summary banner whenever older pending reviews are filtered out.
+  - Sanitized DownloadManager staging filenames (stripping ':' and unsafe
+    chars) and added 1-time S3 pre-signed URL refresh on HTTP 403/400.
+  - Added this FRD_devlog.txt to repo and standalone release ZIPs.
+  - Verified with 43 automated tests (including real HTTP Range ZIP server and
+    selective extraction).
+
+================================================================================

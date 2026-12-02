@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -46,6 +47,12 @@ ProgressCallback = Callable[[str, TransferStatus, int, Optional[int], str], None
 
 class DownloadCancelled(Exception):
     pass
+
+
+def _safe_staging_stem(raw: str) -> str:
+    """Return a Windows-safe filename stem for temporary staging files."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "item").strip()).strip("._")
+    return (cleaned or "item")[:80]
 
 
 class DownloadManager:
@@ -192,7 +199,7 @@ class DownloadManager:
                 archive_path = inspected.get(archive_id)
                 if archive_path is None or not Path(archive_path).is_file():
                     emit(archive_src.filename, TransferStatus.DOWNLOADING, 0, archive_src.size_bytes, "Fetching archive")
-                    target = stage / f"{archive_id}.zip"
+                    target = stage / f"{_safe_staging_stem(archive_id)}.zip"
                     archive_path = fetch_bytes(archive_src, target, emit)
                     inspected[archive_id] = Path(archive_path)
 
@@ -332,7 +339,7 @@ class DownloadManager:
                 message="Insufficient disk space",
             )
 
-        partial = stage / f"{src.source_id}.partial"
+        partial = stage / f"{_safe_staging_stem(src.source_id)}.partial"
         retries = 3
         delay = 1.0
         last_error: Optional[str] = None

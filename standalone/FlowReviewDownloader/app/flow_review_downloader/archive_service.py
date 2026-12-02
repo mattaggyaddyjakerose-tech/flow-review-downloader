@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import shutil
+import urllib.error
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Optional
+from urllib.parse import urlparse
 
 from .filters import is_allowed_payload_filename, zip_member_safe_name
 from .paths import available_disk_bytes
@@ -41,6 +45,212 @@ class ArchiveLimits:
 
 class ArchiveError(Exception):
     """User-facing archive problem."""
+
+
+class RemoteRangeUnsupportedError(ArchiveError):
+    """Raised when a remote server does not support HTTP Range reads."""
+
+
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+
+
+def _check_approved_url(url: str, approved_hosts: list[str]) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme}")
+    host = (parsed.hostname or "").lower()
+    if approved_hosts:
+        allowed = False
+        for pattern in approved_hosts:
+            p = pattern.lower().lstrip("*.")
+            if host == pattern.lower() or host.endswith("." + p) or host == p:
+                allowed = True
+                break
+        if not allowed:
+            raise PermissionError(f"Download host not approved: {host}")
+
+
+class HttpRangeReader(io.RawIOBase):
+    """Seekable read-only stream over an HTTP(S) URL using Range requests.
+
+    Designed for reading a ZIP archive's Central Directory without downloading
+    compressed file payloads. Uses GET + Range (never HEAD) so S3 pre-signed
+    GET URLs succeed on the first round-trip.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        approved_hosts: list[str],
+        initial_tail_bytes: int = 65536,
+        max_metadata_bytes: int = 4 * 1024 * 1024,
+        timeout: int = 20,
+    ) -> None:
+        super().__init__()
+        _check_approved_url(url, approved_hosts)
+        self._url = url
+        self._approved_hosts = list(approved_hosts)
+        self._max_metadata_bytes = max(65536, int(max_metadata_bytes))
+        self._timeout = timeout
+        self._bytes_fetched = 0
+        self._pos = 0
+        self._chunks: list[tuple[int, bytes]] = []
+        self.total_size: int = 0
+        self._bootstrap_tail(initial_tail_bytes)
+
+    def _bootstrap_tail(self, tail_bytes: int) -> None:
+        req = urllib.request.Request(
+            self._url,
+            method="GET",
+            headers={"Range": f"bytes=-{tail_bytes}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                status = getattr(resp, "status", 200)
+                final_url = resp.geturl()
+                if final_url and final_url != self._url:
+                    _check_approved_url(final_url, self._approved_hosts)
+                if status == 206:
+                    cr = resp.headers.get("Content-Range") or ""
+                    m = _CONTENT_RANGE_RE.match(cr.strip())
+                    if not m or m.group(3) == "*":
+                        raise RemoteRangeUnsupportedError(
+                            f"Missing or invalid Content-Range header: {cr!r}"
+                        )
+                    start = int(m.group(1))
+                    total = int(m.group(3))
+                    data = resp.read(self._max_metadata_bytes + 1)
+                    if len(data) > self._max_metadata_bytes:
+                        raise RemoteRangeUnsupportedError("Initial range response exceeded metadata cap")
+                    self._bytes_fetched += len(data)
+                    self.total_size = total
+                    self._chunks.append((start, data))
+                    return
+                if status == 200:
+                    cl_raw = resp.headers.get("Content-Length")
+                    cl = int(cl_raw) if (cl_raw and cl_raw.isdigit()) else None
+                    # Only accept an un-ranged 200 response if the whole ZIP is tiny (<= 512 KiB).
+                    if cl is not None and cl <= 512 * 1024:
+                        data = resp.read(512 * 1024 + 1)
+                        if len(data) <= 512 * 1024:
+                            self._bytes_fetched += len(data)
+                            self.total_size = len(data)
+                            self._chunks.append((0, data))
+                            return
+                    raise RemoteRangeUnsupportedError(
+                        "Server returned 200 OK instead of 206 Partial Content for Range request"
+                    )
+                raise RemoteRangeUnsupportedError(f"Unexpected HTTP status {status}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                raise RemoteRangeUnsupportedError("HTTP 416 Range Not Satisfiable") from exc
+            raise ArchiveError(f"HTTP {exc.code} reading ZIP directory") from exc
+
+    def _fetch_range(self, start: int, end_inclusive: int) -> bytes:
+        length = end_inclusive - start + 1
+        if length <= 0:
+            return b""
+        if self._bytes_fetched + length > self._max_metadata_bytes:
+            raise RemoteRangeUnsupportedError(
+                "ZIP metadata read exceeded safety cap; use manual Inspect ZIP"
+            )
+        req = urllib.request.Request(
+            self._url,
+            method="GET",
+            headers={"Range": f"bytes={start}-{end_inclusive}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 206:
+                    raise RemoteRangeUnsupportedError(
+                        f"Server returned HTTP {status} for Range request"
+                    )
+                data = resp.read(length + 1)
+                self._bytes_fetched += len(data)
+                self._chunks.append((start, data))
+                return data
+        except urllib.error.HTTPError as exc:
+            raise ArchiveError(f"HTTP {exc.code} reading ZIP directory") from exc
+
+    def _get_cached(self, start: int, length: int) -> Optional[bytes]:
+        end = start + length
+        for c_start, c_data in self._chunks:
+            c_end = c_start + len(c_data)
+            if c_start <= start and end <= c_end:
+                offset = start - c_start
+                return c_data[offset : offset + length]
+        return None
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self.total_size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if new_pos < 0:
+            raise OSError("Negative seek position")
+        self._pos = min(new_pos, self.total_size)
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self.total_size:
+            return b""
+        if size is None or size < 0:
+            size = self.total_size - self._pos
+        size = min(size, self.total_size - self._pos)
+        if size <= 0:
+            return b""
+        cached = self._get_cached(self._pos, size)
+        if cached is not None:
+            self._pos += len(cached)
+            return cached
+        # Fetch at least 64 KiB (clamped to remaining metadata budget & file size) to minimize round-trips
+        fetch_len = max(size, min(65536, self.total_size - self._pos))
+        end_incl = min(self.total_size - 1, self._pos + fetch_len - 1)
+        chunk = self._fetch_range(self._pos, end_incl)
+        out = chunk[:size]
+        self._pos += len(out)
+        return out
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def inspect_remote_zip_members(
+    url: str,
+    *,
+    approved_hosts: list[str],
+    limits: Optional[ArchiveLimits] = None,
+    max_metadata_bytes: int = 4 * 1024 * 1024,
+) -> tuple[list[ZipMemberInfo], int]:
+    """Read ZIP central directory over HTTP Range without downloading payloads."""
+    reader = HttpRangeReader(
+        url,
+        approved_hosts=approved_hosts,
+        max_metadata_bytes=max_metadata_bytes,
+    )
+    try:
+        members = list_zip_members(reader, limits=limits)
+        return members, reader.total_size
+    finally:
+        reader.close()
 
 
 def _is_symlink_member(info: zipfile.ZipInfo) -> bool:
