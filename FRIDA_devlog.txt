@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v17 (v17 = FRIDA App 1.0.8).
-  Automated test suite: 55 passing unit and local-HTTP integration tests.
+  Releases: v11 through v18 (v18 = FRIDA App 1.0.9).
+  Automated test suite: 67 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v17)
+  3) Chronological Version History (v1 through v18)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -56,7 +56,7 @@ MUST follow these commenting standards:
    - All `.ps1`, `.bat`, and `.txt` files (including this DEVLOG) MUST remain
      strictly 7-bit ASCII (no smart quotes, em-dashes, ellipses, or Unicode
      arrows) so Windows PowerShell 5.1 never hits parser errors.
-   - Keep `standalone/FRIDA/FRD_devlog.txt` and
+   - Keep `standalone/FRIDA/FRIDA_devlog.txt` and
      `standalone/FRIDA/app/flow_review_downloader/*.py` synced
      with the repo root before every release.
 
@@ -140,7 +140,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.8"`.
+                           and `__version__ = "1.0.9"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -314,63 +314,59 @@ Repo root:
                              rejects `text/html` responses for binary files,
                              supports `opener` (Flow cookie handler) and cooperative
                              cancellation.
-  * `ui.py`              : Complete Tkinter/ttk desktop GUI:
+  * `ui.py`              : One centered Tkinter/ttk main window:
                            - Sets Windows `AppUserModelID = "Autodesk.FRIDA.1.0"`
                              before `tk.Tk()` and applies both `assets/FRIDA.png`
                              (`iconphoto`) and multi-size `assets/FRIDA.ico`
-                             (`iconbitmap`) to every root and `Toplevel` window.
-                           - `AppController`: Main window with FRIDA header
-                             ("FRIDA - Flow Review Item Download Assistant"),
-                             Project picker, Reviewer picker, Review Date
-                             (`DDMonYYYY` + Today), Destination Root (+ live
-                             `<root>\Review_<DDMonYYYY>` preview), "Include all
-                             pending reviews" checkbox (default checked),
-                             Live/Demo status badge + quick "Sign in with
-                             Autodesk ID..." button, Settings, Diagnostics, and
-                             Start.
-                           - `SettingsDialog`: Demo/Live toggle, Flow Site URL,
-                             Auth method radio ("Autodesk ID (Recommended)" vs
-                             "Script API Key (Admin)"), Sign In / Sign Out buttons,
-                             Test Connection button, Output Root, Timezone,
-                             Unresolved ZIP & Props toggles, Queue Mapping fields.
-                           - `PreviewWindow`:
+                             (`iconbitmap`) to the root and every modal.
+                           - On startup, `center_window()` places the window in
+                             the primary work area. On Windows that rectangle
+                             comes from `SystemParametersInfoW(SPI_GETWORKAREA)`
+                             so the taskbar is excluded. Other platforms fall
+                             back to the full screen size.
+                           - When project, reviewer, destination, and auth (or
+                             Demo mode) are already usable, FRIDA opens Preview
+                             and starts the scan. A first run with those missing
+                             opens the in-window Settings view instead. There is
+                             no Start gate and no separate scan popup.
+                           - `ThinkingOverlay`: during a scan or refresh the
+                             window is dimmed and a card shows a rotating
+                             canvas spinner, "Thinking..." plus the live status,
+                             and Cancel.
+                           - Preview (upper pane of a vertical PanedWindow):
                              * Columns: `Asset`, `Age` (whole days `0d`/`12d`),
                                `Category`, `Task / Version`, `Filename`, `Source`
-                               (`Direct` or `ZIP: <archive>`), `Size`, `Retrieve`
-                               (checked/unchecked checkbox clickable or Spacebar).
-                             * All columns clickable to sort with visible up/down
-                               header arrows; default `Age` descending (oldest
-                               first); unknown Ages/Sizes always sorted last via
-                               pure helper `sort_preview_rows()`.
-                             * Live search box, Select All / Select None, live
-                               "Include all pending reviews" toggle, Change Folder,
-                               in-place Refresh (no dialog, preserves checkboxes by
-                               `source_id`), Exclusions & Diagnostics viewer, and
-                               Unresolved ZIP manual "Inspect ZIP..." fallback bar.
-                             * Primary action button labeled `FETCH`: starts
-                               downloading immediately with NO confirmation popup
-                               and plays `assets/FRIDA_FETCH.wav` asynchronously
-                               via stdlib `winsound.PlaySound(..., SND_FILENAME |
-                               SND_ASYNC)` on Windows (catching all audio errors
-                               so downloads are never blocked).
-                           - `DownloadProgressWindow` + `_TransferRowWidget`:
-                             * Top overall progress bar + `X / Y complete` counter.
-                             * Scrollable `tk.Canvas` + vertical `ttk.Scrollbar`
-                               with Windows/macOS `<MouseWheel>` and Linux
-                               `<Button-4>/<Button-5>` bindings.
-                             * One clean row per selected file (and per parent
-                               archive if any): Asset/Filename + individual
-                               horizontal `ttk.Progressbar` + live compact
-                               status/bytes + collapsible red inline error text on
-                               failure. No repeating noisy text log lines.
-                             * Reconciles every row with `DownloadSummary` at
-                               completion and swaps Cancel for "Open review folder"
-                               and "Close".
+                               (`Direct` or `ZIP: <archive>`), `Size`, `Retrieve`.
+                             * Sortable headers (default `Age` descending).
+                               Unknown ages and sizes sort last via
+                               `sort_preview_rows()`.
+                             * Search, Select all, Deselect all, Refresh, and a
+                               Settings button with no exclusion count.
+                             * Every pending review that needs a response is
+                               included. There is no "Include earlier pending
+                               reviews" checkbox. `include_overdue` stays in
+                               settings.json so older files still load.
+                             * A file whose exact planned destination already
+                               exists starts unchecked. Select all, Deselect all,
+                               and a manual re-check still work.
+                           - Downloads (lower pane, not a popup):
+                             * Overall bar, per-file bars, inline red errors,
+                               Cancel while running, and Open review folder.
+                             * `FETCH` plays `assets/FRIDA_FETCH.wav` and starts
+                               immediately. A checked file that already exists
+                               is downloaded again and overwritten.
+                           - Settings is a view in the same window, with a
+                             prominent "Back to Preview" button and three
+                             sections: Settings, Exclusions & Diagnostics (no
+                             count in the label), and Diagnostics (inline,
+                             read-only).
+                           - Project, Reviewer, and Autodesk sign-in stay
+                             transient modals centered on the main window.
 - `assets/FRIDA.ico` + `assets/FRIDA.png`: Multi-size (16..256 px) FRIDA desktop,
   titlebar, and Windows taskbar icons.
 - `assets/FRIDA_FETCH.wav` (+ source `FRIDA_FETCH.m4a`): 44.1 kHz 16-bit PCM WAV
   cue played asynchronously when pressing FETCH in Preview.
-- `tests/` (55 tests across 7 modules):
+- `tests/` (67 tests across 8 modules, including `test_v18_window.py`):
   * `test_paths.py`: Date formatting/parsing, filename sanitization, collisions.
   * `test_filters.py`: Category allowlist, Prop alias, extensions, double exts.
   * `test_archive.py`: Local ZIP filtering, traversal blocking, selective extract.
@@ -391,28 +387,45 @@ Repo root:
     async FETCH cue playback + silent error handling, legacy settings/keyring
     migration & cleanup, and cross-drive `WinError 17`/`EXDEV` safe
     `atomic_replace()` + `DownloadManager` zero-retry completion.
-- `standalone/FRIDA/` (Windows one-click standalone package):
-  * `Install.bat` / `Install.ps1` (STRICT ASCII for PowerShell 5.1):
+- `standalone/FRIDA/` (Windows one-click standalone package).
+  The folder a user extracts contains exactly five items:
+  `app/`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, `Uninstall.bat`.
+  * `_ReadMeFirst.txt` tells the user to Unblock the ZIP and Extract All before
+    double-clicking Install.
+  * `Install.bat` launches `app\scripts\Install.ps1`. `Uninstall.bat` launches
+    `app\scripts\Uninstall.ps1` with `-WindowStyle Hidden` and then exits, so
+    no console window stays open and there is no pause.
+  * `Install.ps1` (STRICT ASCII for PowerShell 5.1):
     - Detects existing workstation Python 3.11+ (3.12/3.13/3.14 OK) via param ->
-      optional `PythonPath.txt` -> `FLOW_REVIEW_PYTHON` -> registry/PATH/
-      `%LOCALAPPDATA%\Python\pythoncore-*` / `%LOCALAPPDATA%\Programs\Python\*`
-      (rejecting `WindowsApps` stubs, verifying `tkinter`, picking newest) ->
-      interactive paste/browse prompt.
+      optional `app\setup.ini` (`python_exe = ...` or one bare path) -> legacy
+      `PythonPath.txt` next to Install.bat -> `FLOW_REVIEW_PYTHON` ->
+      registry/PATH / `%LOCALAPPDATA%\Python\pythoncore-*` /
+      `%LOCALAPPDATA%\Programs\Python\*` (rejecting `WindowsApps` stubs,
+      verifying `tkinter`, picking newest) -> interactive paste/browse prompt.
+      A prompted choice is saved to `app\setup.ini`. The shipped template is
+      `app\setup.ini.example`. There is no top-level `PythonPath.txt.example`.
     - Never uses PowerShell `python -c "..."` quoting (runs temp `.py` files
       via `Start-Process` to avoid PowerShell 5.1 quoting and stderr traps).
-    - Copies `app/` into `%LOCALAPPDATA%\Programs\FRIDA`, creates private `.venv`,
-      installs pinned `requirements.txt`, writes
+    - Copies `app/` into `%LOCALAPPDATA%\Programs\FRIDA` but excludes
+      `scripts\`, `setup.ini`, and `setup.ini.example`. Creates a private
+      `.venv`, installs pinned `requirements.txt`, writes
       `.venv\Lib\site-packages\flow_review_downloader.pth`, verifies imports,
       migrates legacy `%LOCALAPPDATA%\FlowReviewDownloader\settings.json` into
       `%LOCALAPPDATA%\FRIDA\`, removes legacy `Flow Review Downloader.lnk`
       shortcuts, creates `FRIDA.lnk` Desktop + Start Menu shortcuts pointing to
       `pythonw.exe -m flow_review_downloader` with `FRIDA.ico`, and launches FRIDA.
-  * `Uninstall.bat` / `Uninstall.ps1`: Removes install folder + shortcuts while
-    preserving `%LOCALAPPDATA%\FRIDA` settings/logs.
-  * `START_HERE.txt`, `PythonPath.txt.example`, `FRD_devlog.txt`.
+  * `Uninstall.ps1`: If a FRIDA process is running (install path, command line
+    mentioning `flow_review_downloader`, or a window title starting with
+    FRIDA), a centered dialog asks "FRIDA is running. Are you sure you want
+    to uninstall?" `YES. SHOO!` closes the app (graceful, then force, then a
+    wait for `.venv` locks) and finishes. `NO!` plays `FRIDA_FETCH.wav` with
+    `SoundPlayer.PlaySync()` and aborts. The title-bar X aborts quietly.
+    Success shows a centered "FRIDA UNINSTALLED!" dialog with Close. An
+    unexpected failure shows a centered error dialog. Settings under
+    `%LOCALAPPDATA%\FRIDA` are kept.
   * Release ZIP layout: `FRIDA-standalone-v<N>.zip` containing top-level folder
-    `FRIDA/` (never containing `__pycache__`, `*.pyc`, `.venv`, or
-    workstation-specific `PythonPath.txt`).
+    `FRIDA/` (never containing `__pycache__`, `*.pyc`, `.venv`, `setup.ini`,
+    or a workstation-specific `PythonPath.txt`).
 
 ================================================================================
 SECTION 3: CHRONOLOGICAL VERSION HISTORY
@@ -643,4 +656,52 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
     Windows `winsound` async playback + error swallowing, legacy settings &
     keyring migration, and cross-drive `WinError 17`/`EXDEV` promotion with zero
     re-download retries. All automated tests and strict ASCII checks pass.
+
+[v18 (App 1.0.9) - One window, always list pending reviews, overwrite on
+                   re-check, and a cleaner standalone folder]
+- Changes:
+  1) Standalone folder the user sees is exactly `app/`, `_ReadMeFirst.txt`,
+     `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
+     `Install.ps1` and `Uninstall.ps1` moved to `app\scripts\`. The optional
+     Python override template is `app\setup.ini.example` (`python_exe = ...`
+     or a bare path). A legacy `PythonPath.txt` next to Install.bat is still
+     read. The installed copy under `%LOCALAPPDATA%\Programs\FRIDA` excludes
+     `scripts\`, `setup.ini`, and `setup.ini.example`. `_ReadMeFirst.txt`
+     tells users to Unblock and Extract All before Install.
+  2) One main window, centered on the primary work area (Windows
+     SPI_GETWORKAREA, so the taskbar is excluded). Launcher, Preview,
+     Settings, and Downloads live in that window. When connection, project,
+     and reviewer are already set (or Demo mode is ready), FRIDA skips any
+     Start gate, opens Preview, and scans immediately. Project, Reviewer, and
+     Autodesk sign-in stay transient modals over that window.
+  3) The corner scan popup is gone. Scans and refreshes dim the window and
+     show an in-window Thinking overlay: rotating spinner, live status, Cancel.
+  4) Settings is a view in the same window with a clear Back to Preview
+     control. Sections: Settings, Exclusions & Diagnostics (no count in the
+     label), and Diagnostics (inline, read-only).
+  5) Downloads is the lower pane of Preview. FETCH plays `FRIDA_FETCH.wav`
+     with no confirmation and shows overall plus per-file progress, inline
+     errors, Cancel, and Open review folder.
+  6) Every pending review that needs a response is included. The "Include
+     earlier pending reviews" checkbox is gone. `settings.json` still loads
+     an older `include_overdue` key.
+  7) Retrieve starts unchecked when the exact planned destination already
+     exists (on load, refresh, folder change, and right after FETCH finishes
+     a file). If the user checks that file again and clicks FETCH, FRIDA
+     re-downloads and overwrites it. It is not reported as SKIPPED_EXISTS.
+  8) `Uninstall.bat` hides the console (no lingering CMD window, no pause).
+     `Uninstall.ps1` detects a running FRIDA before deleting files. If it is
+     running, a centered popup asks "FRIDA is running. Are you sure you want
+     to uninstall?" `YES. SHOO!` closes FRIDA (graceful, then force, then a
+     wait for `.venv` locks) and finishes. `NO!` plays the bark
+     (`FRIDA_FETCH.wav` via `SoundPlayer.PlaySync`) and aborts. The title-bar
+     X aborts quietly. Success shows a centered "FRIDA UNINSTALLED!" popup
+     with Close. A failure after retries shows a centered error popup.
+- Verification: 67/67 automated tests passing, including centering math,
+  auto-preview readiness, the Thinking overlay, view switching, always
+  including earlier pending reviews, auto-uncheck of existing files,
+  overwrite of a re-checked file, the five-item standalone folder, hidden
+  uninstall text, and 7-bit ASCII on `.ps1`/`.bat`/`.sh`/`.ini`/`.txt`/
+  `.example`. `FRIDA_devlog.txt` is byte-for-byte identical at the repo root
+  and in `standalone/FRIDA/`.
 ================================================================================

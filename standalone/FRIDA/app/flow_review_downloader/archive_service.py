@@ -364,7 +364,7 @@ def _is_symlink_member(info: zipfile.ZipInfo) -> bool:
 
 
 # Read and validate every member header in a ZIP (rejecting encrypted, oversized, or bomb archives).
-# References: inspect_remote_zip_members(), mock_flow_client.build_mock_source_files(), ui.PreviewWindow.
+# References: inspect_remote_zip_members(), mock_flow_client.build_mock_source_files(), ui.AppController.
 def list_zip_members(
     archive: Path | BinaryIO | bytes,
     limits: Optional[ArchiveLimits] = None,
@@ -419,7 +419,7 @@ def list_zip_members(
 
 
 # Filter a ZIP's ZipMemberInfo list down to safe, non-symlink, non-nested .mb / .spp payloads.
-# References: review_query.ReviewQueryService.run(), ui.PreviewWindow._inspect_zip().
+# References: review_query.ReviewQueryService.run(), ui.AppController._inspect_zip().
 def eligible_payload_members(
     members: Iterable[ZipMemberInfo],
 ) -> list[ZipMemberInfo]:
@@ -439,6 +439,7 @@ def eligible_payload_members(
 
 
 # Stream only the chosen ZIP members into `destination_dir` via sibling `.partial` files + atomic rename.
+# When overwrite=True (manual re-check in Preview), replaces any pre-existing file cleanly via atomic_replace().
 # References: download_manager.DownloadManager.execute(), tests/test_archive.py.
 def extract_selected_members(
     archive: Path,
@@ -448,6 +449,7 @@ def extract_selected_members(
     limits: Optional[ArchiveLimits] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress: Optional[Callable[[str, int, int], None]] = None,
+    overwrite: bool = False,
 ) -> list[tuple[int, Path]]:
     """Extract selected members by (index, expected_name) into destination_dir.
 
@@ -500,7 +502,7 @@ def extract_selected_members(
 
             final_name = name_map.get(index) or safe
             dest = destination_dir / final_name
-            if dest.exists():
+            if not overwrite and dest.exists():
                 raise ArchiveError(f"Refusing to overwrite existing file: {dest}")
 
             # Stream member bytes to a sibling `.partial` file, verify size cap, then atomically rename.
@@ -525,7 +527,7 @@ def extract_selected_members(
                 # zipfile validates member CRC once the stream finishes reading.
                 from .paths import atomic_replace
 
-                atomic_replace(partial, dest)
+                atomic_replace(partial, dest, overwrite=overwrite)
                 written.append((index, dest))
             except Exception:
                 if partial.exists():

@@ -12,7 +12,7 @@ Purpose:
     Also exchanges/verifies session tokens and resolves the signed-in HumanUser.
 
 Connections:
-    - Invoked by `ui.AutodeskSignInDialog` and `ui.SettingsDialog`.
+    - Invoked by `ui.AutodeskSignInDialog` and `ui.AppController`.
     - Identity resolution (`resolve_session_reviewer`) is used by `flow_client.py`
       and `ui.py` to auto-select the signed-in reviewer.
     - Captured tokens are persisted via `settings.store_secret()`.
@@ -83,7 +83,7 @@ class AutodeskAuthResult:
 
 
 # Normalize a user-entered Flow site URL down to its origin (scheme://host[:port]).
-# References: ui.SettingsDialog, build_renew_url(), start_app_session_request().
+# References: ui.AppController, build_renew_url(), start_app_session_request().
 def normalize_site_url(site_url: str) -> str:
     """Normalize a Flow Production Tracking URL to its origin (scheme://host[:port]).
 

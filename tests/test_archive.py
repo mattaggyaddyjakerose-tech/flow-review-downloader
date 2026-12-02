@@ -71,6 +71,26 @@ def test_selective_extract_and_no_leftover_zip(tmp_path: Path):
     assert not list(dest.glob("*.zip"))
 
 
+# Verify a manually re-checked member replaces the file already in the review folder.
+def test_extract_overwrites_existing_member_when_requested(tmp_path: Path):
+    zpath = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("a.mb", b"NEW-BYTES")
+    dest = tmp_path / "Review_01Dec2026"
+    dest.mkdir()
+    (dest / "a.mb").write_bytes(b"OLD-CORRUPT")
+    written = extract_selected_members(
+        zpath,
+        [(0, "a.mb")],
+        dest,
+        {0: "a.mb"},
+        overwrite=True,
+    )
+    assert written[0][1].read_bytes() == b"NEW-BYTES"
+    with pytest.raises(ArchiveError, match="overwrite"):
+        extract_selected_members(zpath, [(0, "a.mb")], dest, {0: "a.mb"}, overwrite=False)
+
+
 # Verify extraction raises ArchiveError if a ZIP member's name at the given index no longer matches preview.
 def test_member_identity_mismatch_rejected(tmp_path: Path):
     zpath = tmp_path / "pkg.zip"

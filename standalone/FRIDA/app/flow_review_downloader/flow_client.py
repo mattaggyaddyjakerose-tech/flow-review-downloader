@@ -15,7 +15,7 @@ Connections:
     - Instantiated via `create_client()` from `main.py` and `ui.AppController`.
     - Subclassed for offline mode by `mock_flow_client.MockFlowClient`.
     - Consumed by `review_query.ReviewQueryService` for read-only scans and by
-      `ui.PreviewWindow._download()` / `download_manager.DownloadManager` for
+      `ui.AppController._download()` / `download_manager.DownloadManager` for
       file transfers.
     - Uses `autodesk_auth.py`, `archive_service.py`, `download_manager.py`,
       `models.py`, and `settings.py`.
@@ -798,8 +798,7 @@ class LiveFlowClient(FlowClient):
 
         if older_count and not include_overdue:
             self.last_scan_diagnostics.append(
-                f"{older_count} older pending review(s) exist before this date — "
-                "check 'Include overdue pending reviews' on the main window to include them."
+                f"{older_count} older pending review(s) exist before this date."
             )
         if newer_count:
             self.last_scan_diagnostics.append(

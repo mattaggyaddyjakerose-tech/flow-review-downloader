@@ -201,12 +201,13 @@ def ensure_within_destination(target: Path, destination_root: Path) -> Path:
     return resolved
 
 
-# Atomically move a staged file to its final path (cross-drive safe on Windows/POSIX), refusing to clobber existing files.
+# Atomically move a staged file to its final path (cross-drive safe on Windows/POSIX).
+# When overwrite=False, refuses to clobber existing files; when overwrite=True, atomically replaces dest.
 # References: download_manager.DownloadManager, archive_service.extract_selected_members().
-def atomic_replace(src: Path, dest: Path) -> None:
-    """Atomically move src into dest without overwriting an existing file; safe across drives."""
+def atomic_replace(src: Path, dest: Path, *, overwrite: bool = False) -> None:
+    """Atomically move src into dest (cross-drive safe); overwrites dest only when overwrite=True."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
+    if not overwrite and dest.exists():
         raise FileExistsError(f"Refusing to overwrite existing file: {dest}")
     try:
         os.replace(str(src), str(dest))
@@ -235,7 +236,7 @@ def atomic_replace(src: Path, dest: Path) -> None:
             shutil.copystat(str(src), tmp_name)
         except OSError:
             pass
-        if dest.exists():
+        if not overwrite and dest.exists():
             raise FileExistsError(f"Refusing to overwrite existing file: {dest}")
         os.replace(tmp_name, str(dest))
     except Exception:

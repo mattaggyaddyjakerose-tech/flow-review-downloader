@@ -1,0 +1,21 @@
+# FRIDA optional Python override (v18)
+# Purpose:
+#   Tells Install which python.exe to use when automatic detection picks the
+#   wrong interpreter or finds none. Copy this file to setup.ini in the same
+#   app folder. Do not put a machine-specific path in the shipped example.
+# Connections:
+#   - Read by standalone/FRIDA/app/scripts/Install.ps1.
+#   - A legacy PythonPath.txt next to Install.bat is still accepted if no
+#     setup.ini is present.
+#
+# Use either form below. Lines starting with # or ; are ignored.
+#
+# python_exe = C:\Path\To\python.exe
+#
+# Or one bare path line:
+# C:\Path\To\python.exe
+#
+# Examples (yours will differ):
+# python_exe = %LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe
+# python_exe = %LOCALAPPDATA%\Programs\Python\Python312\python.exe
+# python_exe = C:\Program Files\Python312\python.exe

@@ -74,20 +74,18 @@ def test_today_queue_categories_extensions_and_exclusions(tmp_path: Path):
     assert not any(f.version.code == "v099" for f in result.files)
 
 
-# Verify overdue reviews are omitted by default and included when `include_overdue=True`.
-def test_overdue_optional(tmp_path: Path):
+# Verify every earlier pending review is listed even when an old settings file turned the flag off.
+def test_earlier_pending_reviews_always_included(tmp_path: Path):
     settings = AppSettings(demo_mode=True, output_root=str(tmp_path), include_overdue=False)
-    client = MockFlowClient(settings, fixture_root=tmp_path / "fx")
-    result = ReviewQueryService(client, settings).run(
+    save_settings(settings, tmp_path / "appdata")
+    loaded = load_settings(tmp_path / "appdata")
+    assert loaded.include_overdue is False
+    client = MockFlowClient(loaded, fixture_root=tmp_path / "fx")
+    result = ReviewQueryService(client, loaded).run(
         client.get_project(1001), client.connect(), date.today(), tmp_path
     )
-    assert not any(f.version.code == "v002" and "Overdue" in f.version.name for f in result.files)
-
-    settings.include_overdue = True
-    result2 = ReviewQueryService(client, settings).run(
-        client.get_project(1001), client.connect(), date.today(), tmp_path
-    )
-    assert any(f.version.code == "v002" for f in result2.files)
+    assert any(f.version.code == "v002" for f in result.files)
+    assert any("Include earlier pending reviews: True" in line for line in result.diagnostics)
 
 
 # Verify scanning a project with no assigned reviews returns an empty file list.
@@ -149,9 +147,11 @@ def test_partial_selection_download_and_zip_extract(tmp_path: Path):
     assert not list(dest.glob("*.zip"))
     assert not list(dest.glob("*.png"))
 
-    # Already present on rerun
+    # A second FETCH of the same checked files re-downloads and overwrites them.
     summary2 = mgr.execute(plan, fetch_bytes=fetch)
-    assert any(o.status == TransferStatus.ALREADY_PRESENT for o in summary2.outcomes)
+    assert summary2.failed_count == 0
+    assert summary2.success_count == 2
+    assert all(o.status == TransferStatus.COMPLETE for o in summary2.outcomes)
 
 
 # Verify DownloadManager skips downloading parent ZIP archives when zero members from that ZIP are selected.

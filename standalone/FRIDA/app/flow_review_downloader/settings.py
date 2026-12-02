@@ -10,7 +10,7 @@ Purpose:
     keyring.
 
 Connections:
-    - Read at startup by `main.py` and edited by `ui.SettingsDialog`.
+    - Read at startup by `main.py` and edited in `ui.AppController`'s inline Settings view.
     - Consumed by `flow_client.py`, `review_query.py`, `download_manager.py`,
       and `autodesk_auth.py`.
     - Imports default category aliases from `filters.py` and app directory
@@ -41,7 +41,7 @@ LEGACY_KEYRING_SERVICE = "FlowReviewDownloader"
 
 
 # Configurable ShotGrid/Flow queue schema fields verified against Flow Create.
-# References: flow_client.LiveFlowClient.find_review_sources(), ui.SettingsDialog.
+# References: flow_client.LiveFlowClient.find_review_sources(), ui.AppController.
 @dataclass
 class QueueMapping:
     """Configurable review-queue mapping — verified against Create during setup.
@@ -67,7 +67,7 @@ class QueueMapping:
 
 
 # Non-secret user preferences persisted in settings.json (never stores tokens or passwords).
-# References: load_settings(), save_settings(), ui.SettingsDialog.
+# References: load_settings(), save_settings(), ui.AppController.
 @dataclass
 class AppSettings:
     site_url: str = ""
@@ -195,7 +195,7 @@ def load_settings(app_data_dir: Optional[Path] = None) -> AppSettings:
 
 
 # Write settings.json atomically using a temporary file + fsync + os.replace.
-# References: ui.SettingsDialog._save(), ui.AppController.
+# References: ui.AppController._save(), ui.AppController.
 def save_settings(settings: AppSettings, app_data_dir: Optional[Path] = None) -> Path:
     """Atomic save of non-secret settings."""
     directory = app_data_dir or default_app_data_dir()
@@ -244,7 +244,7 @@ def staging_dir(app_data_dir: Optional[Path] = None) -> Path:
 
 
 # Ensure and return the isolated Chromium/Edge profile directory used for Autodesk ID login.
-# References: autodesk_auth.sign_in_via_browser_window(), ui.SettingsDialog._on_sign_out_autodesk().
+# References: autodesk_auth.sign_in_via_browser_window(), ui.AppController._on_sign_out_autodesk().
 def auth_browser_profile_dir(app_data_dir: Optional[Path] = None) -> Path:
     path = (app_data_dir or default_app_data_dir()) / "auth_browser_profile"
     path.mkdir(parents=True, exist_ok=True)
@@ -252,7 +252,7 @@ def auth_browser_profile_dir(app_data_dir: Optional[Path] = None) -> Path:
 
 
 # Save a secret (session token or API key) in the OS keyring, with a 0600 file fallback for headless CI.
-# References: ui.AutodeskSignInDialog, ui.SettingsDialog._save().
+# References: ui.AutodeskSignInDialog, ui.AppController._save().
 def store_secret(key: str, value: str) -> None:
     """Store a secret in the OS keyring. Falls back to a restricted file only if keyring fails."""
     try:
@@ -360,7 +360,7 @@ def session_token_secret_name(site_url: str) -> str:
 
 
 # Return True if a saved Flow session token currently exists for site_url.
-# References: ui.SettingsDialog._refresh_session_status(), ui.AppController.
+# References: ui.AppController._refresh_session_status(), ui.AppController.
 def has_session_token(site_url: str) -> bool:
     site = _canonical_site_key(site_url)
     if not site:

@@ -12,7 +12,7 @@ Purpose:
     6. Probes missing byte sizes in parallel for Direct files and unresolved ZIPs.
 
 Connections:
-    - Called by `ui.AppController._scan_preview()` and `ui.PreviewWindow._refresh()`.
+    - Called by `ui.AppController._start_scan()` for startup scans and refreshes.
     - Uses `flow_client.py` (or `mock_flow_client.py`), `filters.py`,
       `archive_service.py`, `paths.py`, `models.py`, and `settings.py`.
     - Verified by `tests/test_review_and_download.py` and `tests/test_live_flow_scan.py`.
@@ -71,7 +71,7 @@ def local_day_bounds(
 
 
 # High-level read-only orchestrator that turns a Flow review query into a PreviewResult.
-# References: ui.AppController._scan_preview(), ui.PreviewWindow._refresh().
+# References: ui.AppController._start_scan().
 class ReviewQueryService:
     # Bind the active FlowClient (live or mock) and AppSettings for a scan.
     def __init__(self, client: FlowClient, settings: AppSettings) -> None:
@@ -86,8 +86,19 @@ class ReviewQueryService:
         review_day: date,
         output_root: Path,
         cancel_check=None,
+        on_status=None,
     ) -> PreviewResult:
+        # Report a short live status line to the in-window Thinking overlay when the UI asks for one.
+        def status(msg: str) -> None:
+            if not on_status:
+                return
+            try:
+                on_status(msg)
+            except Exception:
+                log.debug("Scan status callback failed", exc_info=True)
+
         # Compute destination folder name (Review_<DDMonYYYY>) and UTC query bounds.
+        status("Preparing the review window")
         label = format_review_date(review_day)
         dest = resolve_review_destination(output_root, review_day)
         _start, _end, start_iso, end_iso = local_day_bounds(
@@ -97,14 +108,15 @@ class ReviewQueryService:
         if cancel_check and cancel_check():
             raise FlowError("Scan cancelled")
 
-        # Query Flow (or MockFlowClient) for versions awaiting this reviewer.
-        include_overdue = bool(self.settings.include_overdue)
+        # Query Flow for every pending version awaiting this reviewer, including earlier days.
+        status("Querying the Flow review queue")
+        include_earlier_pending = True
         raw = self.client.find_review_sources(
             project.id,
             reviewer.id,
             start_iso,
             end_iso,
-            include_overdue,
+            include_earlier_pending,
         )
 
         if cancel_check and cancel_check():
@@ -127,6 +139,7 @@ class ReviewQueryService:
             deduped.append(src)
 
         # Apply studio category and extension allowlist rules (Weapons/Environment/Items/Vehicles + .mb/.spp).
+        status("Filtering eligible Maya and Painter files")
         filter_cfg = FilterConfig(
             category_aliases=dict(self.settings.category_aliases),
             treat_props_as_items=self.settings.treat_props_as_items,
@@ -135,6 +148,7 @@ class ReviewQueryService:
         exclusions.extend(extra_exclusions)
 
         # Auto-inspect ZIP central directories (no payload download) to expand eligible .mb/.spp members.
+        status("Inspecting ZIP archives")
         files: list[SourceFile] = []
         unresolved: list[SourceFile] = []
         zip_diag_notes: list[str] = []
@@ -235,6 +249,7 @@ class ReviewQueryService:
                 files.append(src)
 
         # Probe missing sizes for direct files and unresolved ZIPs in parallel via 1-byte Range GET.
+        status("Checking file sizes")
         files = self._fill_missing_sizes(files, cancel_check=cancel_check)
         unresolved = self._fill_missing_sizes(unresolved, cancel_check=cancel_check)
 
@@ -246,7 +261,7 @@ class ReviewQueryService:
             f"Unresolved archives: {len(unresolved)}",
             f"Exclusions: {len(exclusions)}",
             f"Day window UTC: [{start_iso}, {end_iso})",
-            f"Include overdue: {include_overdue}",
+            f"Include earlier pending reviews: {include_earlier_pending}",
         ]
         diagnostics.extend(zip_diag_notes)
         client_diags = list(getattr(self.client, "last_scan_diagnostics", []) or [])

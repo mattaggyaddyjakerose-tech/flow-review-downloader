@@ -6,11 +6,11 @@
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v17.zip`).
-2. Double-click **`Install.bat`**.
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v18.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
+2. Double-click **`Install.bat`**. If auto-detect cannot find Python, copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe`.
 3. Launch from the Desktop / Start Menu shortcut **FRIDA**.
 
-The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA`, creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. Fresh installs start in **Demo mode** so you can try FRIDA immediately. Uninstall with `Uninstall.bat`.
+The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` (the `scripts` folder and `setup.ini` stay in the extracted package), creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. Fresh installs start in **Demo mode** so you can try FRIDA immediately. Uninstall with `Uninstall.bat`. The console stays hidden. If FRIDA is open, the uninstaller asks before it closes the app and removes the program files. Settings under `%LOCALAPPDATA%\FRIDA` are kept.
 
 **Demo mode works immediately with no Flow account.** Live mode connects to your Autodesk Flow site via Autodesk ID browser sign-in (or an optional studio Script API key).
 
@@ -18,7 +18,7 @@ The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA`, creates 
 
 - Retrieves only assets in **Weapons, Environment, Items, Vehicles**
 - Writes only **`.mb` / `.spp`** into the review folder (ZIPs are temporary transport only)
-- Never downloads payloads until you press **`FETCH`** in the Preview window
+- Never downloads payloads until you press **`FETCH`** in the Preview pane
 - Operates **read-only** against Flow (no status changes, notes, approvals, or Perforce submits)
 - Does not launch Flow Create, Maya, or Painter automatically
 - Safely promotes staged downloads across drives (e.g., staging on `C:\` to review folders on `D:\` or network drives) without partial target files
@@ -87,11 +87,11 @@ Desktop shortcut: **FRIDA.lnk** -> `launch.bat`, icon `assets\FRIDA.ico`.
 
 ### Daily workflow
 
-1. Confirm **Project** and **Reviewer** (remembered across restarts).
-2. Set review date (default today) and destination root.
-3. **Start** — queries Flow directly (read-only) and opens the sortable **Preview** table (`Asset`, `Age`, `Category`, `Task / Version`, `Filename`, `Source`, `Size`, `Retrieve`).
-4. Sort, filter, or uncheck anything you do not want; use **Inspect ZIP…** only if a remote server does not support automatic HTTP Range ZIP peeking.
-5. **`FETCH`** — plays the non-blocking FRIDA fetch audio cue (`assets\FRIDA_FETCH.wav`) and starts downloading immediately with no confirmation popup, streaming to staging, extracting only checked `.mb`/`.spp` members, and atomically promoting files into `Review_<date>`.
+1. When Project, Reviewer, and the destination folder are already set, FRIDA opens centered on the primary work area, goes straight to **Preview**, and scans. The window dims and a **Thinking** card shows live status until the scan finishes. Cancel stops it.
+2. A first run, or a live sign-in that still needs a site, project, or reviewer, opens **Settings** in that same window. **Back to Preview** returns to the table. Settings has three sections: Settings, Exclusions & Diagnostics, and Diagnostics.
+3. Preview lists every pending review that still needs a response. Files already sitting at their planned destination start unchecked. Newly arrived files stay checked.
+4. Sort, filter, or change Retrieve. Use **Inspect ZIP…** only if a remote server does not support automatic HTTP Range ZIP peeking.
+5. **`FETCH`** plays `assets\FRIDA_FETCH.wav` and fills the **Downloads** pane under the table: overall progress, one row per file, inline errors, Cancel, and Open review folder. Checking a file that is already on disk and fetching again replaces that file.
 
 ## Configuration notes (live)
 
@@ -112,7 +112,7 @@ Automated coverage includes date naming, cross-drive safe atomic file moves (`Wi
 - `flow_review_downloader/`: Application package (`models`, `filters`, `paths`, `archive_service`, `download_manager`, `flow_client`, `mock_flow_client`, `review_query`, `settings`, `autodesk_auth`, `ui`, `main`).
 - `assets/`: Multi-size Windows icon (`FRIDA.ico`), 256x256 PNG icon (`FRIDA.png`), and FETCH audio cue (`FRIDA_FETCH.wav` + source `FRIDA_FETCH.m4a`).
 - `standalone/FRIDA/`: Ready-to-zip Windows one-click installer package.
-- `FRD_devlog.txt`: Mandatory commenting standards, complete architectural recreation blueprint, and chronological version history.
+- `FRIDA_devlog.txt`: Mandatory commenting standards, complete architectural recreation blueprint, and chronological version history. The same file is copied into `standalone/FRIDA/`.
 
 ## Troubleshooting
 
@@ -120,7 +120,7 @@ Automated coverage includes date naming, cross-drive safe atomic file moves (`Wi
 |---------|-------------|
 | Shortcut / window has no icon | Ensure `assets\FRIDA.ico` and `assets\FRIDA.png` exist; re-run `create_shortcut.ps1` or `Install.bat` |
 | `Virtual environment not found` | Run `setup.ps1` (repo checkout) or `Install.bat` (standalone) |
-| Empty live preview | Run Diagnostics; confirm project, reviewer id, statuses, and "Include all pending reviews" |
+| Empty live preview | Run Diagnostics from Settings; confirm project, reviewer id, and statuses |
 | Auth errors | Re-authenticate via **Sign in with Autodesk ID…** (or re-enter Script API key in Settings) |
 
 ## License / data

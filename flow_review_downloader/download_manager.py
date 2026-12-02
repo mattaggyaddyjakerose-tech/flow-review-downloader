@@ -2,17 +2,20 @@
 
 Purpose:
     Builds immutable `DownloadPlan` objects from the user's selected Preview
-    rows, executes direct file transfers with bounded concurrency and retry,
+    rows, computes deterministic planned destination filenames and default
+    `Retrieve` selection states (auto-unchecking files already on disk),
+    executes direct file transfers with bounded concurrency and retry,
     downloads each needed ZIP archive once into staging, extracts only the
-    selected `.mb` / `.spp` members into `Review_<DDMonYYYY>`, discards staging
+    selected `.mb` / `.spp` members into `Review_<DDMonYYYY>` (cleanly
+    overwriting existing files when manually re-checked), discards staging
     archives afterward, emits per-file progress updates to the UI, and records
     an audit JSON manifest under AppData. Also provides `http_fetch_to_path()`
     with host allowlisting, optional ShotGrid auth-cookie opener support, and
     HTML login-page rejection.
 
 Connections:
-    - Instantiated and run in a background thread by `ui.PreviewWindow._download()`.
-    - Progress callbacks drive `ui.DownloadProgressWindow` (one progress bar per file).
+    - Instantiated and run in a background thread by `ui.AppController._download()`.
+    - Progress callbacks drive `ui.EmbeddedDownloadsPanel` (one progress bar per file).
     - `http_fetch_to_path()` is called by `flow_client.LiveFlowClient.download_attachment_to()`.
     - Uses `archive_service.py`, `paths.py`, `models.py`, and `settings.py`.
     - Verified by `tests/test_review_and_download.py` and `tests/test_live_flow_scan.py`.
@@ -33,7 +36,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 from urllib.parse import urlparse
 
 from .archive_service import (
@@ -77,8 +80,57 @@ def _safe_staging_stem(raw: str) -> str:
     return (cleaned or "item")[:80]
 
 
+# Compute deterministic flat destination filenames for a batch of SourceFiles (independent of table sort order).
+# References: default_retrieve_selection(), DownloadManager.build_plan(), ui.AppController.
+def plan_destination_names(files: Sequence[SourceFile]) -> dict[str, str]:
+    """Map each eligible SourceFile.source_id to its collision-safe destination basename.
+
+    Sorts by `source_id` before disambiguating so the filename mapping stays
+    identical regardless of Preview table sort order or which subset is checked.
+    """
+    ordered = sorted(
+        (f for f in files if f.kind != SourceKind.UNRESOLVED_ZIP),
+        key=lambda f: f.source_id,
+    )
+    reserved: list[str] = []
+    mapping: dict[str, str] = {}
+    for src in ordered:
+        dest_name = disambiguate_filename(
+            src.filename,
+            src.source_id,
+            src.asset.code,
+            src.version.code,
+            reserved,
+        )
+        reserved.append(dest_name)
+        mapping[src.source_id] = dest_name
+    return mapping
+
+
+# Determine default Retrieve checkbox state for each SourceFile: unchecked if exact planned file already exists on disk.
+# References: plan_destination_names(), ui.AppController._apply_preview_result().
+def default_retrieve_selection(
+    files: Sequence[SourceFile],
+    destination_dir: Path | str,
+    planned_names: Optional[dict[str, str]] = None,
+) -> dict[str, bool]:
+    """Return {source_id: should_retrieve} defaulting already-existing files to False."""
+    dest = Path(destination_dir)
+    names = planned_names if planned_names is not None else plan_destination_names(files)
+    selection: dict[str, bool] = {}
+    for src in files:
+        if src.kind == SourceKind.UNRESOLVED_ZIP:
+            continue
+        dest_name = names.get(src.source_id)
+        if not dest_name:
+            selection[src.source_id] = True
+            continue
+        selection[src.source_id] = not (dest / dest_name).is_file()
+    return selection
+
+
 # Coordinates plan creation, cancellation, concurrent direct downloads, archive extraction, and manifests.
-# References: ui.PreviewWindow._download(), ui.DownloadProgressWindow.
+# References: ui.AppController._download(), ui.EmbeddedDownloadsPanel.
 class DownloadManager:
     # Store settings, optional AppData override, and thread-safe cancellation event.
     def __init__(
@@ -104,18 +156,22 @@ class DownloadManager:
         return self._cancel.is_set()
 
     # Build a collision-safe DownloadPlan from selected SourceFiles and list each parent ZIP needed once.
-    # References: paths.disambiguate_filename(), ui.PreviewWindow._download().
+    # When overwrite_existing=True, pre-existing files on disk keep their exact planned name and are overwritten cleanly.
+    # References: paths.disambiguate_filename(), plan_destination_names(), ui.AppController._download().
     def build_plan(
         self,
         project,
         review_date_label: str,
         destination_dir: Path,
         selected: list[SourceFile],
+        *,
+        overwrite_existing: bool = True,
+        planned_names: Optional[dict[str, str]] = None,
     ) -> DownloadPlan:
         """Immutable plan from selected eligible rows (already filtered)."""
         reserved: list[str] = []
-        # Preserve existing destination filenames so we never collide or overwrite prior downloads.
-        if destination_dir.exists():
+        # In non-overwrite mode, seed reserved with existing files to avoid collisions.
+        if not overwrite_existing and planned_names is None and destination_dir.exists():
             reserved.extend(p.name for p in destination_dir.iterdir() if p.is_file())
 
         items: list[DownloadItem] = []
@@ -125,13 +181,17 @@ class DownloadManager:
             if src.kind == SourceKind.UNRESOLVED_ZIP:
                 # Unresolved archives cannot be downloaded until inspected into member rows.
                 continue
-            dest_name = disambiguate_filename(
-                src.filename,
-                src.source_id,
-                src.asset.code,
-                src.version.code,
-                reserved,
-            )
+            preset = planned_names.get(src.source_id) if planned_names else None
+            if preset and preset.casefold() not in {r.casefold() for r in reserved}:
+                dest_name = preset
+            else:
+                dest_name = disambiguate_filename(
+                    src.filename,
+                    src.source_id,
+                    src.asset.code,
+                    src.version.code,
+                    reserved,
+                )
             reserved.append(dest_name)
             items.append(DownloadItem(source=src, destination_name=dest_name, selected=True))
             if src.kind == SourceKind.ZIP_MEMBER and src.archive_source_id:
@@ -155,6 +215,7 @@ class DownloadManager:
             destination_dir=str(destination_dir),
             items=items,
             archives_needed=archives_needed,
+            overwrite_existing=overwrite_existing,
         )
 
     # Execute a DownloadPlan: fetch direct files in parallel, fetch+extract each ZIP once, write manifest.
@@ -196,6 +257,7 @@ class DownloadManager:
 
         # Phase 1: Download direct standalone files with bounded worker concurrency.
         concurrency = max(1, int(self.settings.transfer_concurrency))
+        overwrite = bool(plan.overwrite_existing)
 
         def do_direct(item: DownloadItem) -> ItemOutcome:
             if self.cancelled():
@@ -206,7 +268,9 @@ class DownloadManager:
                     status=TransferStatus.CANCELLED,
                     message="Cancelled",
                 )
-            return self._download_direct(item, dest, stage, fetch_bytes, emit)
+            return self._download_direct(
+                item, dest, stage, fetch_bytes, emit, overwrite=overwrite
+            )
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             futures = {pool.submit(do_direct, item): item for item in directs}
@@ -275,6 +339,7 @@ class DownloadManager:
                     limits=limits,
                     cancel_check=self.cancelled,
                     progress=lambda n, b, t: emit(n, TransferStatus.EXTRACTING, b, t, "Extracting"),
+                    overwrite=overwrite,
                 )
                 written_by_idx = {idx: path for idx, path in written}
                 for item in members:
@@ -367,7 +432,7 @@ class DownloadManager:
             pass
         return summary
 
-    # Download one direct file to staging with up to 3 retries, verify size/hash, and atomically move.
+    # Download one direct file to staging with up to 3 retries, verify size/hash, and atomically move/replace.
     def _download_direct(
         self,
         item: DownloadItem,
@@ -375,12 +440,15 @@ class DownloadManager:
         stage: Path,
         fetch_bytes: Callable[[SourceFile, Path, ProgressCallback], Path],
         emit: ProgressCallback,
+        *,
+        overwrite: bool = True,
     ) -> ItemOutcome:
         src = item.source
         final = ensure_within_destination(dest / item.destination_name, dest)
 
-        # Skip download if destination already holds a verified identical copy.
-        if final.exists():
+        # In non-overwrite mode, skip download if destination already holds a verified identical copy.
+        # In overwrite mode (the default when user explicitly checks Retrieve), always re-download and replace cleanly.
+        if not overwrite and final.exists():
             if self._matches_existing(final, src):
                 emit(
                     item.destination_name,
@@ -457,7 +525,7 @@ class DownloadManager:
                     digest = _hash_file(fetched_path, src.content_hash_algo)
                     if digest.lower() != src.content_hash.lower():
                         raise IOError("Content hash mismatch")
-                atomic_replace(fetched_path, final)
+                atomic_replace(fetched_path, final, overwrite=overwrite)
                 emit(item.destination_name, TransferStatus.COMPLETE, size, src.size_bytes, "Complete")
                 return ItemOutcome(
                     source_id=src.source_id,

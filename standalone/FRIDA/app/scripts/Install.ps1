@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click Windows installer for FRIDA - Flow Review Item Download Assistant (v17).
+  One-click Windows installer for FRIDA - Flow Review Item Download Assistant (v18).
 
 .DESCRIPTION
   Purpose:
@@ -13,12 +13,14 @@
     Menu shortcuts with assets\FRIDA.ico, and launches FRIDA.
 
   Connections:
-    - Invoked by standalone/FRIDA/Install.bat.
+    - Invoked by standalone/FRIDA/Install.bat via app\scripts\Install.ps1.
     - Copies payload from standalone/FRIDA/app/ (flow_review_downloader/,
-      assets/, fixtures/, requirements.txt).
-    - Reads optional PythonPath.txt (modeled on PythonPath.txt.example) or
-      FLOW_REVIEW_PYTHON env var before auto-detecting workstation Python.
-    - Removed cleanly by standalone/FRIDA/Uninstall.ps1.
+      assets/, fixtures/, requirements.txt). Skips scripts\, setup.ini,
+      and setup.ini.example so those stay in the extracted package only.
+    - Reads optional app\setup.ini (python_exe = ... or a bare path), then a
+      legacy PythonPath.txt next to Install.bat, then FLOW_REVIEW_PYTHON,
+      before auto-detecting workstation Python.
+    - Removed cleanly by standalone/FRIDA/app/scripts/Uninstall.ps1.
 
   NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 compatibility.
 #>
@@ -29,14 +31,17 @@ param(
 )
 
 # Configure strict error handling and compute package, payload, and target install paths.
+# This script lives in FRIDA\app\scripts, so app\ is the payload and FRIDA\ is the package.
 $ErrorActionPreference = "Stop"
-$PackageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$PayloadRoot = Join-Path $PackageRoot "app"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PayloadRoot = Split-Path -Parent $ScriptDir
+$PackageRoot = Split-Path -Parent $PayloadRoot
 $InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FRIDA"
 $LegacyInstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
 $IconPath = Join-Path $InstallRoot "assets\FRIDA.ico"
 $Launcher = Join-Path $InstallRoot "launch.bat"
-$PythonPathFile = Join-Path $PackageRoot "PythonPath.txt"
+$SetupIniFile = Join-Path $PayloadRoot "setup.ini"
+$LegacyPythonPathFile = Join-Path $PackageRoot "PythonPath.txt"
 
 # Colored console status helpers for consistent installer output.
 function Write-Info([string]$msg) { Write-Host ("  " + $msg) -ForegroundColor Cyan }
@@ -342,10 +347,27 @@ function Show-PythonDiagnostics {
     }
 }
 
-# Read an optional user-created PythonPath.txt next to Install.bat to override auto-detection.
+# Read app\setup.ini. Accept "python_exe = <path>" or a single bare path line.
+function Read-SetupIniPython {
+    if (-not (Test-Path -LiteralPath $SetupIniFile)) { return $null }
+    $lines = Get-Content -LiteralPath $SetupIniFile -ErrorAction SilentlyContinue
+    foreach ($raw in $lines) {
+        if ($null -eq $raw) { continue }
+        $line = $raw.Trim()
+        if (-not $line) { continue }
+        if ($line.StartsWith("#") -or $line.StartsWith(";")) { continue }
+        if ($line -match '^\s*python_exe\s*=\s*(.+)$') {
+            return (Resolve-PythonCandidate $Matches[1].Trim().Trim('"'))
+        }
+        return (Resolve-PythonCandidate $line.Trim('"'))
+    }
+    return $null
+}
+
+# Read a legacy PythonPath.txt next to Install.bat (older packages). setup.ini wins when both exist.
 function Read-PythonPathFile {
-    if (-not (Test-Path -LiteralPath $PythonPathFile)) { return $null }
-    $line = (Get-Content -LiteralPath $PythonPathFile -ErrorAction SilentlyContinue |
+    if (-not (Test-Path -LiteralPath $LegacyPythonPathFile)) { return $null }
+    $line = (Get-Content -LiteralPath $LegacyPythonPathFile -ErrorAction SilentlyContinue |
         Where-Object { $_ -and $_.Trim() -and (-not $_.Trim().StartsWith("#")) } |
         Select-Object -First 1)
     if (-not $line) { return $null }
@@ -372,7 +394,7 @@ function Browse-ForPython {
     return $null
 }
 
-# Interactively prompt the user to paste or browse for python.exe and persist a valid pick to PythonPath.txt.
+# Interactively prompt the user to paste or browse for python.exe and persist a valid pick to app\setup.ini.
 function Prompt-ForPython {
     Write-Host ""
     Write-Host "  Could not auto-select a usable Python (need 3.11+ with tkinter)."
@@ -383,7 +405,7 @@ function Prompt-ForPython {
     Write-Host ("    " + (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"))
     Write-Host "    C:\Program Files\Python312\python.exe"
     Write-Host ""
-    Write-Host "  Tip: put that full path in PythonPath.txt next to Install.bat,"
+    Write-Host "  Tip: put that full path in app\setup.ini as python_exe = <path>,"
     Write-Host "  then run Install.bat again (no prompt needed)."
     Write-Host ""
 
@@ -409,9 +431,9 @@ function Prompt-ForPython {
         }
         try {
             $ok = Assert-UsablePython $picked
-            # Persist for next run
-            Set-Content -Path $PythonPathFile -Value $ok -Encoding ASCII
-            Write-Ok ("Saved choice to PythonPath.txt: " + $ok)
+            # Persist for the next run in app\setup.ini (never a machine path inside the zip).
+            Set-Content -Path $SetupIniFile -Value ("python_exe = " + $ok) -Encoding ASCII
+            Write-Ok ("Saved choice to app\setup.ini: " + $ok)
             return $ok
         } catch {
             Write-Warn $_.Exception.Message
@@ -419,7 +441,8 @@ function Prompt-ForPython {
     }
 }
 
-# Resolve a usable Python 3.11+ interpreter with Tkinter in priority order: param -> PythonPath.txt -> env -> newest auto-detected -> prompt.
+# Resolve a usable Python 3.11+ interpreter with Tkinter.
+# Order: param -> app\setup.ini -> legacy PythonPath.txt -> env -> newest auto-detected -> prompt.
 function Ensure-Python {
     # 1) -PythonExe argument
     if ($PythonExe) {
@@ -427,10 +450,22 @@ function Ensure-Python {
         return (Assert-UsablePython $resolved)
     }
 
-    # 2) Optional PythonPath.txt (never shipped with a machine-specific path)
+    # 2) Optional app\setup.ini (python_exe = ... or one bare path line)
+    $fromIni = Read-SetupIniPython
+    if ($fromIni) {
+        Write-Info ("Trying app\setup.ini: " + $fromIni)
+        try {
+            return (Assert-UsablePython $fromIni)
+        } catch {
+            Write-Warn $_.Exception.Message
+            Write-Warn "Ignoring app\setup.ini and continuing."
+        }
+    }
+
+    # 3) Legacy PythonPath.txt next to Install.bat
     $fromFile = Read-PythonPathFile
     if ($fromFile) {
-        Write-Info ("Trying PythonPath.txt: " + $fromFile)
+        Write-Info ("Trying legacy PythonPath.txt: " + $fromFile)
         try {
             return (Assert-UsablePython $fromFile)
         } catch {
@@ -439,7 +474,7 @@ function Ensure-Python {
         }
     }
 
-    # 3) Environment variable
+    # 4) Environment variable
     if ($env:FLOW_REVIEW_PYTHON) {
         $fromEnv = Resolve-PythonCandidate $env:FLOW_REVIEW_PYTHON
         Write-Info ("Trying FLOW_REVIEW_PYTHON: " + $fromEnv)
@@ -451,7 +486,7 @@ function Ensure-Python {
         }
     }
 
-    # 4) Auto-detect on this workstation (registry / PATH / Local\Python\...)
+    # 5) Auto-detect on this workstation (registry / PATH / Local\Python\...)
     Write-Info "Looking for Python 3.11 or newer with tkinter (3.14 OK)..."
     Show-PythonDiagnostics
 
@@ -481,32 +516,35 @@ function Ensure-Python {
             foreach ($u in $usable) {
                 Write-Host ("    " + $u.Version + "  " + $u.Exe)
             }
-            Write-Info "To force a different one, put its python.exe path in PythonPath.txt and rerun."
+            Write-Info "To force a different one, set python_exe in app\setup.ini and rerun."
         }
         Write-Ok ("Auto-selected Python " + $usable[0].Version)
         return $usable[0].Exe
     }
 
-    # 5) Ask the user
+    # 6) Ask the user
     Write-Warn "No auto-detected Python passed the version + tkinter checks."
     return (Prompt-ForPython)
 }
 
-# Copy the bundled application tree (app/) into %LOCALAPPDATA%\Programs\FRIDA while excluding caches.
+# Copy the bundled application tree (app/) into %LOCALAPPDATA%\Programs\FRIDA.
+# scripts\, setup.ini, and setup.ini.example stay in the extracted package only.
 function Copy-Payload {
     if (-not (Test-Path $PayloadRoot)) {
-        throw "Package is incomplete - missing 'app' folder next to Install.bat."
+        throw "Package is incomplete - missing the app folder. Extract the full ZIP first."
     }
     Write-Info ("Installing app files to " + $InstallRoot)
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
     if (Get-Command robocopy -ErrorAction SilentlyContinue) {
-        & robocopy $PayloadRoot $InstallRoot /E /XD .venv __pycache__ runtime /XF *.pyc /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+        & robocopy $PayloadRoot $InstallRoot /E /XD .venv __pycache__ runtime scripts /XF *.pyc setup.ini setup.ini.example PythonPath.txt /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
         if ($LASTEXITCODE -ge 8) {
             throw ("File copy failed (robocopy exit " + $LASTEXITCODE + ")")
         }
     } else {
-        Get-ChildItem -Path $PayloadRoot | ForEach-Object {
+        Get-ChildItem -Path $PayloadRoot | Where-Object {
+            $_.Name -notin @("scripts", "setup.ini", "setup.ini.example", "PythonPath.txt")
+        } | ForEach-Object {
             Copy-Item -Path $_.FullName -Destination $InstallRoot -Recurse -Force
         }
     }
@@ -541,7 +579,7 @@ function New-AppShortcut {
 # --- Main install workflow ---------------------------------------------------
 # Print banner, validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v17)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v18)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -694,7 +732,7 @@ if (-not (Test-Path $settingsPath)) {
         project_name    = "Demo Game"
         reviewer_id     = 42
         reviewer_name   = "Alex Reviewer"
-        include_overdue = $false
+        include_overdue = $true
         timezone        = "local"
     }
     $settingsObj | ConvertTo-Json -Depth 5 | Set-Content -Path $settingsPath -Encoding ASCII

@@ -1,0 +1,304 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Uninstaller for FRIDA (Flow Review Item Download Assistant) standalone Windows install.
+
+.DESCRIPTION
+  Purpose:
+    Removes the installed program directory (%LOCALAPPDATA%\Programs\FRIDA and
+    any legacy %LOCALAPPDATA%\Programs\FlowReviewDownloader directory) and the
+    FRIDA / legacy Desktop and Start Menu shortcuts. Settings and logs under
+    %LOCALAPPDATA%\FRIDA are kept. If FRIDA is running, a centered dialog asks
+    the user to close it before any files are deleted, so locked .pyd files
+    inside .venv do not throw UnauthorizedAccessException.
+
+  Connections:
+    - Invoked hidden by standalone/FRIDA/Uninstall.bat.
+    - Reverses the program files and shortcuts created by app\scripts\Install.ps1.
+    - Plays app\assets\FRIDA_FETCH.wav when the user declines to close FRIDA.
+
+  NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 compatibility.
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Stop"
+
+# Resolve package folders. This script lives in FRIDA\app\scripts.
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PayloadRoot = Split-Path -Parent $ScriptDir
+$PackageRoot = Split-Path -Parent $PayloadRoot
+$InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FRIDA"
+$LegacyInstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
+
+# Load WinForms once so every popup can share the same centered style.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# Locate FRIDA.ico from the extracted package or from the installed copy.
+function Resolve-FridaIconPath {
+    $candidates = @(
+        (Join-Path $PayloadRoot "assets\FRIDA.ico"),
+        (Join-Path $InstallRoot "assets\FRIDA.ico")
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+# Locate the bark clip. The package stores it under app\assets.
+function Resolve-FridaBarkPath {
+    $candidates = @(
+        (Join-Path $PayloadRoot "assets\FRIDA_FETCH.wav"),
+        (Join-Path $PayloadRoot "flow_review_downloader\assets\FRIDA_FETCH.wav"),
+        (Join-Path $InstallRoot "assets\FRIDA_FETCH.wav"),
+        (Join-Path $InstallRoot "flow_review_downloader\assets\FRIDA_FETCH.wav")
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+# Play the bark to completion. Audio problems must not block the cancel path.
+function Play-FridaBark {
+    $wav = Resolve-FridaBarkPath
+    if (-not $wav) { return }
+    try {
+        $player = New-Object System.Media.SoundPlayer($wav)
+        $player.PlaySync()
+    } catch {
+        # Missing audio device or a blocked wav is not a failed uninstall.
+    }
+}
+
+# Build a fixed, top-most dialog centered on the primary screen and apply FRIDA.ico.
+function New-FridaDialog {
+    param([string]$Title, [int]$Width, [int]$Height)
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.TopMost = $true
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ClientSize = New-Object System.Drawing.Size($Width, $Height)
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 10)
+    $iconPath = Resolve-FridaIconPath
+    if ($iconPath) {
+        try {
+            $form.Icon = New-Object System.Drawing.Icon($iconPath)
+        } catch {
+            # A bad icon file should not stop the dialog.
+        }
+    }
+    return $form
+}
+
+# Show one centered message and a single button. Used for success and unexpected errors.
+function Show-FridaNotice {
+    param([string]$Message, [string]$Title, [string]$ButtonText)
+    $form = New-FridaDialog -Title $Title -Width 460 -Height 170
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $Message
+    $label.AutoSize = $false
+    $label.Size = New-Object System.Drawing.Size(420, 70)
+    $label.Location = New-Object System.Drawing.Point(20, 18)
+    $form.Controls.Add($label)
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $ButtonText
+    $button.Size = New-Object System.Drawing.Size(110, 32)
+    $button.Location = New-Object System.Drawing.Point(328, 110)
+    $button.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($button)
+    $form.AcceptButton = $button
+    [void]$form.ShowDialog()
+    $form.Dispose()
+}
+
+# Ask whether to close a running FRIDA. Returns yes, no, or cancel (title-bar X).
+function Show-RunningFridaPrompt {
+    $form = New-FridaDialog -Title "FRIDA" -Width 520 -Height 190
+    $script:uninstallChoice = ""
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = "FRIDA is running. Are you sure you want to uninstall?"
+    $label.AutoSize = $false
+    $label.Size = New-Object System.Drawing.Size(480, 48)
+    $label.Location = New-Object System.Drawing.Point(20, 22)
+    $form.Controls.Add($label)
+
+    $yes = New-Object System.Windows.Forms.Button
+    $yes.Text = "YES. SHOO!"
+    $yes.Size = New-Object System.Drawing.Size(140, 34)
+    $yes.Location = New-Object System.Drawing.Point(200, 120)
+    $yes.Add_Click({
+        $script:uninstallChoice = "yes"
+        $this.FindForm().Close()
+    })
+    $form.Controls.Add($yes)
+
+    $no = New-Object System.Windows.Forms.Button
+    $no.Text = "NO!"
+    $no.Size = New-Object System.Drawing.Size(120, 34)
+    $no.Location = New-Object System.Drawing.Point(360, 120)
+    $no.Add_Click({
+        $script:uninstallChoice = "no"
+        Play-FridaBark
+        $this.FindForm().Close()
+    })
+    $form.Controls.Add($no)
+    $form.CancelButton = $no
+
+    # The title-bar X closes the form without a button click. That cancels uninstall.
+    $form.Add_FormClosing({
+        if (-not $script:uninstallChoice) {
+            $script:uninstallChoice = "cancel"
+        }
+    })
+    [void]$form.ShowDialog()
+    $choice = [string]$script:uninstallChoice
+    $form.Dispose()
+    if (-not $choice) { return "cancel" }
+    return $choice
+}
+
+# True when a process looks like the running FRIDA app rather than this uninstaller.
+function Test-IsFridaProcess {
+    param($Proc)
+    $procId = 0
+    if ($Proc.ProcessId) { $procId = [int]$Proc.ProcessId }
+    elseif ($Proc.Id) { $procId = [int]$Proc.Id }
+    if ($procId -eq 0 -or $procId -eq $PID) { return $false }
+
+    $exe = ""
+    $cmd = ""
+    $title = ""
+    try { $exe = [string]$Proc.ExecutablePath } catch { $exe = "" }
+    try { $cmd = [string]$Proc.CommandLine } catch { $cmd = "" }
+    try { $title = [string]$Proc.MainWindowTitle } catch { $title = "" }
+    $blob = ($exe + "`n" + $cmd).ToLower()
+    if ($blob -like "*uninstall.ps1*") { return $false }
+
+    $installMark = (Join-Path $env:LOCALAPPDATA "Programs\FRIDA").ToLower()
+    if ($installMark -and $blob.Contains($installMark)) { return $true }
+    if ($blob -like "*flow_review_downloader*") { return $true }
+    if ($title -like "FRIDA*") { return $true }
+    return $false
+}
+
+# Collect process ids for a running FRIDA (install folder, module name, or window title).
+function Get-FridaProcessIds {
+    $ids = New-Object System.Collections.Generic.List[int]
+    try {
+        $rows = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+        foreach ($row in $rows) {
+            if (Test-IsFridaProcess $row) {
+                $procId = [int]$row.ProcessId
+                if (-not $ids.Contains($procId)) { [void]$ids.Add($procId) }
+            }
+        }
+    } catch {
+        # CIM can be unavailable on a locked-down workstation; the window-title pass still runs.
+    }
+    try {
+        foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {
+            $title = ""
+            try { $title = [string]$proc.MainWindowTitle } catch { $title = "" }
+            if ($title -like "FRIDA*" -and $proc.Id -ne $PID -and -not $ids.Contains([int]$proc.Id)) {
+                [void]$ids.Add([int]$proc.Id)
+            }
+        }
+    } catch {
+        # Process listing failed; treat that as "nothing else is running".
+    }
+    return @($ids | Select-Object -Unique)
+}
+
+# Close FRIDA windows, then force-stop anything still holding .venv file locks.
+function Stop-FridaProcesses {
+    $ids = @(Get-FridaProcessIds)
+    foreach ($procId in $ids) {
+        try {
+            $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            if ($proc) { [void]$proc.CloseMainWindow() }
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 800
+    foreach ($procId in $ids) {
+        try {
+            $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            if ($null -ne $proc -and -not $proc.HasExited) {
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $left = @(Get-FridaProcessIds)
+        if ($left.Count -eq 0) { break }
+        foreach ($procId in $left) {
+            try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    # Give Windows a moment to drop .pyd / .dll locks inside .venv.
+    Start-Sleep -Milliseconds 500
+}
+
+# Delete a program folder, retrying while recently killed processes release file locks.
+function Remove-InstallTree {
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir)) { return }
+    $lastError = $null
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Stop
+            return
+        } catch {
+            $lastError = $_
+            Start-Sleep -Milliseconds 400
+        }
+    }
+    throw ("Could not remove " + $Dir + ". " + $lastError.Exception.Message)
+}
+
+# --- Main uninstall workflow -------------------------------------------------
+try {
+    $running = @(Get-FridaProcessIds)
+    if ($running.Count -gt 0) {
+        $choice = Show-RunningFridaPrompt
+        if ($choice -eq "yes") {
+            Stop-FridaProcesses
+        } else {
+            # "NO!" already played the bark. The title-bar X cancels quietly.
+            exit 0
+        }
+    }
+
+    $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "FRIDA.lnk"
+    $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FRIDA.lnk"
+    $legacyDesktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
+    $legacyStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
+    foreach ($shortcut in @($desktop, $startMenu, $legacyDesktop, $legacyStartMenu)) {
+        if (Test-Path -LiteralPath $shortcut) {
+            Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Remove-InstallTree $InstallRoot
+    if ($LegacyInstallRoot -ne $InstallRoot) {
+        Remove-InstallTree $LegacyInstallRoot
+    }
+
+    Show-FridaNotice -Message "FRIDA UNINSTALLED!" -Title "FRIDA" -ButtonText "Close"
+    exit 0
+} catch {
+    $detail = $_.Exception.Message
+    if (-not $detail) { $detail = "Uninstall failed." }
+    Show-FridaNotice -Message ("FRIDA could not be uninstalled.`r`n`r`n" + $detail) -Title "FRIDA" -ButtonText "Close"
+    exit 1
+}

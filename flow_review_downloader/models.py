@@ -28,7 +28,7 @@ class SourceKind(str, Enum):
     UNRESOLVED_ZIP = "Unresolved ZIP"
 
 
-# Lifecycle states reported by DownloadManager and rendered per row in ui.DownloadProgressWindow.
+# Lifecycle states reported by DownloadManager and rendered per row in ui.EmbeddedDownloadsPanel.
 class TransferStatus(str, Enum):
     PENDING = "Pending"
     DOWNLOADING = "Downloading"
@@ -137,7 +137,7 @@ class SourceFile:
 
 
 # Explains why a candidate file or asset was filtered out during preview discovery.
-# References: filters.filter_source_files(), ui.PreviewWindow.
+# References: filters.filter_source_files(), ui.AppController.
 @dataclass
 class ExclusionRecord:
     reason: str
@@ -147,8 +147,8 @@ class ExclusionRecord:
     details: Optional[str] = None
 
 
-# Complete read-only scan output passed from ReviewQueryService to PreviewWindow.
-# References: review_query.ReviewQueryService.run(), ui.PreviewWindow.
+# Complete read-only scan output passed from ReviewQueryService to the Preview view.
+# References: review_query.ReviewQueryService.run(), ui.AppController.
 @dataclass
 class PreviewResult:
     project: ProjectInfo
@@ -171,7 +171,7 @@ class DownloadItem:
 
 
 # Immutable execution plan linking selected DownloadItems and any parent ZIP archives needed once.
-# References: download_manager.DownloadManager.execute(), ui.DownloadProgressWindow.
+# References: download_manager.DownloadManager.execute(), ui.EmbeddedDownloadsPanel.
 @dataclass
 class DownloadPlan:
     project: ProjectInfo
@@ -180,6 +180,8 @@ class DownloadPlan:
     items: list[DownloadItem] = field(default_factory=list)
     # Archives that must be fetched once for member extraction
     archives_needed: dict[str, SourceFile] = field(default_factory=dict)
+    # When True, explicitly selected items re-download and atomically overwrite existing files on disk.
+    overwrite_existing: bool = True
 
 
 # Final result recorded for a single DownloadItem in the summary and JSON manifest.
@@ -196,7 +198,7 @@ class ItemOutcome:
 
 
 # Aggregate report returned when DownloadManager.execute() finishes, with success/failure counts.
-# References: ui.DownloadProgressWindow.finished().
+# References: ui.EmbeddedDownloadsPanel.finished().
 @dataclass
 class DownloadSummary:
     project: ProjectInfo

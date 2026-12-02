@@ -307,8 +307,8 @@ def _make_client_with_fake_sg(include_overdue: bool, legacy_queue_fields: bool =
     return client, settings
 
 
-# Verify today-only Flow Create scan adapts legacy queue fields, filters .mp4, and reports older pending reviews.
-def test_live_create_scan_today_only_adapts_legacy_fields(tmp_path: Path):
+# Verify a legacy queue mapping still scans, and earlier pending reviews are always included.
+def test_live_create_scan_includes_all_pending_and_adapts_legacy_fields(tmp_path: Path):
     client, settings = _make_client_with_fake_sg(
         include_overdue=False, legacy_queue_fields=True
     )
@@ -320,13 +320,17 @@ def test_live_create_scan_today_only_adapts_legacy_fields(tmp_path: Path):
         tmp_path,
     )
     filenames = sorted(f.filename for f in res.files)
-    assert filenames == ["ritual_weapons_v003.mb", "ritual_weapons_v003.spp"]
+    assert filenames == [
+        "ritual_m60_blockout.mb",
+        "ritual_weapons_v003.mb",
+        "ritual_weapons_v003.spp",
+    ]
     assert all(f.asset.category == "Weapons" for f in res.files)
     assert [z.filename for z in res.unresolved_archives] == ["ritual_weapons_textures_v003.zip"]
     # turntable.mp4 is safely excluded
     assert any(e.filename == "turntable.mp4" for e in res.exclusions)
-    # Reports the 2 older pending reviews in diagnostics
-    assert any("2 older pending review" in d for d in res.diagnostics)
+    # The saved flag is ignored: earlier pending reviews are part of the list, not a hidden count.
+    assert not any("older pending review" in d and "check" in d for d in res.diagnostics)
 
 
 # Verify enabling include_overdue discovers earlier pending reviews and logs fileless versions in exclusions.
