@@ -96,7 +96,7 @@ Format: Chronological telegraphic summary of goals, bugs found, root causes,
 - Issues reported on v14:
   1) Launching Flow Create triggered "Cannot start websockets server. Port 9006
      already in use!" and forced re-login on Refresh.
-  2) User decision: FRD does NOT need to open Flow Create at all — go straight
+  2) User decision: FRD does NOT need to open Flow Create at all - go straight
      to the configured ShotGrid URL (Create is only for summary/feedback).
   3) Preview table appeared empty because studio deliverables arrived inside a
      .zip archive (Ritual_AssetPack_FinalDelivery_01.zip), which sat in a
