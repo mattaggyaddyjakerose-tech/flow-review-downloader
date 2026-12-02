@@ -74,10 +74,11 @@ class ReviewQueryService:
         if cancel_check and cancel_check():
             raise FlowError("Scan cancelled")
 
+        extra_exclusions: list[ExclusionRecord] = []
         if isinstance(self.client, MockFlowClient):
             candidates = build_mock_source_files(self.client, raw)
         else:
-            candidates = self._sources_from_live_rows(raw)
+            candidates, extra_exclusions = self._sources_from_live_rows(raw)
 
         # Deduplicate identical source IDs while retaining first provenance
         seen: set[str] = set()
@@ -93,6 +94,7 @@ class ReviewQueryService:
             treat_props_as_items=self.settings.treat_props_as_items,
         )
         kept, exclusions = filter_source_files(deduped, filter_cfg)
+        exclusions.extend(extra_exclusions)
 
         files: list[SourceFile] = []
         unresolved: list[SourceFile] = []
@@ -121,6 +123,9 @@ class ReviewQueryService:
             f"Day window UTC: [{start_iso}, {end_iso})",
             f"Include overdue: {include_overdue}",
         ]
+        client_diags = list(getattr(self.client, "last_scan_diagnostics", []) or [])
+        if client_diags:
+            diagnostics.extend(client_diags)
         if self.settings.demo_mode or isinstance(self.client, MockFlowClient):
             diagnostics.insert(0, "DEMO MODE — mock adapter (no live Flow traffic)")
 
@@ -135,47 +140,95 @@ class ReviewQueryService:
             diagnostics=diagnostics,
         )
 
-    def _sources_from_live_rows(self, rows: list[dict]) -> list[SourceFile]:
-        """Map live Version/Task rows to SourceFile candidates.
-
-        Attachment resolution is site-specific. This implementation looks for
-        linked PublishedFile / Attachment relations when present on the row and
-        otherwise records a diagnostic exclusion — it never invents downloads.
-        """
+    def _sources_from_live_rows(
+        self, rows: list[dict]
+    ) -> tuple[list[SourceFile], list[ExclusionRecord]]:
+        """Map live Flow Version rows + batch-resolved file records to SourceFiles."""
         from .models import AssetRef, VersionRef
 
         out: list[SourceFile] = []
+        extra_exclusions: list[ExclusionRecord] = []
         for row in rows:
-            entity = row.get("entity") or {}
+            entity = row.get("entity") if isinstance(row.get("entity"), dict) else {}
+            asset_code = str(
+                row.get("_asset_code")
+                or entity.get("name")
+                or entity.get("id")
+                or row.get("code")
+                or f"version_{row.get('id')}"
+            )
+            asset_category = str(
+                row.get("_asset_category")
+                or (entity.get("sg_asset_type") if isinstance(entity, dict) else None)
+                or row.get("sg_asset_type")
+                or ""
+            )
             asset = AssetRef(
                 id=int(entity.get("id") or row.get("id") or 0),
-                code=str(entity.get("name") or entity.get("id") or "unknown"),
-                name=str(entity.get("name") or "unknown"),
-                category=str(
-                    (entity.get("sg_asset_type") if isinstance(entity, dict) else None)
-                    or row.get("sg_asset_type")
-                    or ""
-                ),
+                code=asset_code,
+                name=str(entity.get("name") or asset_code),
+                category=asset_category,
             )
+            task_name = str(row.get("_task_name") or "").strip() or None
+            if not task_name and isinstance(row.get("sg_task"), dict):
+                task_name = str(row["sg_task"].get("name") or "").strip() or None
+
             version = VersionRef(
                 id=int(row.get("id") or 0),
                 code=str(row.get("code") or f"id{row.get('id')}"),
                 name=str(row.get("name") or ""),
-                task_name=None,
+                task_name=task_name,
                 status=row.get("sg_status_list"),
             )
-            # Live sites must configure attachment linkage; without it we stop rather
-            # than downloading broadly from the asset.
-            attachments = row.get("attachments") or row.get("sg_uploaded_movie") or []
-            if not attachments:
-                log.info(
-                    "Version %s has no attachment payload in query fields; "
-                    "studio mapping required for PublishedFile linkage",
-                    row.get("id"),
-                )
+
+            resolved = row.get("_resolved_files") or []
+            if not resolved:
+                # Backward-compatible passthrough if caller supplied SourceFile list directly
+                raw_atts = row.get("attachments") or []
+                for att in raw_atts:
+                    if isinstance(att, SourceFile):
+                        out.append(att)
+                if not any(isinstance(a, SourceFile) for a in raw_atts):
+                    extra_exclusions.append(
+                        ExclusionRecord(
+                            reason=(
+                                "Review version found in Flow, but no PublishedFile or "
+                                "Attachment is linked to this version/task"
+                            ),
+                            filename=f"{version.code} ({task_name or 'no task'})",
+                            asset_code=asset.code,
+                            category=asset.category,
+                        )
+                    )
                 continue
-            # Minimal passthrough if attachments already shaped like SourceFile dicts
-            for att in attachments:
-                if isinstance(att, SourceFile):
-                    out.append(att)
-        return out
+
+            for entry in resolved:
+                if isinstance(entry, SourceFile):
+                    out.append(entry)
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                fname = str(entry.get("filename") or "").strip()
+                if not fname:
+                    continue
+                ext = Path(fname).suffix.lower()
+                kind = SourceKind.UNRESOLVED_ZIP if ext == ".zip" else SourceKind.DIRECT
+                size_raw = entry.get("size_bytes")
+                size_bytes = int(size_raw) if isinstance(size_raw, (int, float)) else None
+                out.append(
+                    SourceFile(
+                        source_id=str(entry.get("source_id") or f"ver:{version.id}:{fname}"),
+                        filename=fname,
+                        kind=kind,
+                        asset=asset,
+                        version=version,
+                        size_bytes=size_bytes,
+                        download_url=entry.get("download_url"),
+                        local_path=entry.get("local_path"),
+                        attachment_id=entry.get("attachment_id"),
+                        published_file_id=entry.get("published_file_id"),
+                        review_entity_type="Version",
+                        review_entity_id=version.id,
+                    )
+                )
+        return out, extra_exclusions

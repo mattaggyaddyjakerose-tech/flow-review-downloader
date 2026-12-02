@@ -722,14 +722,19 @@ class AppController:
                     Path(self.settings.output_root),
                     cancel_check=self._scan_cancel.is_set,
                 )
-                self.root.after(0, lambda: self._scan_done(result, progress))
+                self.root.after(0, lambda r=result: self._scan_done(r, progress))
             except Exception as exc:
-                self.root.after(0, lambda: self._scan_failed(exc, progress))
+                log.exception("Review queue scan failed")
+                err = exc
+                self.root.after(0, lambda e=err: self._scan_failed(e, progress))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _scan_done(self, result: PreviewResult, progress: "ScanProgress") -> None:
-        progress.destroy()
+        try:
+            progress.destroy()
+        except tk.TclError:
+            pass
         self.start_btn.configure(state=tk.NORMAL)
         self.preview = result
         self.status_var.set(
@@ -740,9 +745,21 @@ class AppController:
         PreviewWindow(self, result)
 
     def _scan_failed(self, exc: Exception, progress: "ScanProgress") -> None:
-        progress.destroy()
+        try:
+            progress.destroy()
+        except tk.TclError:
+            pass
         self.start_btn.configure(state=tk.NORMAL)
         self.status_var.set("Scan failed")
+        if isinstance(exc, FlowSessionExpiredError):
+            self._refresh_mode_badge(session_needs_signin=True)
+            if not self.settings.demo_mode and (self.settings.site_url or "").strip():
+                if messagebox.askyesno(
+                    APP_NAME, f"{exc}\n\nSign in with Autodesk ID now?"
+                ):
+                    if self._sign_in_autodesk():
+                        self._on_start()
+                return
         messagebox.showerror(APP_NAME, f"Scan failed:\n{exc}")
 
 
@@ -1597,12 +1614,40 @@ class PreviewWindow(tk.Toplevel):
                     command=lambda s=src: self._inspect_zip(s),
                 ).pack(side=tk.RIGHT)
 
-        # Exclusions (collapsed by default via separate window button)
+        # Empty-queue hint banner so the user immediately sees Flow diagnostics (e.g., older pending reviews)
+        if not result.files and not result.unresolved_archives:
+            hint_lines = [
+                d
+                for d in result.diagnostics
+                if any(
+                    k in d
+                    for k in (
+                        "Flow Create",
+                        "Pending-review",
+                        "older pending",
+                        "Linked files",
+                        "Note:",
+                    )
+                )
+            ]
+            if hint_lines:
+                hint_frame = ttk.LabelFrame(self, text="Scan summary")
+                hint_frame.pack(fill=tk.X, padx=8, pady=4)
+                ttk.Label(
+                    hint_frame,
+                    text="\n".join(hint_lines),
+                    justify=tk.LEFT,
+                    wraplength=920,
+                ).pack(anchor=tk.W, padx=6, pady=4)
+
+        # Exclusions & Diagnostics
         excl = ttk.Frame(self)
         excl.pack(fill=tk.X, padx=8)
-        ttk.Button(excl, text=f"Exclusions / unknowns ({len(result.exclusions)})", command=self._show_exclusions).pack(
-            side=tk.LEFT
-        )
+        ttk.Button(
+            excl,
+            text=f"Exclusions & Diagnostics ({len(result.exclusions)})",
+            command=self._show_exclusions,
+        ).pack(side=tk.LEFT)
         if any("DEMO" in d for d in result.diagnostics):
             ttk.Label(excl, text="DEMO MODE", foreground="#a60").pack(side=tk.RIGHT)
 
@@ -1773,9 +1818,14 @@ class PreviewWindow(tk.Toplevel):
                             review_entity_id=src.review_entity_id,
                         )
                     )
-                self.after(0, lambda: self._inspect_done(src, path, new_files))
+                self.after(0, lambda s=src, p=path, nf=new_files: self._inspect_done(s, p, nf))
             except Exception as exc:
-                self.after(0, lambda: messagebox.showerror(APP_NAME, f"Inspect failed:\n{exc}"))
+                log.exception("ZIP inspection failed")
+                err_msg = str(exc)
+                self.after(
+                    0,
+                    lambda m=err_msg: messagebox.showerror(APP_NAME, f"Inspect failed:\n{m}"),
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1852,9 +1902,11 @@ class PreviewWindow(tk.Toplevel):
                     progress=prog.on_progress,
                     inspected_archives=self.controller._inspected_archives,
                 )
-                self.after(0, lambda: prog.finished(summary))
+                self.after(0, lambda s=summary: prog.finished(s))
             except Exception as exc:
-                self.after(0, lambda: prog.failed(exc))
+                log.exception("Download execution failed")
+                err = exc
+                self.after(0, lambda e=err: prog.failed(e))
             finally:
                 self.after(0, self._download_finished)
 

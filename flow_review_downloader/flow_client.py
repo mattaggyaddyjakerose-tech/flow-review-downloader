@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -116,6 +117,8 @@ class LiveFlowClient(FlowClient):
         self._reviewer: Optional[ReviewerInfo] = None
         self._active_session_token: Optional[str] = None
         self._active_site_url: str = ""
+        self._field_cache: dict[str, dict[str, Any]] = {}
+        self.last_scan_diagnostics: list[str] = []
 
     def _connect_transport(self):
         """Establish and verify the shotgun_api3 session without requiring reviewer_id."""
@@ -373,6 +376,89 @@ class LiveFlowClient(FlowClient):
             for r in rows
         ]
 
+    def _entity_fields(self, sg: Any, entity_type: str) -> dict[str, Any]:
+        if entity_type not in self._field_cache:
+            try:
+                self._field_cache[entity_type] = sg.schema_field_read(entity_type) or {}
+            except Exception as exc:
+                log.debug("schema_field_read(%s) unavailable: %s", entity_type, exc)
+                self._field_cache[entity_type] = {}
+        return self._field_cache[entity_type]
+
+    @staticmethod
+    def _parse_timestamp(value: Any) -> Optional[datetime]:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        if isinstance(value, date):
+            return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(text)
+                return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _sg_find_all(
+        sg: Any,
+        entity: str,
+        filters: Any,
+        fields: list[str],
+        page_size: int = 200,
+        max_pages: int = 25,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        page = 1
+        while page <= max_pages:
+            batch = sg.find(
+                entity,
+                filters,
+                fields,
+                order=[{"field_name": "id", "direction": "asc"}],
+                limit=page_size,
+                page=page,
+            )
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            page += 1
+        return rows
+
+    def _resolve_pending_status_codes(
+        self, ver_fields: dict[str, Any]
+    ) -> list[str]:
+        """Resolve valid Version sg_status_list codes representing Pending Review."""
+        configured = [s.strip() for s in self.settings.queue.pending_statuses if s.strip()]
+        status_meta = ver_fields.get("sg_status_list") or {}
+        props = status_meta.get("properties") or {}
+        valid_values = list((props.get("valid_values") or {}).get("value") or [])
+        display_values = dict((props.get("display_values") or {}).get("value") or {})
+
+        detected: list[str] = []
+        for code in configured:
+            if not valid_values or code in valid_values:
+                if code not in detected:
+                    detected.append(code)
+
+        # Also recognize any site status whose label says "Pending Review" (or code "rev")
+        for code in valid_values:
+            label = str(display_values.get(code) or "").strip().lower()
+            if code == "rev" or ("pending" in label and "review" in label):
+                if code not in detected:
+                    detected.append(code)
+
+        return detected or configured
+
     def discover_schema(self) -> SchemaDiagnostic:
         sg = self._require()
         reviewer: Optional[ReviewerInfo] = None
@@ -388,15 +474,27 @@ class LiveFlowClient(FlowClient):
             entity_types = sorted(schema.keys())
         except Exception as exc:
             notes.append(f"schema_entity_read failed: {exc}")
-        queue = self.settings.queue
-        queue_ok = False
-        try:
-            # Soft-check that configured fields exist on the primary entity
-            fields = sg.schema_field_read(queue.primary_entity)
+
+        task_fields = self._entity_fields(sg, "Task")
+        ver_fields = self._entity_fields(sg, "Version")
+        pf_fields = self._entity_fields(sg, "PublishedFile")
+        att_fields = self._entity_fields(sg, "Attachment")
+
+        has_create_queue = "task_reviewers" in task_fields and "sg_task" in ver_fields
+        pending_codes = self._resolve_pending_status_codes(ver_fields)
+        queue_ok = has_create_queue
+
+        if has_create_queue:
+            notes.append(
+                "Flow Create review queue supported (Task.task_reviewers -> Version.sg_task)."
+            )
+            notes.append(f"Pending-review Version status codes: {pending_codes}")
+        else:
+            queue = self.settings.queue
             missing = [
                 f
                 for f in (queue.reviewer_field, queue.due_date_field)
-                if f and f not in fields
+                if f and f not in ver_fields
             ]
             if missing:
                 notes.append(
@@ -404,12 +502,10 @@ class LiveFlowClient(FlowClient):
                 )
             else:
                 queue_ok = True
-                notes.append(
-                    f"Queue mapping fields present on {queue.primary_entity} "
-                    f"(statuses still need studio confirmation): {queue.pending_statuses}"
-                )
-        except Exception as exc:
-            notes.append(f"schema_field_read failed: {exc}")
+        notes.append(
+            f"Linked file entities: PublishedFile={'yes' if pf_fields else 'no'}, "
+            f"Attachment={'yes' if att_fields else 'no'}"
+        )
         return SchemaDiagnostic(
             site_url=self.settings.site_url,
             authenticated=True,
@@ -428,112 +524,496 @@ class LiveFlowClient(FlowClient):
         day_end_utc: str,
         include_overdue: bool,
     ) -> list[dict[str, Any]]:
-        """Paginated read-only discovery. Field names come from settings.queue.
+        """Read-only discovery matching Flow Create's My Reviews -> Pending Review.
 
-        Returns dicts consumed by review_query — never invents successful empty
-        fallbacks that download broadly.
+        Adapts to the live Flow schema (Task.task_reviewers -> Version, or custom
+        reviewer field if present on Version) and batch-resolves linked Assets,
+        PublishedFiles, Attachments, and Note attachments strictly for the
+        matched pending-review items.
         """
         sg = self._require()
+        self.last_scan_diagnostics = []
+
+        start_dt = self._parse_timestamp(day_start_utc)
+        end_dt = self._parse_timestamp(day_end_utc)
+        if start_dt is None or end_dt is None:
+            raise FlowError(f"Invalid UTC review window: [{day_start_utc}, {day_end_utc})")
+
+        task_fields = self._entity_fields(sg, "Task")
+        ver_fields = self._entity_fields(sg, "Version")
+        pending_codes = self._resolve_pending_status_codes(ver_fields)
+
         q = self.settings.queue
-        entity = q.primary_entity
-        filters: list[Any] = [
-            ["project", "is", {"type": "Project", "id": project_id}],
-        ]
-        if q.reviewer_field:
-            filters.append(
-                [q.reviewer_field, "is", {"type": "HumanUser", "id": reviewer_id}]
-            )
-        if q.pending_statuses:
-            filters.append(["sg_status_list", "in", list(q.pending_statuses)])
+        proj_ref = {"type": "Project", "id": project_id}
+        user_ref = {"type": "HumanUser", "id": reviewer_id}
 
-        date_filters: list[Any] = []
-        if q.due_date_field:
-            # Half-open [start, end) approximated with >= start AND < end
-            day_clause = {
-                "filter_operator": "and",
-                "filters": [
-                    [q.due_date_field, "greater_than", day_start_utc],
-                    [q.due_date_field, "less_than", day_end_utc],
-                ],
-            }
-            # shotgun_api3 uses 'greater_than' exclusive in some versions — also try gte via between
-            # Prefer inclusive start: due >= start AND due < end
-            day_clause = {
-                "filter_operator": "and",
-                "filters": [
-                    [q.due_date_field, "greater_than", day_start_utc],
-                    [q.due_date_field, "less_than", day_end_utc],
-                ],
-            }
-            # Include records equal to start by using between when possible
-            day_clause = [
-                [q.due_date_field, "between", day_start_utc, day_end_utc],
-            ]
-            if include_overdue:
-                date_filters = [
-                    {
-                        "filter_operator": "or",
-                        "filters": [
-                            [q.due_date_field, "between", day_start_utc, day_end_utc],
-                            [q.due_date_field, "less_than", day_start_utc],
-                        ],
-                    }
-                ]
-            else:
-                date_filters = [[q.due_date_field, "between", day_start_utc, day_end_utc]]
-
-        final_filters: Any
-        if date_filters:
-            final_filters = {
-                "filter_operator": "and",
-                "filters": filters + date_filters,
-            }
-        else:
-            final_filters = filters
-            log.warning(
-                "No due-date field configured; refusing broad undated query. "
-                "Configure queue.due_date_field or use demo mode."
-            )
-            raise FlowError(
-                "Review due-date field is not configured. Refusing to download broadly. "
-                "Set queue mapping in Settings after schema discovery."
-            )
-
-        fields = [
+        desired_ver_fields = [
             "id",
             "code",
             "name",
             "sg_status_list",
             "entity",
+            "sg_task",
             "user",
             "created_at",
+            "updated_at",
             "description",
-            q.reviewer_field,
-            q.due_date_field,
+            "sg_uploaded_movie",
+            "sg_path_to_movie",
+            "sg_path_to_frames",
+            "sg_path_to_geometry",
+            "attachments",
+            "published_files",
         ]
-        fields = [f for f in fields if f]
+        if q.due_date_field and q.due_date_field not in desired_ver_fields:
+            desired_ver_fields.append(q.due_date_field)
+        ver_query_fields = (
+            [f for f in desired_ver_fields if f in ver_fields]
+            if ver_fields
+            else ["id", "code", "sg_status_list", "entity", "sg_task", "created_at"]
+        )
+        if "id" not in ver_query_fields:
+            ver_query_fields.insert(0, "id")
 
-        page_size = 200
-        page = 1
-        rows: list[dict[str, Any]] = []
-        while True:
-            batch = sg.find(
-                entity,
-                final_filters,
-                fields,
-                order=[{"field_name": "id", "direction": "asc"}],
-                limit=page_size,
-                page=page,
+        tasks_by_id: dict[int, dict[str, Any]] = {}
+        candidate_versions: list[dict[str, Any]] = []
+
+        # Strategy A: Explicit custom reviewer field on Version (if it actually exists on site)
+        use_direct_version_field = (
+            q.primary_entity == "Version"
+            and bool(q.reviewer_field)
+            and q.reviewer_field != "task_reviewers"
+            and q.reviewer_field in ver_fields
+        )
+
+        if use_direct_version_field:
+            v_filters: list[Any] = [
+                ["project", "is", proj_ref],
+                [q.reviewer_field, "is", user_ref],
+            ]
+            if pending_codes:
+                v_filters.append(["sg_status_list", "in", pending_codes])
+            candidate_versions = self._sg_find_all(sg, "Version", v_filters, ver_query_fields)
+            self.last_scan_diagnostics.append(
+                f"Direct Version.{q.reviewer_field} query returned {len(candidate_versions)} pending version(s)"
             )
-            if not batch:
-                break
-            rows.extend(batch)
-            if len(batch) < page_size:
-                break
-            page += 1
-            if page > 100:
-                raise FlowError("Pagination safety stop after 100 pages")
-        return rows
+        elif "task_reviewers" in task_fields:
+            # Strategy B: Standard Flow Create "My Reviews -> Pending Review"
+            desired_task_fields = [
+                "id",
+                "content",
+                "entity",
+                "sg_status_list",
+                "due_date",
+                "updated_at",
+                "created_at",
+                "step",
+            ]
+            task_query_fields = [f for f in desired_task_fields if f in task_fields]
+            if "id" not in task_query_fields:
+                task_query_fields.insert(0, "id")
+
+            all_rev_tasks = self._sg_find_all(
+                sg,
+                "Task",
+                [
+                    ["project", "is", proj_ref],
+                    ["task_reviewers", "is", user_ref],
+                ],
+                task_query_fields,
+            )
+            # Exclude terminal done/omitted tasks (matches Flow Create Pending Review)
+            terminal_task_statuses = {"fin", "apr", "omt", "cmpt", "clsd"}
+            active_tasks = [
+                t
+                for t in all_rev_tasks
+                if str(t.get("sg_status_list") or "").lower() not in terminal_task_statuses
+            ]
+            tasks_by_id = {t["id"]: t for t in active_tasks}
+            self.last_scan_diagnostics.append(
+                f"Flow Create tasks assigned to reviewer: {len(active_tasks)} active ({len(all_rev_tasks)} total)"
+            )
+
+            if active_tasks and "sg_task" in ver_fields:
+                task_refs = [{"type": "Task", "id": tid} for tid in tasks_by_id]
+                # Query in chunks of 100 task refs to keep filter payloads small
+                all_task_versions: list[dict[str, Any]] = []
+                for idx in range(0, len(task_refs), 100):
+                    chunk = task_refs[idx : idx + 100]
+                    v_filters = [
+                        ["project", "is", proj_ref],
+                        ["sg_task", "in", chunk],
+                    ]
+                    if pending_codes:
+                        v_filters.append(["sg_status_list", "in", pending_codes])
+                    all_task_versions.extend(
+                        self._sg_find_all(sg, "Version", v_filters, ver_query_fields)
+                    )
+
+                candidate_versions = all_task_versions
+                self.last_scan_diagnostics.append(
+                    f"Pending-review Versions on those tasks (statuses {pending_codes}): {len(candidate_versions)}"
+                )
+
+                # If 0 versions matched pending_codes, inspect latest version per active task
+                # ONLY for tasks whose Task status itself is pending OR to report actual status codes.
+                if not candidate_versions:
+                    probe_versions: list[dict[str, Any]] = []
+                    for idx in range(0, min(len(task_refs), 100), 100):
+                        chunk = task_refs[idx : idx + 100]
+                        probe_versions.extend(
+                            self._sg_find_all(
+                                sg,
+                                "Version",
+                                [["project", "is", proj_ref], ["sg_task", "in", chunk]],
+                                ["id", "code", "sg_status_list", "sg_task", "created_at"],
+                                max_pages=3,
+                            )
+                        )
+                    seen_statuses = sorted(
+                        {str(v.get("sg_status_list") or "(blank)") for v in probe_versions}
+                    )
+                    if probe_versions:
+                        self.last_scan_diagnostics.append(
+                            f"Note: {len(probe_versions)} Version(s) exist on your review tasks with "
+                            f"status code(s) {seen_statuses} — add your studio's Pending Review status code in Settings."
+                        )
+        else:
+            raise FlowError(
+                "Could not find a reviewer field on Flow Task (task_reviewers) or Version. "
+                "Open Diagnostics to inspect your Flow site schema."
+            )
+
+        # Filter candidate versions by review date window (in Python with UTC timestamps)
+        in_window: list[dict[str, Any]] = []
+        older_count = 0
+        newer_count = 0
+        for row in candidate_versions:
+            task_ref = row.get("sg_task") or {}
+            task_obj = tasks_by_id.get(task_ref.get("id")) if isinstance(task_ref, dict) else None
+
+            raw_ts = None
+            if q.due_date_field and q.due_date_field in row and row.get(q.due_date_field):
+                raw_ts = row.get(q.due_date_field)
+            elif row.get("created_at"):
+                raw_ts = row.get("created_at")
+            elif row.get("updated_at"):
+                raw_ts = row.get("updated_at")
+            elif task_obj and task_obj.get("due_date"):
+                raw_ts = task_obj.get("due_date")
+            elif task_obj and task_obj.get("updated_at"):
+                raw_ts = task_obj.get("updated_at")
+
+            ts = self._parse_timestamp(raw_ts)
+            if ts is None:
+                if include_overdue:
+                    in_window.append(row)
+                continue
+
+            if start_dt <= ts < end_dt:
+                in_window.append(row)
+            elif ts < start_dt:
+                older_count += 1
+                if include_overdue:
+                    in_window.append(row)
+            else:
+                newer_count += 1
+
+        if older_count and not include_overdue:
+            self.last_scan_diagnostics.append(
+                f"{older_count} older pending review(s) exist before this date — "
+                "check 'Include overdue pending reviews' on the main window to include them."
+            )
+        if newer_count:
+            self.last_scan_diagnostics.append(
+                f"{newer_count} pending review(s) are newer than the selected date."
+            )
+
+        if not in_window:
+            return []
+
+        return self._enrich_versions_with_files(sg, in_window, tasks_by_id)
+
+    def _enrich_versions_with_files(
+        self,
+        sg: Any,
+        versions: list[dict[str, Any]],
+        tasks_by_id: dict[int, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Batch-enrich matched Versions with Asset categories and linked downloadable files."""
+        asset_fields = self._entity_fields(sg, "Asset")
+        pf_fields = self._entity_fields(sg, "PublishedFile")
+        att_fields = self._entity_fields(sg, "Attachment")
+        note_fields = self._entity_fields(sg, "Note")
+
+        # 1. Resolve Asset categories (sg_asset_type) in one batch
+        asset_ids: list[int] = []
+        for v in versions:
+            ent = v.get("entity")
+            if not ent and isinstance(v.get("sg_task"), dict):
+                t = tasks_by_id.get(v["sg_task"].get("id"))
+                if t:
+                    ent = t.get("entity")
+                    if ent:
+                        v["entity"] = ent
+            if isinstance(ent, dict) and ent.get("type") == "Asset" and ent.get("id"):
+                aid = int(ent["id"])
+                if aid not in asset_ids:
+                    asset_ids.append(aid)
+
+        assets_by_id: dict[int, dict[str, Any]] = {}
+        if asset_ids and asset_fields:
+            a_query = [f for f in ("id", "code", "sg_asset_type") if f in asset_fields]
+            if "id" not in a_query:
+                a_query.insert(0, "id")
+            for a in self._sg_find_all(sg, "Asset", [["id", "in", asset_ids]], a_query):
+                assets_by_id[int(a["id"])] = a
+
+        # 2. Batch-fetch PublishedFiles linked directly to these Versions (or their Tasks)
+        ver_refs = [{"type": "Version", "id": int(v["id"])} for v in versions]
+        pf_by_version: dict[int, list[dict[str, Any]]] = {}
+        pf_by_task: dict[int, list[dict[str, Any]]] = {}
+
+        if pf_fields:
+            pf_query = [
+                f
+                for f in (
+                    "id",
+                    "code",
+                    "name",
+                    "path",
+                    "path_cache",
+                    "version",
+                    "task",
+                    "entity",
+                    "version_number",
+                    "created_at",
+                )
+                if f in pf_fields
+            ]
+            if "id" not in pf_query:
+                pf_query.insert(0, "id")
+
+            if "version" in pf_fields and ver_refs:
+                pfs = self._sg_find_all(
+                    sg, "PublishedFile", [["version", "in", ver_refs]], pf_query
+                )
+                for pf in pfs:
+                    vref = pf.get("version")
+                    if isinstance(vref, dict) and vref.get("id"):
+                        pf_by_version.setdefault(int(vref["id"]), []).append(pf)
+
+            # For versions with no direct PublishedFile.version link, check PublishedFile.task
+            missing_task_ids = sorted(
+                {
+                    int(v["sg_task"]["id"])
+                    for v in versions
+                    if int(v["id"]) not in pf_by_version
+                    and isinstance(v.get("sg_task"), dict)
+                    and v["sg_task"].get("id")
+                }
+            )
+            if missing_task_ids and "task" in pf_fields:
+                t_refs = [{"type": "Task", "id": tid} for tid in missing_task_ids]
+                task_pfs = self._sg_find_all(
+                    sg, "PublishedFile", [["task", "in", t_refs]], pf_query
+                )
+                for pf in task_pfs:
+                    tref = pf.get("task")
+                    if isinstance(tref, dict) and tref.get("id"):
+                        pf_by_task.setdefault(int(tref["id"]), []).append(pf)
+
+        # 3. Batch-fetch Attachments linked to these Versions or Notes on these Versions
+        att_ids_by_version: dict[int, list[int]] = {}
+        all_att_ids: set[int] = set()
+
+        for v in versions:
+            vid = int(v["id"])
+            for att in v.get("attachments") or []:
+                if isinstance(att, dict) and att.get("id"):
+                    aid = int(att["id"])
+                    att_ids_by_version.setdefault(vid, []).append(aid)
+                    all_att_ids.add(aid)
+
+        if note_fields and "note_links" in note_fields and ver_refs:
+            n_query = [f for f in ("id", "attachments", "note_links") if f in note_fields]
+            if "attachments" in n_query:
+                notes = self._sg_find_all(
+                    sg, "Note", [["note_links", "in", ver_refs]], n_query
+                )
+                ver_id_set = {int(v["id"]) for v in versions}
+                for note in notes:
+                    linked_vids = [
+                        int(lk["id"])
+                        for lk in (note.get("note_links") or [])
+                        if isinstance(lk, dict)
+                        and lk.get("type") == "Version"
+                        and lk.get("id") in ver_id_set
+                    ]
+                    for att in note.get("attachments") or []:
+                        if isinstance(att, dict) and att.get("id"):
+                            aid = int(att["id"])
+                            all_att_ids.add(aid)
+                            for vid in linked_vids:
+                                att_ids_by_version.setdefault(vid, []).append(aid)
+
+        attachments_by_id: dict[int, dict[str, Any]] = {}
+        if att_fields:
+            att_query = [
+                f
+                for f in ("id", "filename", "this_file", "file_size", "attachment_links")
+                if f in att_fields
+            ]
+            if "id" not in att_query:
+                att_query.insert(0, "id")
+            if all_att_ids:
+                for a in self._sg_find_all(
+                    sg, "Attachment", [["id", "in", sorted(all_att_ids)]], att_query
+                ):
+                    attachments_by_id[int(a["id"])] = a
+            if "attachment_links" in att_fields and ver_refs:
+                ver_id_set = {int(v["id"]) for v in versions}
+                for a in self._sg_find_all(
+                    sg, "Attachment", [["attachment_links", "in", ver_refs]], att_query
+                ):
+                    aid = int(a["id"])
+                    attachments_by_id[aid] = a
+                    for lk in a.get("attachment_links") or []:
+                        if (
+                            isinstance(lk, dict)
+                            and lk.get("type") == "Version"
+                            and lk.get("id") in ver_id_set
+                        ):
+                            att_ids_by_version.setdefault(int(lk["id"]), []).append(aid)
+
+        # 4. Assemble normalized _resolved_files on each Version row
+        pf_total = 0
+        att_total = 0
+        for v in versions:
+            vid = int(v["id"])
+            ent = v.get("entity")
+            if isinstance(ent, dict) and ent.get("type") == "Asset" and ent.get("id"):
+                asset_rec = assets_by_id.get(int(ent["id"]))
+                if asset_rec:
+                    v["_asset_category"] = str(asset_rec.get("sg_asset_type") or "")
+                    v["_asset_code"] = str(asset_rec.get("code") or ent.get("name") or "")
+
+            tref = v.get("sg_task")
+            tid = int(tref["id"]) if isinstance(tref, dict) and tref.get("id") else None
+            if tid and tid in tasks_by_id:
+                v["_task_name"] = str(
+                    tasks_by_id[tid].get("content") or (tref.get("name") if isinstance(tref, dict) else "") or ""
+                )
+            elif isinstance(tref, dict):
+                v["_task_name"] = str(tref.get("name") or "")
+
+            resolved: list[dict[str, Any]] = []
+
+            # PublishedFiles for this version (or latest version_number on task if no direct version link)
+            linked_pfs = list(pf_by_version.get(vid, []))
+            if not linked_pfs and tid and tid in pf_by_task:
+                task_pfs = pf_by_task[tid]
+                max_vnum = max((pf.get("version_number") or 0 for pf in task_pfs), default=0)
+                if max_vnum > 0:
+                    linked_pfs = [
+                        pf for pf in task_pfs if (pf.get("version_number") or 0) == max_vnum
+                    ]
+                else:
+                    linked_pfs = task_pfs[-5:]
+
+            for pf in linked_pfs:
+                path_info = pf.get("path") if isinstance(pf.get("path"), dict) else {}
+                url = str(path_info.get("url") or "").strip() or None
+                local_path = (
+                    str(
+                        path_info.get("local_path_windows")
+                        or path_info.get("local_path")
+                        or pf.get("path_cache")
+                        or ""
+                    ).strip()
+                    or None
+                )
+                fname = (
+                    str(path_info.get("name") or "").strip()
+                    or (Path(local_path).name if local_path else "")
+                    or str(pf.get("code") or pf.get("name") or "").strip()
+                )
+                if not fname:
+                    continue
+                pf_total += 1
+                resolved.append(
+                    {
+                        "source_id": f"pf:{pf['id']}",
+                        "filename": fname,
+                        "download_url": url,
+                        "local_path": local_path,
+                        "published_file_id": int(pf["id"]),
+                        "size_bytes": None,
+                        "origin": "PublishedFile",
+                    }
+                )
+
+            # Attachments for this version (and its Notes)
+            seen_aids: set[int] = set()
+            for aid in att_ids_by_version.get(vid, []):
+                if aid in seen_aids:
+                    continue
+                seen_aids.add(aid)
+                att = attachments_by_id.get(aid)
+                if not att:
+                    continue
+                tf = att.get("this_file") if isinstance(att.get("this_file"), dict) else {}
+                fname = str(att.get("filename") or tf.get("name") or "").strip()
+                if not fname:
+                    continue
+                att_total += 1
+                resolved.append(
+                    {
+                        "source_id": f"att:{aid}",
+                        "filename": fname,
+                        "download_url": str(tf.get("url") or "").strip() or None,
+                        "local_path": str(
+                            tf.get("local_path_windows") or tf.get("local_path") or ""
+                        ).strip()
+                        or None,
+                        "attachment_id": aid,
+                        "size_bytes": att.get("file_size"),
+                        "origin": "Attachment",
+                    }
+                )
+
+            # Direct Version geometry path or uploaded movie (movie will be safely excluded by filter)
+            geo = str(v.get("sg_path_to_geometry") or "").strip()
+            if geo:
+                resolved.append(
+                    {
+                        "source_id": f"ver:{vid}:geometry",
+                        "filename": Path(geo).name,
+                        "download_url": None,
+                        "local_path": geo,
+                        "size_bytes": None,
+                        "origin": "Version.sg_path_to_geometry",
+                    }
+                )
+            movie = v.get("sg_uploaded_movie")
+            if isinstance(movie, dict) and (movie.get("name") or movie.get("url")):
+                resolved.append(
+                    {
+                        "source_id": f"ver:{vid}:movie",
+                        "filename": str(movie.get("name") or f"version_{vid}.mp4"),
+                        "download_url": str(movie.get("url") or "").strip() or None,
+                        "local_path": None,
+                        "size_bytes": None,
+                        "origin": "Version.sg_uploaded_movie",
+                    }
+                )
+
+            v["_resolved_files"] = resolved
+
+        self.last_scan_diagnostics.append(
+            f"Linked files discovered: {pf_total} PublishedFile(s), {att_total} Attachment(s)"
+        )
+        return versions
 
     def download_attachment_to(
         self, source: SourceFile, dest: Path, progress=None, cancel_check=None
@@ -597,9 +1077,11 @@ class LiveFlowClient(FlowClient):
             host = urlparse(self.settings.site_url).hostname
             if host:
                 hosts.append(host)
-                # Common ShotGrid CDN patterns — still configurable
+                # Standard Flow / ShotGrid media & attachment storage hosts
                 hosts.append("shotgunstudio.com")
                 hosts.append("autodesk.com")
+                hosts.append("amazonaws.com")
+                hosts.append("cloudfront.net")
 
         return http_fetch_to_path(
             url,

@@ -33,10 +33,10 @@ class QueueMapping:
     primary_entity: str = "Version"
     # Status codes that mean "awaiting this reviewer's review"
     pending_statuses: list[str] = field(default_factory=lambda: ["rev", "pending_review"])
-    # Field on the entity linking to the reviewer HumanUser id
-    reviewer_field: str = "sg_reviewer"
-    # Optional due-date field (date or datetime); empty means use linked task due date
-    due_date_field: str = "sg_review_date"
+    # Field on the entity linking to the reviewer HumanUser id (Task.task_reviewers for Create)
+    reviewer_field: str = "task_reviewers"
+    # Optional due-date / timestamp field (created_at matches Flow Create submission date)
+    due_date_field: str = "created_at"
     # Whether the authoritative queue includes overdue pending items by default
     include_overdue_default: bool = False
     # Playlist filter name when primary_entity is Playlist
