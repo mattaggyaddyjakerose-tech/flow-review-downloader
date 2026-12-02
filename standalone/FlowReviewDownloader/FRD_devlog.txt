@@ -1,6 +1,9 @@
 ================================================================================
 FLOW REVIEW DOWNLOADER (FRD) - TELEGRAPHIC DEVLOG
 ================================================================================
+TOTAL COMPUTE: not exposed to the agent (no token/compute meter available).
+  Run wall-clock: Dec 01 2026 10:30 AM CST -> Dec 02 2026 08:45 AM CST (~22.2 h)
+  as of Dec 02 2026 8:45 AM CST. Commits: 25 on main (incl. v15 + devlog).
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format: Chronological telegraphic summary of goals, bugs found, root causes,
         revisions, and fixes. Kept up to date inside each standalone release ZIP.
