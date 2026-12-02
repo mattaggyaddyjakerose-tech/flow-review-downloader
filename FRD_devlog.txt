@@ -6,7 +6,7 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, ~22 h, still active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Commits on main: 23 (through v15 + devlog updates).
+  Commits on main: 25 (through v15 + devlog updates).
   Releases: v11 through v15 (v15 = App 1.0.6). Compute/token totals are not exposed here.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format: Chronological telegraphic summary of goals, bugs found, root causes,
