@@ -1,3 +1,16 @@
+"""Unit tests for Autodesk ID browser auth, App Session Launcher, CDP WebSocket, and JWT helpers.
+
+Purpose:
+    Verifies URL normalization, `/auth/renew?product=toolkit` construction,
+    App Session Launcher approval/404/host-validation/cancel flows, unverified
+    JWT claim decoding, Flow cookie extraction, loopback RFC 6455 CDP WebSocket
+    round-tripping, and missing-token `FlowSessionExpiredError` behavior.
+
+Connections:
+    - Tests `flow_review_downloader.autodesk_auth`, `flow_review_downloader.flow_client`,
+      and `flow_review_downloader.settings`.
+"""
+
 from __future__ import annotations
 
 import base64
@@ -32,36 +45,45 @@ from flow_review_downloader.flow_client import FlowSessionExpiredError, LiveFlow
 from flow_review_downloader.settings import AppSettings, session_token_secret_name
 
 
+# Minimal stub mimicking requests.Response for offline HTTP auth tests.
 class _FakeResp:
+    # Store HTTP status code and JSON payload (or exception to simulate malformed JSON).
     def __init__(self, status_code: int, payload: Any = None) -> None:
         self.status_code = status_code
         self._payload = payload
 
+    # Return the canned JSON payload or re-raise the configured exception.
     def json(self) -> Any:
         if isinstance(self._payload, Exception):
             raise self._payload
         return self._payload
 
 
+# Minimal stub mimicking requests.Session with scripted POST/PUT/DELETE responses.
 class _FakeSession:
+    # Seed ordered queues of POST and PUT responses and record every call made.
     def __init__(self, post_resps=None, put_resps=None) -> None:
         self._posts = list(post_resps or [])
         self._puts = list(put_resps or [])
         self.calls: list[tuple[str, str, Any]] = []
 
+    # Record a POST call and return the next queued response.
     def post(self, url, **kwargs):
         self.calls.append(("POST", url, kwargs))
         return self._posts.pop(0)
 
+    # Record a PUT call and return the next queued response.
     def put(self, url, **kwargs):
         self.calls.append(("PUT", url, kwargs))
         return self._puts.pop(0)
 
+    # Record a DELETE call (used when cancelling pending App Session requests).
     def delete(self, url, **kwargs):
         self.calls.append(("DELETE", url, kwargs))
         return _FakeResp(200, {})
 
 
+# Verify normalize_site_url strips paths/queries/fragments, adds https://, and rejects empty or non-HTTP schemes.
 def test_normalize_site_url():
     assert normalize_site_url("studio.shotgrid.autodesk.com/") == "https://studio.shotgrid.autodesk.com"
     assert normalize_site_url("https://studio.shotgrid.autodesk.com///") == "https://studio.shotgrid.autodesk.com"
@@ -79,6 +101,7 @@ def test_normalize_site_url():
         normalize_site_url("ftp://studio.shotgrid.autodesk.com")
 
 
+# Verify build_renew_url strips any path and appends `/auth/renew?product=toolkit`.
 def test_build_renew_url_includes_toolkit_product_and_strips_path():
     assert (
         build_renew_url("https://studio.shotgrid.autodesk.com/projects")
@@ -86,6 +109,7 @@ def test_build_renew_url_includes_toolkit_product_and_strips_path():
     )
 
 
+# Verify App Session Launcher builds a full approval URL when the server omits `url` or returns a relative path.
 def test_app_session_launcher_constructs_url_when_omitted_or_relative():
     site = "https://studio.shotgrid.autodesk.com"
     sess_omitted = _FakeSession(
@@ -111,6 +135,7 @@ def test_app_session_launcher_constructs_url_when_omitted_or_relative():
     assert pending_rel.approve_url == f"{site}/app_session_request/req-rel?sticky_id=req-rel"
 
 
+# Verify start + poll App Session Launcher returns the approved session token and user login.
 def test_app_session_launcher_happy_path():
     site = "https://studio.shotgrid.autodesk.com"
     sess = _FakeSession(
@@ -144,11 +169,13 @@ def test_app_session_launcher_happy_path():
     assert res.method_used == "app_session_launcher"
 
 
+# Verify HTTP 404 from App Session Launcher returns None so sign_in_with_autodesk_id falls back to CDP.
 def test_app_session_launcher_404_returns_none_for_fallback():
     sess = _FakeSession(post_resps=[_FakeResp(404, {"message": "Not Found"})])
     assert start_app_session_request("https://studio.shotgrid.autodesk.com", session=sess) is None
 
 
+# Verify an approval URL pointing to an untrusted third-party host raises AutodeskAuthError.
 def test_app_session_launcher_rejects_untrusted_approve_host():
     sess = _FakeSession(
         post_resps=[
@@ -165,6 +192,7 @@ def test_app_session_launcher_rejects_untrusted_approve_host():
         start_app_session_request("https://studio.shotgrid.autodesk.com", session=sess)
 
 
+# Verify HTTP 404 during polling surfaces a clear denied/timed-out AutodeskAuthError.
 def test_app_session_launcher_denied_or_expired_404():
     pending = AppSessionPending(
         site_url="https://studio.shotgrid.autodesk.com",
@@ -176,6 +204,7 @@ def test_app_session_launcher_denied_or_expired_404():
         poll_app_session_request(pending, poll_interval=0.01, session=sess)
 
 
+# Verify setting cancel_event aborts polling with AutodeskAuthCancelled and sends DELETE cleanup.
 def test_app_session_launcher_cancel():
     pending = AppSessionPending(
         site_url="https://studio.shotgrid.autodesk.com",
@@ -190,12 +219,14 @@ def test_app_session_launcher_cancel():
     assert any(method == "DELETE" for method, _, _ in sess.calls)
 
 
+# Helper creating an unsigned base64url JWT string for offline claim-decoding unit tests.
 def _make_fake_jwt(claims: dict[str, Any]) -> str:
     hdr = base64.urlsafe_b64encode(json.dumps({"alg": "HS256"}).encode()).decode().rstrip("=")
     body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     return f"{hdr}.{body}.sig"
 
 
+# Verify unverified JWT payload decoding and REST token exchange extract the authenticated HumanUser ID.
 def test_jwt_decode_and_resolve_user_id():
     jwt = _make_fake_jwt(
         {"user": {"type": "HumanUser", "id": 253}, "auth_type": "session_token"}
@@ -211,6 +242,7 @@ def test_jwt_decode_and_resolve_user_id():
     assert uid == 253
 
 
+# Verify resolve_session_reviewer looks up the HumanUser record when given a login hint.
 def test_resolve_session_reviewer_by_hint_login():
     class FakeSG:
         def find_one(self, entity, filters, fields):
@@ -226,6 +258,7 @@ def test_resolve_session_reviewer_by_hint_login():
     assert rev.login == "mrose"
 
 
+# Verify _extract_session_cookie prefers an exact Flow hostname match over parent-domain cookies.
 def test_extract_session_cookie():
     cookies = [
         {"name": "other", "value": "ignore", "domain": "studio.shotgrid.autodesk.com"},
@@ -236,6 +269,7 @@ def test_extract_session_cookie():
     assert _extract_session_cookie(cookies, "studio.shotgrid.autodesk.com") == "exact_tok"
 
 
+# Verify _extract_flow_cookies decodes _session_id, URL-encoded login, and csrf_token_u<id> user ID.
 def test_extract_flow_cookies_reads_session_login_and_csrf_uid():
     cookies = [
         {"name": "_session_id", "value": "tok_flow_1", "domain": "studio.shotgrid.autodesk.com"},
@@ -252,6 +286,7 @@ def test_extract_flow_cookies_reads_session_login_and_csrf_uid():
     assert uid == 253
 
 
+# Verify verify_session_token returns (True, uid) on HTTP 200 and (False, None) on HTTP 400.
 def test_verify_session_token_rest_ok_and_invalid():
     jwt = _make_fake_jwt(
         {"user": {"type": "HumanUser", "id": 301}, "auth_type": "session_token"}
@@ -269,6 +304,7 @@ def test_verify_session_token_rest_ok_and_invalid():
     assert uid2 is None
 
 
+# Verify resolve_session_reviewer queries HumanUser directly by numeric ID when hint_user_id is supplied.
 def test_resolve_session_reviewer_by_hint_user_id():
     class FakeSG:
         def find_one(self, entity, filters, fields):
@@ -284,6 +320,7 @@ def test_resolve_session_reviewer_by_hint_user_id():
     assert rev.name == "Matt Rose"
 
 
+# Verify our pure-stdlib RFC 6455 CDP WebSocket client handles masked requests and 16-bit extended server frames.
 def test_cdp_call_loopback_websocket_roundtrip():
     """Verify pure-stdlib RFC 6455 WebSocket handshake + extended-length response frame."""
     response_payload = {
@@ -358,6 +395,7 @@ def test_cdp_call_loopback_websocket_roundtrip():
         server.close()
 
 
+# Verify LiveFlowClient raises FlowSessionExpiredError when session auth has no token stored in keyring.
 def test_live_client_missing_session_token_raises_session_expired(monkeypatch):
     monkeypatch.setattr("flow_review_downloader.flow_client.load_secret", lambda _k: None)
     settings = AppSettings(

@@ -1,3 +1,18 @@
+"""Unit and local-HTTP integration tests for LiveFlowClient scanning, Range ZIP/size probing, auth downloads, and Preview sorting.
+
+Purpose:
+    Tests Flow Create My Reviews scanning (`Task.task_reviewers` + pending
+    `Version` + linked `PublishedFile` / `Attachment` / `Note`), HTTP Range
+    auto-inspection of remote ZIP archives, direct file size probing, Flow-host
+    `_session_id` cookie-authenticated downloads, HTML/local-path guards,
+    version age & column sorting, and per-file download progress callbacks.
+
+Connections:
+    - Tests `flow_client.py`, `review_query.py`, `archive_service.py`,
+      `download_manager.py`, `models.py`, and `ui.py` (`_fmt_age_days`,
+      `sort_preview_rows`).
+"""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -10,9 +25,11 @@ from flow_review_downloader.review_query import ReviewQueryService
 from flow_review_downloader.settings import AppSettings, QueueMapping
 
 
+# In-memory Shotgun API stub replicating Flow Production Tracking Task/Version/Asset/PublishedFile/Note/Attachment schemas.
 class _FakeLiveSG:
     """In-memory mock of shotgun_api3.Shotgun mimicking a Flow Production Tracking site."""
 
+    # Seed realistic schemas and multi-day pending review records (Project Valor / Ritual & AKM weapons).
     def __init__(self) -> None:
         self.schemas: dict[str, dict[str, Any]] = {
             "Task": {
@@ -200,12 +217,15 @@ class _FakeLiveSG:
             },
         ]
 
+    # Return field metadata for a single mocked Flow entity type.
     def schema_field_read(self, entity_type: str):
         return self.schemas.get(entity_type, {})
 
+    # Return the mocked entity catalog keys.
     def schema_entity_read(self):
         return {k: {} for k in self.schemas}
 
+    # Emulate Shotgun.find() filtering across Task, Version, Asset, PublishedFile, Note, and Attachment entities.
     def find(self, entity: str, filters: Any, fields: list[str], order=None, limit=200, page=1):
         if page > 1:
             return []
@@ -262,6 +282,7 @@ class _FakeLiveSG:
         return []
 
 
+# Construct a LiveFlowClient backed by _FakeLiveSG with configurable overdue and legacy-field settings.
 def _make_client_with_fake_sg(include_overdue: bool, legacy_queue_fields: bool = False):
     queue = (
         QueueMapping(
@@ -286,6 +307,7 @@ def _make_client_with_fake_sg(include_overdue: bool, legacy_queue_fields: bool =
     return client, settings
 
 
+# Verify today-only Flow Create scan adapts legacy queue fields, filters .mp4, and reports older pending reviews.
 def test_live_create_scan_today_only_adapts_legacy_fields(tmp_path: Path):
     client, settings = _make_client_with_fake_sg(
         include_overdue=False, legacy_queue_fields=True
@@ -307,6 +329,7 @@ def test_live_create_scan_today_only_adapts_legacy_fields(tmp_path: Path):
     assert any("2 older pending review" in d for d in res.diagnostics)
 
 
+# Verify enabling include_overdue discovers earlier pending reviews and logs fileless versions in exclusions.
 def test_live_create_scan_include_overdue_finds_all_three(tmp_path: Path):
     client, settings = _make_client_with_fake_sg(include_overdue=True)
     svc = ReviewQueryService(client, settings)
@@ -326,6 +349,7 @@ def test_live_create_scan_include_overdue_finds_all_three(tmp_path: Path):
     assert any("akm_junkyard_v001" in e.filename for e in res.exclusions)
 
 
+# Build an in-memory ZIP archive > 512 KiB containing both eligible (.mb/.spp) and excluded (.png/.fbx) entries.
 def _build_test_zip_bytes(payload_kb: int = 700) -> bytes:
     """Create a ZIP > 512 KiB containing .mb, .spp, .fbx, and .png members."""
     import io
@@ -340,6 +364,7 @@ def _build_test_zip_bytes(payload_kb: int = 700) -> bytes:
     return buf.getvalue()
 
 
+# Verify remote HTTP Range ZIP inspection reads only < 128 KiB metadata and promotes eligible members for download.
 def test_remote_zip_range_auto_inspect_and_download(tmp_path: Path):
     """Auto-inspects remote ZIP central directory via HTTP Range without downloading payload."""
     import threading
@@ -429,6 +454,7 @@ def test_remote_zip_range_auto_inspect_and_download(tmp_path: Path):
         server.server_close()
 
 
+# Verify servers that ignore Range requests on large ZIPs fall back cleanly to Unresolved ZIP rather than downloading.
 def test_remote_zip_falls_back_when_server_ignores_range(tmp_path: Path):
     """When server returns 200 OK for a large ZIP, fallback cleanly to Unresolved ZIP."""
     import threading
@@ -472,3 +498,310 @@ def test_remote_zip_falls_back_when_server_ignores_range(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# Verify probe_remote_file_size reads total size from 206 Content-Range, 200 Content-Length, and rejects HTML pages.
+def test_probe_remote_file_size_and_direct_size_population(tmp_path: Path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from flow_review_downloader.archive_service import probe_remote_file_size
+
+    payload_a = b"A" * 24576
+    payload_b = b"B" * 12345
+
+    class SizeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/range.mb":
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 0-0/{len(payload_a)}")
+                self.send_header("Content-Length", "1")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(payload_a[:1])
+                return
+            if self.path == "/full.mb":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload_b)))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(payload_b[:1])
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "128")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<html><body>Sign in</body></html>")
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SizeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert (
+            probe_remote_file_size(
+                f"http://127.0.0.1:{port}/range.mb", approved_hosts=["127.0.0.1"]
+            )
+            == len(payload_a)
+        )
+        assert (
+            probe_remote_file_size(
+                f"http://127.0.0.1:{port}/full.mb", approved_hosts=["127.0.0.1"]
+            )
+            == len(payload_b)
+        )
+        assert (
+            probe_remote_file_size(
+                f"http://127.0.0.1:{port}/login.html", approved_hosts=["127.0.0.1"]
+            )
+            is None
+        )
+
+        # Verify ReviewQueryService populates missing size_bytes on a Direct PublishedFile via probe_remote_file_size
+        client, settings = _make_client_with_fake_sg(include_overdue=False)
+        settings.approved_download_hosts = ["127.0.0.1"]
+        client._sg.published_files[0]["path"]["url"] = f"http://127.0.0.1:{port}/range.mb"
+        res = ReviewQueryService(client, settings).run(
+            ProjectInfo(id=122, name="Project Valor"),
+            ReviewerInfo(id=77, name="Matt Goldman"),
+            date(2026, 12, 1),
+            tmp_path / "out",
+        )
+        direct_mb = next(f for f in res.files if f.filename == "ritual_weapons_v003.mb")
+        assert direct_mb.size_bytes == len(payload_a)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# Verify LiveFlowClient attaches the ShotGrid _session_id cookie on Flow-host attachment URLs, rejects HTML login pages, and flags inaccessible file:// paths.
+def test_live_client_cookie_authenticated_download_and_guards(tmp_path: Path):
+    import http.cookiejar
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import pytest
+    from flow_review_downloader.models import AssetRef, SourceFile, VersionRef
+
+    file_bytes = b"MAYA_BINARY_PAYLOAD_" + (b"Z" * 2048)
+    seen_cookies: list[str] = []
+
+    class AuthAttachmentHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            cookie = self.headers.get("Cookie", "")
+            seen_cookies.append(cookie)
+            if self.path == "/file_serve/attachment/9001":
+                if "_session_id=tok_live_cookie" not in cookie:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>Please sign in</body></html>")
+                    return
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/s3/m60.mb")
+                self.end_headers()
+                return
+            if self.path == "/s3/m60.mb":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(file_bytes)))
+                self.end_headers()
+                self.wfile.write(file_bytes)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html>Login required</html>")
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AuthAttachmentHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = AppSettings(
+            demo_mode=False,
+            site_url=f"http://127.0.0.1:{port}",
+            auth_method="session",
+            approved_download_hosts=["127.0.0.1"],
+        )
+        client = LiveFlowClient(settings)
+
+        # Build a Shotgun-like auth cookie handler scoped to 127.0.0.1
+        cj = http.cookiejar.CookieJar()
+        ck = http.cookiejar.Cookie(
+            version=0,
+            name="_session_id",
+            value="tok_live_cookie",
+            port=None,
+            port_specified=False,
+            domain="127.0.0.1",
+            domain_specified=True,
+            domain_initial_dot=False,
+            path="/",
+            path_specified=True,
+            secure=False,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={},
+            rfc2109=False,
+        )
+        cj.set_cookie(ck)
+        cookie_handler = urllib.request.HTTPCookieProcessor(cj)
+
+        class _CookieSG(_FakeLiveSG):
+            def get_auth_cookie_handler(self):
+                return cookie_handler
+
+            def _build_opener(self, handler):
+                return urllib.request.build_opener(handler)
+
+        client._sg = _CookieSG()
+
+        src_ok = SourceFile(
+            source_id="pf:9001",
+            asset=AssetRef(502, "M60", "M60", "Weapons"),
+            version=VersionRef(2002, "v002", "v002"),
+            filename="M60_Ritual_Blockout_01.mb",
+            kind=SourceKind.DIRECT,
+            download_url=f"http://127.0.0.1:{port}/file_serve/attachment/9001",
+        )
+        dest = tmp_path / "M60_Ritual_Blockout_01.mb"
+        out = client.download_attachment_to(src_ok, dest)
+        assert out.read_bytes() == file_bytes
+        assert any("_session_id=tok_live_cookie" in c for c in seen_cookies)
+
+        # HTML response must fail immediately with a clear error rather than saving HTML as a .mb file
+        src_html = SourceFile(
+            source_id="pf:9002",
+            asset=AssetRef(502, "M60", "M60", "Weapons"),
+            version=VersionRef(2002, "v002", "v002"),
+            filename="BadLogin.mb",
+            kind=SourceKind.DIRECT,
+            download_url=f"http://127.0.0.1:{port}/bad_html",
+        )
+        with pytest.raises((OSError, RuntimeError), match="HTML page"):
+            client.download_attachment_to(src_html, tmp_path / "BadLogin.mb")
+
+        # Local-only file:// PublishedFile path must raise a clear studio-storage error
+        src_local = SourceFile(
+            source_id="pf:9003",
+            asset=AssetRef(502, "M60", "M60", "Weapons"),
+            version=VersionRef(2002, "v002", "v002"),
+            filename="StudioOnly.mb",
+            kind=SourceKind.DIRECT,
+            download_url="file:///Z:/studio_missing/StudioOnly.mb",
+        )
+        with pytest.raises(Exception, match="not accessible"):
+            client.download_attachment_to(src_local, tmp_path / "StudioOnly.mb")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# Verify VersionRef.age_days(), _fmt_age_days(), and sort_preview_rows() sort deterministically with unknowns last.
+def test_version_age_and_preview_sorting():
+    from flow_review_downloader.models import AssetRef, SourceFile, VersionRef
+    from flow_review_downloader.ui import _fmt_age_days, sort_preview_rows
+
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    r_old = SourceFile(
+        source_id="s1",
+        asset=AssetRef(1, "B_Rifle", "B_Rifle", "Weapons"),
+        version=VersionRef(1, "v1", "v1", created_at_utc="2026-12-01T12:00:00Z"),
+        filename="b_rifle.mb",
+        kind=SourceKind.DIRECT,
+        size_bytes=5000,
+    )
+    r_new = SourceFile(
+        source_id="s2",
+        asset=AssetRef(2, "A_Jeep", "A_Jeep", "Vehicles"),
+        version=VersionRef(2, "v2", "v2", created_at_utc="2026-12-09T12:00:00Z"),
+        filename="a_jeep.mb",
+        kind=SourceKind.DIRECT,
+        size_bytes=1000,
+    )
+    r_unk = SourceFile(
+        source_id="s3",
+        asset=AssetRef(3, "C_Crate", "C_Crate", "Items"),
+        version=VersionRef(3, "v3", "v3", created_at_utc=None),
+        filename="c_crate.spp",
+        kind=SourceKind.DIRECT,
+        size_bytes=None,
+    )
+
+    assert round(r_old.version.age_days(now) or 0, 1) == 9.0
+    assert _fmt_age_days(r_old.version.age_days(now)) == "9d"
+    assert _fmt_age_days(r_new.version.age_days(now)) == "1d"
+    assert _fmt_age_days(r_unk.version.age_days(now)) == "—"
+
+    # Age descending: oldest first, unknown last
+    by_age_desc = sort_preview_rows([r_new, r_unk, r_old], "age", ascending=False, now_utc=now)
+    assert [f.source_id for f in by_age_desc] == ["s1", "s2", "s3"]
+    # Age ascending: newest first, unknown still last
+    by_age_asc = sort_preview_rows([r_old, r_unk, r_new], "age", ascending=True, now_utc=now)
+    assert [f.source_id for f in by_age_asc] == ["s2", "s1", "s3"]
+    # Size descending: largest first, unknown last
+    by_size_desc = sort_preview_rows([r_new, r_unk, r_old], "size", ascending=False)
+    assert [f.source_id for f in by_size_desc] == ["s1", "s2", "s3"]
+    # Asset ascending: alphabetical
+    by_asset = sort_preview_rows([r_old, r_unk, r_new], "asset", ascending=True)
+    assert [f.source_id for f in by_asset] == ["s2", "s1", "s3"]
+    # Category ascending: Items, Vehicles, Weapons
+    by_cat = sort_preview_rows([r_old, r_new, r_unk], "category", ascending=True)
+    assert [f.source_id for f in by_cat] == ["s3", "s2", "s1"]
+
+
+# Verify DownloadManager emits clean per-file COMPLETE and FAILED callbacks (without retrying non-transient 403/HTML errors).
+def test_download_manager_emits_per_file_progress_and_stops_on_non_transient(tmp_path: Path):
+    from flow_review_downloader.download_manager import DownloadManager
+    from flow_review_downloader.models import AssetRef, SourceFile, TransferStatus, VersionRef
+
+    settings = AppSettings(demo_mode=False, output_root=str(tmp_path / "out"), transfer_concurrency=1)
+    mgr = DownloadManager(settings, app_data_dir=tmp_path / "appdata")
+    proj = ProjectInfo(id=1, name="Valor")
+    ok_src = SourceFile(
+        source_id="d:1",
+        asset=AssetRef(1, "M60", "M60", "Weapons"),
+        version=VersionRef(1, "v1", "v1"),
+        filename="ok.mb",
+        kind=SourceKind.DIRECT,
+        size_bytes=5,
+    )
+    bad_src = SourceFile(
+        source_id="d:2",
+        asset=AssetRef(2, "AKM", "AKM", "Weapons"),
+        version=VersionRef(2, "v1", "v1"),
+        filename="bad.mb",
+        kind=SourceKind.DIRECT,
+    )
+    plan = mgr.build_plan(proj, "01Dec2026", tmp_path / "out" / "Review_01Dec2026", [ok_src, bad_src])
+
+    attempts = {"bad.mb": 0}
+    events: list[tuple[str, TransferStatus]] = []
+
+    def fake_fetch(src: SourceFile, dest: Path, cb):
+        if src.filename == "bad.mb":
+            attempts["bad.mb"] += 1
+            raise RuntimeError("Server returned an HTML page instead of bad.mb (session expired).")
+        dest.write_bytes(b"HELLO")
+        if cb:
+            cb(src.filename, TransferStatus.DOWNLOADING, 5, 5, "Downloading")
+        return dest
+
+    summary = mgr.execute(
+        plan,
+        fetch_bytes=fake_fetch,
+        progress=lambda name, st, _d, _t, _m: events.append((name, st)),
+    )
+    assert summary.success_count == 1
+    assert summary.failed_count == 1
+    assert attempts["bad.mb"] == 1  # Non-transient HTML error did not waste retries
+    assert ("ok.mb", TransferStatus.COMPLETE) in events
+    assert ("bad.mb", TransferStatus.FAILED) in events

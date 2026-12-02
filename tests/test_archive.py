@@ -1,3 +1,16 @@
+"""Unit tests for local ZIP inspection, traversal blocking, and selective extraction.
+
+Purpose:
+    Verifies that `archive_service.py` and `filters.py` only surface eligible
+    `.mb`/`.spp` members, reject path-traversal entries, extract strictly the
+    selected members without leaving `.zip` files in the review folder, and
+    abort if a ZIP member's identity changes between preview and extraction.
+
+Connections:
+    - Tests `flow_review_downloader.archive_service` and
+      `flow_review_downloader.filters.zip_member_safe_name`.
+"""
+
 import zipfile
 from pathlib import Path
 
@@ -12,6 +25,7 @@ from flow_review_downloader.archive_service import (
 from flow_review_downloader.filters import zip_member_safe_name
 
 
+# Verify a mixed ZIP archive yields only .mb and .spp members when filtered for eligible payloads.
 def test_mixed_zip_only_eligible_members(tmp_path: Path):
     zpath = tmp_path / "mixed.zip"
     with zipfile.ZipFile(zpath, "w") as zf:
@@ -26,12 +40,14 @@ def test_mixed_zip_only_eligible_members(tmp_path: Path):
     assert names == ["model.mb", "tex.spp"]
 
 
+# Verify parent-traversal and absolute paths inside ZIP archives are rejected while normal nested paths pass.
 def test_rejects_traversal_member_name():
     assert zip_member_safe_name("../escape.mb") is None
     assert zip_member_safe_name("/abs/path.mb") is None
     assert zip_member_safe_name("ok/nested.mb") == "nested.mb"
 
 
+# Verify selective extraction writes only the checked member into the review folder and leaves no .zip behind.
 def test_selective_extract_and_no_leftover_zip(tmp_path: Path):
     zpath = tmp_path / "pkg.zip"
     with zipfile.ZipFile(zpath, "w") as zf:
@@ -55,6 +71,7 @@ def test_selective_extract_and_no_leftover_zip(tmp_path: Path):
     assert not list(dest.glob("*.zip"))
 
 
+# Verify extraction raises ArchiveError if a ZIP member's name at the given index no longer matches preview.
 def test_member_identity_mismatch_rejected(tmp_path: Path):
     zpath = tmp_path / "pkg.zip"
     with zipfile.ZipFile(zpath, "w") as zf:

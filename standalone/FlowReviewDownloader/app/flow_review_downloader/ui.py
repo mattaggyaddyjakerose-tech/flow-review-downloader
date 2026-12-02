@@ -1,4 +1,29 @@
-"""Main window, setup, preview, and progress UI (Tkinter/ttk)."""
+"""Tkinter/ttk desktop user interface for Flow Review Downloader.
+
+Purpose:
+    Implements the complete graphical workflow:
+    - Main launcher window (`AppController`): project/reviewer pickers, review
+      date and destination folder controls, Autodesk ID sign-in status,
+      read-only schema diagnostics, and "Start Daily Review".
+    - Modal dialogs (`ProjectPicker`, `ReviewerPicker`, `AutodeskSignInDialog`,
+      `SettingsDialog`, `ScanProgress`).
+    - Sortable, filterable Preview table (`PreviewWindow`): displays Asset, Age
+      (days), Category, Task/Version, Filename, Size, Source, and Retrieve
+      checkboxes; supports column sorting with arrows, category filtering,
+      manual ZIP inspection, refresh, and exclusions/diagnostics view.
+    - Scrollable per-file Download window (`_TransferRowWidget`,
+      `DownloadProgressWindow`): shows one clean row + progress bar per file
+      (plus any parent archive) inside a vertical-scrollbar canvas.
+
+Connections:
+    - Launched by `main.py` via `run_app()`.
+    - Uses `settings.py` for config/secrets, `autodesk_auth.py` for browser
+      sign-in, `flow_client.py` for Flow RPCs and Flow Create launch,
+      `review_query.py` for read-only scans, `archive_service.py` for manual
+      ZIP inspection, and `download_manager.py` for staged downloads.
+    - Pure sorting/formatting helpers (`_fmt_size`, `_fmt_age_days`,
+      `sort_preview_rows`) are unit-tested in `tests/test_live_flow_scan.py`.
+"""
 
 from __future__ import annotations
 
@@ -37,6 +62,8 @@ from .flow_client import (
     launch_flow_create,
 )
 from .models import (
+    DownloadPlan,
+    DownloadSummary,
     PreviewResult,
     ProjectInfo,
     ReviewerInfo,
@@ -60,14 +87,17 @@ from .settings import (
 
 log = logging.getLogger(__name__)
 
-
+# Stable Windows Application User Model ID so the taskbar groups and icons this app separately from pythonw.exe.
 APP_USER_MODEL_ID = "Autodesk.FlowReviewDownloader.1.0"
 
 
+# Locate the bundled application icon (`assets/Review_Downloader.ico`) relative to the package root.
 def icon_path() -> Path:
     return Path(__file__).resolve().parent.parent / "assets" / "Review_Downloader.ico"
 
 
+# Register our explicit AppUserModelID on Windows before creating Tk windows so the taskbar shows our custom icon.
+# References: run_app(), create_shortcut.ps1, standalone/FlowReviewDownloader/Install.ps1.
 def configure_windows_app_identity() -> None:
     """So the taskbar uses this app's identity/icon instead of pythonw.exe."""
     if os.name != "nt":
@@ -80,6 +110,8 @@ def configure_windows_app_identity() -> None:
         log.warning("Could not set AppUserModelID: %s", exc)
 
 
+# Apply the bundled .ico file to a Tk root or Toplevel window without crashing if the platform rejects iconbitmap.
+# References: icon_path(), AppController, PreviewWindow, DownloadProgressWindow.
 def apply_window_icon(window: tk.Misc) -> None:
     path = icon_path()
     if not path.is_file():
@@ -95,7 +127,10 @@ def apply_window_icon(window: tk.Misc) -> None:
             log.warning("Could not apply window icon from %s", abs_path)
 
 
+# Main application controller owning root Tk state, active FlowClient, settings, and window lifecycle.
+# References: settings.load_settings(), flow_client.create_client(), review_query.ReviewQueryService.
 class AppController:
+    # Initialize persisted settings, Flow client, main window widgets, and deferred startup check.
     def __init__(self, root: tk.Tk, app_data_dir: Optional[Path] = None) -> None:
         self.root = root
         self.app_data_dir = app_data_dir
@@ -118,6 +153,7 @@ class AppController:
 
     # --- main window ----------------------------------------------------------
 
+    # Construct the main launcher layout: project/reviewer selectors, date/destination, and action buttons.
     def _build_main(self) -> None:
         pad = {"padx": 8, "pady": 4}
         top = ttk.Frame(self.root)
@@ -186,6 +222,7 @@ class AppController:
 
         ttk.Label(self.root, textvariable=self.status_var).pack(fill=tk.X, padx=8, pady=4)
 
+    # Update the top-right Demo/Live connection badge and show/hide the quick Autodesk ID Sign-In button.
     def _refresh_mode_badge(self, session_needs_signin: bool = False) -> None:
         if self.settings.demo_mode:
             self.demo_var.set("DEMO MODE (sample data)")
@@ -220,6 +257,7 @@ class AppController:
         else:
             self.sign_in_btn.pack_forget()
 
+    # Run initial non-blocking connection check, restore saved project/reviewer, and prompt for destination root.
     def _startup(self) -> None:
         self._refresh_mode_badge()
 
@@ -282,6 +320,7 @@ class AppController:
 
         self._refresh_dest_preview()
 
+    # Open AutodeskSignInDialog, save the captured session and matched reviewer, and reconnect the Flow client.
     def _sign_in_autodesk(self) -> bool:
         """Summon Autodesk ID browser sign-in for the configured Flow site."""
         site = (self.settings.site_url or "").strip()
@@ -361,6 +400,7 @@ class AppController:
         )
         return True
 
+    # Format and display the active reviewer's name and login in the main window.
     def _set_reviewer_label(self, reviewer: Optional[ReviewerInfo]) -> None:
         if not reviewer:
             self.reviewer_var.set("(no reviewer)")
@@ -370,15 +410,18 @@ class AppController:
             label = f"{label} ({reviewer.login})"
         self.reviewer_var.set(label)
 
+    # Reset the Review Date entry to today's DDMonYYYY label and refresh the destination folder preview.
     def _set_today(self) -> None:
         self.date_var.set(format_review_date(date.today()))
         self._refresh_dest_preview()
 
+    # Parse the user-entered DDMonYYYY date label into a Python date (raises ValueError on invalid format).
     def _parse_date(self) -> date:
         from .paths import parse_review_date_label
 
         return parse_review_date_label(self.date_var.get().strip())
 
+    # Compute and show the full destination path (`<output_root>/<DDMonYYYY>`) for the current review date.
     def _refresh_dest_preview(self) -> None:
         root = self.settings.output_root
         if not root:
@@ -391,6 +434,7 @@ class AppController:
         except Exception:
             self.dest_var.set(root)
 
+    # Open a directory chooser to set or update the parent output root where dated review folders are created.
     def _browse_destination(self, required: bool = False) -> None:
         if self._busy_download:
             messagebox.showinfo(APP_NAME, "Cannot change destination while a download is in progress.")
@@ -409,6 +453,7 @@ class AppController:
         self._refresh_dest_preview()
         self.status_var.set("Destination root updated")
 
+    # Fetch accessible Flow projects and open ProjectPicker; handle expired sessions by offering Autodesk ID sign-in.
     def _on_project(self) -> None:
         if self._busy_download:
             messagebox.showinfo(APP_NAME, "Cannot switch project while a download is in progress.")
@@ -474,6 +519,7 @@ class AppController:
             self.preview = None
             self.status_var.set("Project updated - previous preview invalidated")
 
+    # Fetch active Flow HumanUsers and open ReviewerPicker; persist the chosen reviewer and invalidate stale preview.
     def _on_reviewer(self) -> None:
         if self._busy_download:
             messagebox.showinfo(APP_NAME, "Cannot switch reviewer while a download is in progress.")
@@ -531,6 +577,7 @@ class AppController:
         self.preview = None
         self.status_var.set("Reviewer updated - previous preview invalidated")
 
+    # Open SettingsDialog, clear cross-mode IDs if Live/Demo toggled, save settings, and verify the new connection.
     def _open_settings(self, first_run: bool = False) -> None:
         was_demo = self.settings.demo_mode
         dlg = SettingsDialog(
@@ -640,6 +687,7 @@ class AppController:
                         "Now click 'Project…' and 'Reviewer…' to select your Flow project and user.",
                     )
 
+    # Run read-only ShotGrid schema and auth diagnostics and display the summary in a popup dialog.
     def _run_diagnostics(self) -> None:
         try:
             diag = self.client.discover_schema()
@@ -658,6 +706,7 @@ class AppController:
         ]
         messagebox.showinfo("Diagnostics (read-only)", "\n".join(lines))
 
+    # Validate selections and launch ReviewQueryService on a background thread with a cancellable ScanProgress modal.
     def _on_start(self) -> None:
         if not self.project:
             messagebox.showwarning(APP_NAME, "Select a project first.")
@@ -721,6 +770,7 @@ class AppController:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # Close ScanProgress on the UI thread, update main status, and open PreviewWindow with the discovered files.
     def _scan_done(self, result: PreviewResult, progress: "ScanProgress") -> None:
         try:
             progress.destroy()
@@ -735,6 +785,7 @@ class AppController:
         )
         PreviewWindow(self, result)
 
+    # Close ScanProgress on scan error, prompting for Autodesk ID re-auth when the Flow session expired.
     def _scan_failed(self, exc: Exception, progress: "ScanProgress") -> None:
         try:
             progress.destroy()
@@ -754,7 +805,10 @@ class AppController:
         messagebox.showerror(APP_NAME, f"Scan failed:\n{exc}")
 
 
+# Modal searchable picker for choosing (or clearing) the active Flow Project.
+# References: AppController._on_project(), flow_client.FlowClient.list_projects().
 class ProjectPicker(tk.Toplevel):
+    # Build filter box, project list, and Select / Clear / Cancel controls.
     def __init__(
         self,
         master,
@@ -801,6 +855,7 @@ class ProjectPicker(tk.Toplevel):
         self._repopulate()
         ent.focus_set()
 
+    # Filter the project list by substring match on name, id, or code and keep the current selection visible.
     def _repopulate(self) -> None:
         q = self.filter_var.get().strip().lower()
         self.listbox.delete(0, tk.END)
@@ -817,6 +872,7 @@ class ProjectPicker(tk.Toplevel):
         if self._visible and not self.listbox.curselection():
             self.listbox.selection_set(0)
 
+    # Confirm the highlighted project and close ProjectPicker.
     def _ok(self) -> None:
         sel = self.listbox.curselection()
         if not sel:
@@ -825,12 +881,16 @@ class ProjectPicker(tk.Toplevel):
         self.selected = self._visible[sel[0]]
         self.destroy()
 
+    # Clear the saved project selection so the user can choose fresh later.
     def _clear(self) -> None:
         self.cleared = True
         self.destroy()
 
 
+# Modal searchable picker for choosing the active Flow HumanUser reviewer.
+# References: AppController._on_reviewer(), flow_client.FlowClient.list_reviewers().
 class ReviewerPicker(tk.Toplevel):
+    # Build filter box, active user list, and Select / Cancel controls.
     def __init__(
         self,
         master,
@@ -875,6 +935,7 @@ class ReviewerPicker(tk.Toplevel):
         self._repopulate()
         ent.focus_set()
 
+    # Filter the active HumanUser list by name, login, or email substring.
     def _repopulate(self) -> None:
         q = self.filter_var.get().strip().lower()
         self.listbox.delete(0, tk.END)
@@ -891,6 +952,7 @@ class ReviewerPicker(tk.Toplevel):
         if self._visible and not self.listbox.curselection():
             self.listbox.selection_set(0)
 
+    # Confirm the highlighted reviewer and close ReviewerPicker.
     def _ok(self) -> None:
         sel = self.listbox.curselection()
         if not sel:
@@ -900,9 +962,12 @@ class ReviewerPicker(tk.Toplevel):
         self.destroy()
 
 
+# Modal dialog driving interactive Autodesk ID browser sign-in on a background thread.
+# References: autodesk_auth.sign_in_with_autodesk_id(), settings.store_secret().
 class AutodeskSignInDialog(tk.Toplevel):
     """Modal dialog that summons Autodesk ID browser login and captures a Flow session."""
 
+    # Set up status text, indeterminate progress bar, reopen-browser button, and launch auth worker.
     def __init__(
         self,
         master,
@@ -960,6 +1025,7 @@ class AutodeskSignInDialog(tk.Toplevel):
 
         threading.Thread(target=self._worker, daemon=True).start()
 
+    # Schedule a UI callback onto the Tk main thread only while the dialog is still open.
     def _safe_after(self, fn: Callable[[], None]) -> None:
         if self._closed:
             return
@@ -968,6 +1034,7 @@ class AutodeskSignInDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    # Re-open the Autodesk ID sign-in URL in the default browser if the user closed the first tab.
     def _reopen_browser(self) -> None:
         if self._approve_url:
             try:
@@ -975,6 +1042,7 @@ class AutodeskSignInDialog(tk.Toplevel):
             except Exception as exc:
                 messagebox.showerror(APP_NAME, f"Could not open browser:\n{exc}", parent=self)
 
+    # Signal the background auth thread to cancel and close AutodeskSignInDialog.
     def _on_cancel(self) -> None:
         self._cancel.set()
         self._closed = True
@@ -984,6 +1052,7 @@ class AutodeskSignInDialog(tk.Toplevel):
             pass
         self.destroy()
 
+    # Background worker: run sign_in_with_autodesk_id(), verify the session via LiveFlowClient, and persist the token.
     def _worker(self) -> None:
         def on_status(msg: str) -> None:
             self._safe_after(lambda: self.status_var.set(msg))
@@ -1033,6 +1102,7 @@ class AutodeskSignInDialog(tk.Toplevel):
             err_text = str(exc)
             self._safe_after(lambda: self._finish_error(err_text))
 
+    # Store the verified AutodeskAuthResult + matched ReviewerInfo and close the dialog cleanly.
     def _finish_ok(
         self, result: AutodeskAuthResult, matched: Optional[ReviewerInfo]
     ) -> None:
@@ -1047,6 +1117,7 @@ class AutodeskSignInDialog(tk.Toplevel):
             pass
         self.destroy()
 
+    # Close AutodeskSignInDialog quietly when the user cancels browser sign-in.
     def _finish_cancelled(self) -> None:
         if self._closed:
             return
@@ -1057,6 +1128,7 @@ class AutodeskSignInDialog(tk.Toplevel):
             pass
         self.destroy()
 
+    # Display a readable sign-in error popup and close AutodeskSignInDialog.
     def _finish_error(self, err_text: str) -> None:
         if self._closed:
             return
@@ -1069,7 +1141,10 @@ class AutodeskSignInDialog(tk.Toplevel):
         self.destroy()
 
 
+# Modal Settings dialog configuring Live/Demo mode, Flow URL, Autodesk ID or Script auth, and queue rules.
+# References: settings.AppSettings, AutodeskSignInDialog, flow_client.LiveFlowClient.test_connection().
 class SettingsDialog(tk.Toplevel):
+    # Construct all settings controls from a cloned copy of AppSettings so Cancel leaves state untouched.
     def __init__(
         self,
         master,
@@ -1263,6 +1338,7 @@ class SettingsDialog(tk.Toplevel):
 
         self._sync_auth_ui()
 
+    # Update the Autodesk ID sign-in status label and enable/disable Sign In and Sign Out buttons.
     def _refresh_session_status(self) -> None:
         demo = bool(self.demo_var.get())
         site = self.site_var.get().strip()
@@ -1295,6 +1371,7 @@ class SettingsDialog(tk.Toplevel):
             self.signin_btn.configure(text="Sign in with Autodesk ID…", state=tk.NORMAL)
             self.signout_btn.configure(state=tk.DISABLED)
 
+    # Toggle between Autodesk ID and Script API Key sub-panels and disable live inputs when Demo mode is checked.
     def _sync_auth_ui(self) -> None:
         demo = bool(self.demo_var.get())
         method = (self.auth_var.get() or "session").strip().lower()
@@ -1318,6 +1395,7 @@ class SettingsDialog(tk.Toplevel):
         self.test_btn.configure(state=live_state)
         self._refresh_session_status()
 
+    # Validate the Flow URL and launch AutodeskSignInDialog directly from Settings.
     def _on_sign_in_autodesk(self) -> None:
         raw_site = self.site_var.get().strip()
         try:
@@ -1362,6 +1440,7 @@ class SettingsDialog(tk.Toplevel):
             parent=self,
         )
 
+    # Remove the stored session token and isolated auth browser profile so another Autodesk account can sign in.
     def _on_sign_out_autodesk(self) -> None:
         site = self.site_var.get().strip()
         if site:
@@ -1379,6 +1458,7 @@ class SettingsDialog(tk.Toplevel):
             pass
         self._refresh_session_status()
 
+    # Assemble a candidate AppSettings snapshot (plus unsaved script key if entered) from the form controls.
     def _build_candidate_settings(self) -> tuple[AppSettings, str]:
         from dataclasses import replace
 
@@ -1413,6 +1493,7 @@ class SettingsDialog(tk.Toplevel):
         secret = self.script_key_var.get().strip() if s.auth_method == "script" else ""
         return s, secret
 
+    # Test live Flow authentication and read-only project/user queries before the user commits Settings.
     def _test_connection(self) -> None:
         candidate, secret = self._build_candidate_settings()
         if candidate.demo_mode:
@@ -1439,11 +1520,13 @@ class SettingsDialog(tk.Toplevel):
         else:
             messagebox.showerror("Flow Connection Test — Failed", msg, parent=self)
 
+    # Browse for the parent output root directory from inside SettingsDialog.
     def _browse_out(self) -> None:
         path = filedialog.askdirectory(title="Review output root")
         if path:
             self.out_var.set(path)
 
+    # Validate all required Settings fields, save any entered Script API key to the OS keyring, and return AppSettings.
     def _save(self) -> None:
         s, secret = self._build_candidate_settings()
 
@@ -1475,7 +1558,10 @@ class SettingsDialog(tk.Toplevel):
         self.destroy()
 
 
+# Lightweight modal progress dialog displayed while ReviewQueryService performs a read-only scan.
+# References: AppController._on_start(), review_query.ReviewQueryService.run().
 class ScanProgress(tk.Toplevel):
+    # Display read-only scan status with indeterminate progress bar and Cancel button.
     def __init__(self, master, cancel_cb: Callable[[], None]) -> None:
         super().__init__(master)
         self.title("Scanning…")
@@ -1492,7 +1578,10 @@ class ScanProgress(tk.Toplevel):
         ttk.Button(self, text="Cancel", command=cancel_cb).pack(pady=8)
 
 
+# Sortable, filterable Preview table showing eligible .mb/.spp files before any download begins.
+# References: review_query.PreviewResult, sort_preview_rows(), download_manager.DownloadManager.
 class PreviewWindow(tk.Toplevel):
+    # Build category filters, sortable Treeview (Asset, Age, Category, Task/Ver, File, Size, Source, Retrieve), and actions.
     def __init__(self, controller: AppController, result: PreviewResult) -> None:
         super().__init__(controller.root)
         self.controller = controller
@@ -1544,12 +1633,16 @@ class PreviewWindow(tk.Toplevel):
             variable=self.preview_overdue_var,
             command=self._on_toggle_overdue,
         ).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Label(
+            tools, text="Click any column header to sort", foreground="#666"
+        ).pack(side=tk.RIGHT)
         self._refreshing = False
 
-        cols = ("asset", "category", "taskver", "filename", "source", "size", "retrieve")
+        cols = ("asset", "age", "category", "taskver", "filename", "source", "size", "retrieve")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="browse")
-        headings = {
+        self._headings = {
             "asset": "Asset",
+            "age": "Age",
             "category": "Category",
             "taskver": "Task / Version",
             "filename": "Filename",
@@ -1558,17 +1651,25 @@ class PreviewWindow(tk.Toplevel):
             "retrieve": "Retrieve",
         }
         widths = {
-            "asset": 150,
+            "asset": 165,
+            "age": 68,
             "category": 95,
-            "taskver": 180,
-            "filename": 230,
-            "source": 180,
+            "taskver": 185,
+            "filename": 220,
+            "source": 185,
             "size": 85,
-            "retrieve": 70,
+            "retrieve": 72,
+        }
+        anchors = {
+            "age": tk.CENTER,
+            "size": tk.E,
+            "retrieve": tk.CENTER,
         }
         for c in cols:
-            self.tree.heading(c, text=headings[c], command=lambda col=c: self._sort(col))
-            self.tree.column(c, width=widths[c], anchor=tk.W)
+            self.tree.heading(
+                c, text=self._headings[c], command=lambda col=c: self._sort(col)
+            )
+            self.tree.column(c, width=widths[c], anchor=anchors.get(c, tk.W))
         self.tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         self.tree.bind("<Button-1>", self._on_click)
         self.tree.bind("<space>", self._toggle_focused)
@@ -1598,11 +1699,13 @@ class PreviewWindow(tk.Toplevel):
         self.dl_btn = ttk.Button(bottom, text="Download selected", command=self._download)
         self.dl_btn.pack(side=tk.RIGHT, padx=4)
 
-        self._sort_col = "asset"
-        self._sort_asc = True
+        self._sort_col = "age"
+        self._sort_asc = False
+        self._apply_sort()
         self._rebuild_extras()
         self._rebuild_tree()
 
+    # Rebuild the dynamic unresolved-ZIP banner and empty/older-review scan summary panels.
     def _rebuild_extras(self) -> None:
         for child in self._extras_frame.winfo_children():
             child.destroy()
@@ -1670,10 +1773,12 @@ class PreviewWindow(tk.Toplevel):
             text=f"Exclusions & Diagnostics ({len(self.result.exclusions)})"
         )
 
+    # Enable "Include earlier pending reviews" from the scan summary banner and immediately re-scan.
     def _enable_overdue_and_refresh(self) -> None:
         self.preview_overdue_var.set(True)
         self._on_toggle_overdue()
 
+    # Sync the overdue toggle back to AppSettings + main window and trigger a read-only refresh.
     def _on_toggle_overdue(self) -> None:
         val = bool(self.preview_overdue_var.get())
         self.controller.settings.include_overdue = val
@@ -1681,6 +1786,7 @@ class PreviewWindow(tk.Toplevel):
         save_settings(self.controller.settings, self.controller.app_data_dir)
         self._refresh()
 
+    # Filter `_rows` by the live search query across filename, asset, category, version, and task.
     def _visible(self) -> list[SourceFile]:
         q = self.search_var.get().strip().casefold()
         rows = self._rows
@@ -1696,6 +1802,7 @@ class PreviewWindow(tk.Toplevel):
             ]
         return rows
 
+    # Repopulate the Preview Treeview rows from `_visible()` and refresh selection counts/sizes.
     def _rebuild_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         for f in self._visible():
@@ -1711,6 +1818,7 @@ class PreviewWindow(tk.Toplevel):
                 iid=f.source_id,
                 values=(
                     f.asset.code,
+                    _fmt_age_days(f.version.age_days()),
                     f.asset.category,
                     f"{f.version.task_name or '—'} / {f.version.code}",
                     f.filename,
@@ -1721,6 +1829,7 @@ class PreviewWindow(tk.Toplevel):
             )
         self._update_summary()
 
+    # Recompute selected file count + estimated total bytes and enable/disable the Download button.
     def _update_summary(self) -> None:
         selected_files = [f for f in self._rows if self.selected.get(f.source_id)]
         total = sum(f.size_bytes or 0 for f in selected_files)
@@ -1732,51 +1841,70 @@ class PreviewWindow(tk.Toplevel):
         )
         self.dl_btn.configure(state=tk.NORMAL if selected_files else tk.DISABLED)
 
+    # Toggle a row's Retrieve checkbox when the user clicks inside the Retrieve column cell.
     def _on_click(self, event) -> None:
         region = self.tree.identify("region", event.x, event.y)
         if region != "cell":
             return
         col = self.tree.identify_column(event.x)
         row = self.tree.identify_row(event.y)
-        if not row:
+        if not row or not col.startswith("#"):
             return
-        # Column #7 is Retrieve
-        if col == "#7":
+        try:
+            col_idx = int(col[1:]) - 1
+            col_name = self.tree["columns"][col_idx]
+        except (ValueError, IndexError):
+            return
+        if col_name == "retrieve":
             self.selected[row] = not self.selected.get(row, False)
             self._rebuild_tree()
 
+    # Toggle the currently focused row's Retrieve checkbox via keyboard Spacebar.
     def _toggle_focused(self, _event=None) -> None:
         row = self.tree.focus()
         if row:
             self.selected[row] = not self.selected.get(row, False)
             self._rebuild_tree()
 
+    # Check or uncheck all currently visible rows in one click ("Select all" / "Select none").
     def _set_all(self, value: bool) -> None:
         for f in self._visible():
             self.selected[f.source_id] = value
         self._rebuild_tree()
 
+    # Render active sort direction arrow (▲ / ▼) onto the active column heading.
+    def _update_sort_headings(self) -> None:
+        arrow = "▲" if self._sort_asc else "▼"
+        for col, label in self._headings.items():
+            text = f"{label} {arrow}" if col == self._sort_col else label
+            self.tree.heading(col, text=text, command=lambda c=col: self._sort(c))
+
+    # Apply `sort_preview_rows()` to `_rows` using the current sort column/direction and update headers.
+    def _apply_sort(self) -> None:
+        self._rows = sort_preview_rows(
+            self._rows,
+            self._sort_col,
+            ascending=self._sort_asc,
+            selected=self.selected,
+        )
+        self._update_sort_headings()
+
+    # Handle a column heading click: flip sort direction if same column, else pick default direction (Age/Size desc).
     def _sort(self, col: str) -> None:
         if self._sort_col == col:
             self._sort_asc = not self._sort_asc
         else:
             self._sort_col = col
-            self._sort_asc = True
-        key_map = {
-            "asset": lambda f: f.asset.code.casefold(),
-            "category": lambda f: f.asset.category.casefold(),
-            "taskver": lambda f: f"{f.version.task_name}/{f.version.code}".casefold(),
-            "filename": lambda f: f.filename.casefold(),
-            "source": lambda f: f.kind.value,
-            "size": lambda f: f.size_bytes or -1,
-            "retrieve": lambda f: self.selected.get(f.source_id, False),
-        }
-        self._rows.sort(key=key_map[col], reverse=not self._sort_asc)
+            # Default numeric priority columns (Age, Size) to descending (oldest / largest first)
+            self._sort_asc = col not in ("age", "size")
+        self._apply_sort()
         self._rebuild_tree()
 
+    # Re-filter visible Treeview rows whenever the search input changes.
     def _refilter(self) -> None:
         self._rebuild_tree()
 
+    # Let the user pick a different destination output root directly from PreviewWindow.
     def _change_folder(self) -> None:
         path = filedialog.askdirectory(title="Review destination parent (output root)")
         if not path:
@@ -1787,6 +1915,7 @@ class PreviewWindow(tk.Toplevel):
         self.result.destination = str(dest)
         self.dest_var.set(str(dest))
 
+    # Open a read-only popup listing all excluded items (with reasons) and scan diagnostic lines.
     def _show_exclusions(self) -> None:
         win = tk.Toplevel(self)
         win.title("Exclusions / unknowns")
@@ -1803,6 +1932,7 @@ class PreviewWindow(tk.Toplevel):
             txt.insert(tk.END, d + "\n")
         txt.configure(state=tk.DISABLED)
 
+    # Manually download an unresolved ZIP into staging (after user consent) to enumerate eligible .mb/.spp members.
     def _inspect_zip(self, src: SourceFile) -> None:
         if not messagebox.askyesno(
             APP_NAME,
@@ -1854,6 +1984,7 @@ class PreviewWindow(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # Merge manually inspected ZIP members into the preview table, cache the staged archive path, and re-sort.
     def _inspect_done(self, src: SourceFile, path: Path, new_files: list[SourceFile]) -> None:
         self.controller._inspected_archives[src.archive_source_id or src.source_id] = path
         self.result.unresolved_archives = [
@@ -1863,6 +1994,7 @@ class PreviewWindow(tk.Toplevel):
             self._rows.append(f)
             self.selected[f.source_id] = True
             self.result.files.append(f)
+        self._apply_sort()
         self._rebuild_extras()
         self._rebuild_tree()
         messagebox.showinfo(
@@ -1871,6 +2003,7 @@ class PreviewWindow(tk.Toplevel):
             "They are checked by default.",
         )
 
+    # Re-run ReviewQueryService on a background thread while preserving existing per-file checkbox selections.
     def _refresh(self) -> None:
         if self._refreshing:
             return
@@ -1903,6 +2036,7 @@ class PreviewWindow(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # Apply refreshed scan results to the table while carrying over prior Retrieve selections by source_id.
     def _refresh_done(self, new_result: PreviewResult, previous: dict[str, bool]) -> None:
         self._refreshing = False
         try:
@@ -1917,6 +2051,7 @@ class PreviewWindow(tk.Toplevel):
         }
         self.dest_var.set(new_result.destination)
         self.title(f"Preview — {new_result.review_date_label}")
+        self._apply_sort()
         self._rebuild_extras()
         self._rebuild_tree()
         self.controller.status_var.set(
@@ -1925,6 +2060,7 @@ class PreviewWindow(tk.Toplevel):
             f"{len(new_result.exclusions)} excluded"
         )
 
+    # Restore button state after a failed refresh and offer Autodesk ID sign-in if the session expired.
     def _refresh_failed(self, exc: Exception) -> None:
         self._refreshing = False
         try:
@@ -1943,6 +2079,7 @@ class PreviewWindow(tk.Toplevel):
                 return
         messagebox.showerror(APP_NAME, f"Refresh failed:\n{exc}")
 
+    # Confirm selected files, construct DownloadPlan, open DownloadProgressWindow, and execute transfers off-thread.
     def _download(self) -> None:
         chosen = [f for f in self._rows if self.selected.get(f.source_id)]
         if not chosen:
@@ -1964,7 +2101,7 @@ class PreviewWindow(tk.Toplevel):
             Path(self.result.destination),
             chosen,
         )
-        prog = DownloadProgressWindow(self, mgr)
+        prog = DownloadProgressWindow(self, mgr, plan)
 
         def fetch(source: SourceFile, dest: Path, progress_cb) -> Path:
             return self.controller.client.download_attachment_to(
@@ -1992,58 +2129,401 @@ class PreviewWindow(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # Clear the active-download guard so project/reviewer/destination controls become interactive again.
     def _download_finished(self) -> None:
         self.controller._busy_download = False
 
 
+# Individual file or archive row inside DownloadProgressWindow showing title, progress bar, status, and errors.
+# References: DownloadProgressWindow, models.TransferStatus, _fmt_size().
+class _TransferRowWidget:
+    """Single clean row in DownloadProgressWindow: Asset/filename + progress bar + status."""
+
+    # Build the title, live status readout, horizontal Progressbar, subtitle, and collapsible red error label.
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        title: str,
+        subtitle: str = "",
+        total_bytes: Optional[int] = None,
+        is_archive: bool = False,
+    ) -> None:
+        self.is_archive = is_archive
+        self.fraction: float = 0.0
+        self.status: TransferStatus = TransferStatus.PENDING
+        self._indeterminate = False
+
+        self.frame = ttk.Frame(parent, padding=(8, 6, 8, 6))
+        self.frame.pack(fill=tk.X, expand=True)
+
+        top = ttk.Frame(self.frame)
+        top.pack(fill=tk.X)
+        top.columnconfigure(0, weight=1)
+
+        title_lbl = ttk.Label(
+            top,
+            text=title,
+            font=("", 9, "italic" if is_archive else "bold"),
+            anchor=tk.W,
+        )
+        title_lbl.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+        self.status_var = tk.StringVar(
+            value="Queued (archive)" if is_archive else "Queued"
+        )
+        self.status_lbl = ttk.Label(
+            top,
+            textvariable=self.status_var,
+            font=("", 8),
+            foreground="#444444",
+            anchor=tk.E,
+        )
+        self.status_lbl.grid(row=0, column=1, sticky="e")
+
+        if subtitle:
+            ttk.Label(
+                self.frame,
+                text=subtitle,
+                font=("", 8),
+                foreground="#555555",
+                anchor=tk.W,
+            ).pack(fill=tk.X, pady=(1, 2))
+
+        self.pb = ttk.Progressbar(self.frame, mode="determinate", maximum=100)
+        self.pb.pack(fill=tk.X, pady=(3, 0))
+
+        self.error_var = tk.StringVar(value="")
+        self.error_lbl = ttk.Label(
+            self.frame,
+            textvariable=self.error_var,
+            font=("", 8),
+            foreground="#b42318",
+            wraplength=560,
+            justify=tk.LEFT,
+            anchor=tk.W,
+        )
+        self._error_packed = False
+
+        ttk.Separator(parent, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=6)
+
+        if total_bytes and total_bytes > 0:
+            self._known_total: Optional[int] = total_bytes
+        else:
+            self._known_total = None
+
+    # Stop animated indeterminate mode before switching the row's Progressbar back to a determinate percentage.
+    def _stop_indeterminate(self) -> None:
+        if self._indeterminate:
+            try:
+                self.pb.stop()
+            except tk.TclError:
+                pass
+            self._indeterminate = False
+            self.pb.configure(mode="determinate", maximum=100)
+
+    # Update this row's progress bar, byte/percent status label, color, and inline error message from a transfer event.
+    def update_progress(
+        self, status: TransferStatus, done: int, total: Optional[int], msg: str
+    ) -> None:
+        self.status = status
+        eff_total = total if (total is not None and total > 0) else self._known_total
+        if eff_total and eff_total > 0:
+            self._known_total = eff_total
+
+        if status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT):
+            self._stop_indeterminate()
+            self.fraction = 1.0
+            self.pb["value"] = 100
+            size_txt = _fmt_size(done if done > 0 else self._known_total)
+            if status == TransferStatus.ALREADY_PRESENT:
+                label = "Already present" if size_txt == "—" else f"Already present ({size_txt})"
+            else:
+                label = "Complete" if size_txt == "—" else f"Complete ({size_txt})"
+            self.status_var.set(label)
+            self.status_lbl.configure(foreground="#146c43")
+            if self._error_packed:
+                self.error_lbl.pack_forget()
+                self._error_packed = False
+            return
+
+        if status == TransferStatus.FAILED:
+            self._stop_indeterminate()
+            self.status_var.set("Failed")
+            self.status_lbl.configure(foreground="#b42318")
+            detail = (msg or "Download failed").strip()
+            self.error_var.set(detail)
+            if not self._error_packed:
+                self.error_lbl.pack(fill=tk.X, pady=(3, 0))
+                self._error_packed = True
+            return
+
+        if status == TransferStatus.CANCELLED:
+            self._stop_indeterminate()
+            self.status_var.set("Cancelled")
+            self.status_lbl.configure(foreground="#8a6d3b")
+            return
+
+        # Active state (DOWNLOADING / EXTRACTING / VERIFYING)
+        self.status_lbl.configure(foreground="#1d4ed8")
+        if eff_total and eff_total > 0 and done >= 0:
+            self._stop_indeterminate()
+            frac = max(0.0, min(1.0, done / eff_total))
+            self.fraction = frac
+            pct = int(round(frac * 100))
+            self.pb["value"] = pct
+            verb = status.value
+            self.status_var.set(f"{verb}  {_fmt_size(done)} / {_fmt_size(eff_total)} ({pct}%)")
+        else:
+            if not self._indeterminate:
+                self.pb.configure(mode="indeterminate")
+                try:
+                    self.pb.start(14)
+                except tk.TclError:
+                    pass
+                self._indeterminate = True
+            verb = msg or status.value
+            if done > 0:
+                self.status_var.set(f"{verb}  ({_fmt_size(done)})")
+            else:
+                self.status_var.set(verb)
+
+
+# Modal download window with overall progress bar, vertical-scrollbar canvas, and one row per file/archive.
+# References: PreviewWindow._download(), download_manager.DownloadManager, _TransferRowWidget.
 class DownloadProgressWindow(tk.Toplevel):
-    def __init__(self, master, mgr: DownloadManager) -> None:
+    """Per-file progress window with individual progress bars and a vertical scrollbar."""
+
+    # Construct top overall header, scrollable Canvas+Scrollbar container, per-file rows, and Cancel button.
+    def __init__(
+        self, master, mgr: DownloadManager, plan: Optional[DownloadPlan] = None
+    ) -> None:
         super().__init__(master)
         self.mgr = mgr
+        self.plan = plan
         self.title("Downloading…")
         apply_window_icon(self)
-        self.geometry("520x280")
+        self.geometry("680x440")
+        self.minsize(520, 280)
         self.transient(master)
         self.grab_set()
 
-        self.current_var = tk.StringVar(value="Starting…")
-        self.status_var = tk.StringVar(value=TransferStatus.PENDING.value)
-        ttk.Label(self, textvariable=self.current_var, wraplength=480).pack(anchor=tk.W, padx=10, pady=8)
-        ttk.Label(self, textvariable=self.status_var).pack(anchor=tk.W, padx=10)
-        self.pb = ttk.Progressbar(self, mode="determinate", maximum=100)
-        self.pb.pack(fill=tk.X, padx=10, pady=8)
-        self.log = tk.Text(self, height=8, wrap=tk.WORD)
-        self.log.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-        ttk.Button(self, text="Cancel", command=self.mgr.request_cancel).pack(pady=6)
-        self._summary = None
-        self._btn_frame = ttk.Frame(self)
-        self._btn_frame.pack(fill=tk.X, padx=10, pady=4)
+        self._summary: Optional[DownloadSummary] = None
+        self._file_rows: list[_TransferRowWidget] = []
+        self._rows_by_key: dict[str, _TransferRowWidget] = {}
+        self._rows_by_source_id: dict[str, _TransferRowWidget] = {}
+        self._done_flag = False
 
+        # --- Top summary header ---
+        header = ttk.Frame(self, padding=(12, 10, 12, 6))
+        header.pack(fill=tk.X)
+        total_files = len(plan.items) if plan else 0
+        self.current_var = tk.StringVar(
+            value=f"Downloading {total_files} file(s)…" if total_files else "Starting…"
+        )
+        self.status_var = tk.StringVar(
+            value=f"0 / {total_files} complete" if total_files else TransferStatus.PENDING.value
+        )
+        ttk.Label(header, textvariable=self.current_var, font=("", 10, "bold")).pack(anchor=tk.W)
+        ttk.Label(header, textvariable=self.status_var, foreground="#444444").pack(
+            anchor=tk.W, pady=(2, 6)
+        )
+        self.pb = ttk.Progressbar(header, mode="determinate", maximum=100)
+        self.pb.pack(fill=tk.X)
+
+        # --- Scrollable per-file list ---
+        list_wrap = ttk.Frame(self, padding=(12, 4, 12, 4))
+        list_wrap.pack(fill=tk.BOTH, expand=True)
+
+        border = ttk.Frame(list_wrap, relief=tk.SUNKEN, borderwidth=1)
+        border.pack(fill=tk.BOTH, expand=True)
+
+        self._canvas = tk.Canvas(border, highlightthickness=0, borderwidth=0)
+        self._scrollbar = ttk.Scrollbar(
+            border, orient=tk.VERTICAL, command=self._canvas.yview
+        )
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+
+        self._scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self._inner = ttk.Frame(self._canvas)
+        self._canvas_window = self._canvas.create_window(
+            (0, 0), window=self._inner, anchor="nw"
+        )
+
+        self._inner.bind("<Configure>", self._on_inner_configure)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind("<MouseWheel>", self._on_mousewheel)
+        self.bind("<Button-4>", self._on_mousewheel_linux)
+        self.bind("<Button-5>", self._on_mousewheel_linux)
+
+        # Populate one clean row per archive (if any) and per planned file
+        if plan is not None:
+            for arch in plan.archives_needed.values():
+                row = _TransferRowWidget(
+                    self._inner,
+                    title=f"Archive: {arch.filename}",
+                    subtitle=f"{arch.asset.code} — downloaded temporarily to extract selected files",
+                    total_bytes=arch.size_bytes,
+                    is_archive=True,
+                )
+                self._rows_by_key[arch.filename] = row
+
+            for item in plan.items:
+                src = item.source
+                asset_label = src.asset.code or ""
+                if asset_label and not item.destination_name.lower().startswith(asset_label.lower()):
+                    title = f"{asset_label} — {item.destination_name}"
+                else:
+                    title = item.destination_name
+                sub_parts = []
+                if src.asset.category:
+                    sub_parts.append(src.asset.category)
+                if src.archive_filename:
+                    sub_parts.append(f"from {src.archive_filename}")
+                if src.size_bytes is not None:
+                    sub_parts.append(_fmt_size(src.size_bytes))
+                row = _TransferRowWidget(
+                    self._inner,
+                    title=title,
+                    subtitle="  •  ".join(sub_parts),
+                    total_bytes=src.size_bytes,
+                    is_archive=False,
+                )
+                self._file_rows.append(row)
+                self._rows_by_source_id[src.source_id] = row
+                self._rows_by_key[item.destination_name] = row
+                if src.filename not in self._rows_by_key:
+                    self._rows_by_key[src.filename] = row
+
+        # --- Bottom controls ---
+        self._btn_frame = ttk.Frame(self, padding=(12, 8, 12, 10))
+        self._btn_frame.pack(fill=tk.X)
+        self._cancel_btn = ttk.Button(
+            self._btn_frame, text="Cancel", command=self._on_cancel
+        )
+        self._cancel_btn.pack(side=tk.RIGHT)
+
+    # Keep the Canvas scrollregion synced with the inner frame's height as rows expand (e.g., error lines).
+    def _on_inner_configure(self, _event=None) -> None:
+        try:
+            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    # Stretch the inner frame to match the Canvas width and wrap long error messages cleanly on window resize.
+    def _on_canvas_configure(self, event) -> None:
+        try:
+            self._canvas.itemconfigure(self._canvas_window, width=event.width)
+            wrap = max(240, event.width - 40)
+            for row in self._rows_by_key.values():
+                row.error_lbl.configure(wraplength=wrap)
+        except tk.TclError:
+            pass
+
+    # Scroll the file list vertically in response to Windows / macOS mousewheel events.
+    def _on_mousewheel(self, event) -> None:
+        try:
+            if event.delta:
+                self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except tk.TclError:
+            pass
+
+    # Scroll the file list vertically in response to Linux X11 Button-4 / Button-5 wheel events.
+    def _on_mousewheel_linux(self, event) -> None:
+        try:
+            direction = -1 if event.num == 4 else 1
+            self._canvas.yview_scroll(direction, "units")
+        except tk.TclError:
+            pass
+
+    # Request cooperative cancellation on DownloadManager and disable repeated Cancel clicks.
+    def _on_cancel(self) -> None:
+        self.mgr.request_cancel()
+        self._cancel_btn.configure(state=tk.DISABLED)
+        self.current_var.set("Cancelling…")
+
+    # Look up an existing row by destination/archive filename or lazily create one for unexpected callbacks.
+    def _get_or_create_row(self, name: str) -> _TransferRowWidget:
+        row = self._rows_by_key.get(name)
+        if row is not None:
+            return row
+        row = _TransferRowWidget(self._inner, title=name)
+        self._rows_by_key[name] = row
+        self._file_rows.append(row)
+        return row
+
+    # Recompute the top overall progress bar and "X / Y complete" counter across all file rows.
+    def _update_overall_bar(self) -> None:
+        if not self._file_rows or self._done_flag:
+            return
+        total = len(self._file_rows)
+        done_count = sum(
+            1
+            for r in self._file_rows
+            if r.status
+            in (
+                TransferStatus.COMPLETE,
+                TransferStatus.ALREADY_PRESENT,
+                TransferStatus.FAILED,
+                TransferStatus.CANCELLED,
+            )
+        )
+        frac = sum(r.fraction for r in self._file_rows) / total
+        self.pb["value"] = min(100, int(round(frac * 100)))
+        self.status_var.set(f"{done_count} / {total} complete")
+
+    # Thread-safe progress callback marshalled onto the Tk event loop to update one row + overall progress.
     def on_progress(
         self, name: str, status: TransferStatus, done: int, total: Optional[int], msg: str
     ) -> None:
         def ui() -> None:
-            self.current_var.set(name)
-            self.status_var.set(f"{status.value} — {msg}")
-            if total and total > 0:
-                self.pb.configure(mode="determinate", maximum=100)
-                self.pb["value"] = min(100, int(100 * done / total))
-            else:
-                self.pb.configure(mode="indeterminate")
-                try:
-                    self.pb.start(12)
-                except tk.TclError:
-                    pass
-            self.log.insert(tk.END, f"{status.value}: {name} ({done}/{total or '?'}) {msg}\n")
-            self.log.see(tk.END)
+            if not self.winfo_exists():
+                return
+            row = self._get_or_create_row(name)
+            row.update_progress(status, done, total, msg)
+            self._update_overall_bar()
 
-        self.after(0, ui)
+        try:
+            self.after(0, ui)
+        except tk.TclError:
+            pass
 
-    def finished(self, summary) -> None:
+    # Reconcile every row with authoritative DownloadSummary outcomes and swap Cancel for Open Folder / Close.
+    def finished(self, summary: DownloadSummary) -> None:
+        if not self.winfo_exists():
+            return
+        self._done_flag = True
         self._summary = summary
+
+        # Reconcile every file row with its authoritative outcome
+        for outcome in summary.outcomes:
+            row = (
+                self._rows_by_source_id.get(outcome.source_id)
+                or self._rows_by_key.get(outcome.filename)
+            )
+            if row is not None:
+                row.update_progress(
+                    outcome.status,
+                    outcome.bytes_written,
+                    outcome.bytes_written if outcome.bytes_written > 0 else None,
+                    outcome.message,
+                )
+
+        # Ensure any archive rows stop spinning
+        for row in self._rows_by_key.values():
+            if row.is_archive and row.status not in (
+                TransferStatus.COMPLETE,
+                TransferStatus.FAILED,
+                TransferStatus.CANCELLED,
+            ):
+                row.update_progress(TransferStatus.COMPLETE, 0, None, "Done")
+
         self.pb.stop()
-        self.pb.configure(mode="determinate")
+        self.pb.configure(mode="determinate", maximum=100)
         self.pb["value"] = 100
+        self.title("Download Complete" if summary.failed_count == 0 else "Download Finished")
         self.current_var.set("Finished")
         self.status_var.set(
             f"Saved {summary.success_count}/{summary.selected_count}; "
@@ -2051,16 +2531,23 @@ class DownloadProgressWindow(tk.Toplevel):
         )
         for child in self._btn_frame.winfo_children():
             child.destroy()
-        ttk.Button(self._btn_frame, text="Open review folder", command=self._open).pack(
-            side=tk.LEFT
+        ttk.Button(
+            self._btn_frame, text="Open review folder", command=self._open
+        ).pack(side=tk.LEFT)
+        ttk.Button(self._btn_frame, text="Close", command=self.destroy).pack(
+            side=tk.RIGHT
         )
-        ttk.Button(self._btn_frame, text="Close", command=self.destroy).pack(side=tk.RIGHT)
 
+    # Handle an unexpected top-level download thread crash by surfacing the error and closing the modal.
     def failed(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
+        self._done_flag = True
         self.pb.stop()
-        messagebox.showerror(APP_NAME, f"Download failed:\n{exc}")
+        messagebox.showerror(APP_NAME, f"Download failed:\n{exc}", parent=self)
         self.destroy()
 
+    # Open the dated review destination directory in Windows Explorer / macOS Finder / Linux file manager.
     def _open(self) -> None:
         if not self._summary:
             return
@@ -2073,6 +2560,7 @@ class DownloadProgressWindow(tk.Toplevel):
             subprocess.Popen(["xdg-open", path])
 
 
+# Format a byte count as a compact human-readable label (B / KB / MB / GB), or an em-dash when unknown.
 def _fmt_size(n: Optional[int]) -> str:
     if n is None:
         return "—"
@@ -2085,6 +2573,78 @@ def _fmt_size(n: Optional[int]) -> str:
     return f"{n / (1024 * 1024 * 1024):.2f} GB"
 
 
+# Format a version age in fractional days as a whole-day label (`0d`, `4d`, etc.), or an em-dash when unknown.
+def _fmt_age_days(days: Optional[float]) -> str:
+    if days is None:
+        return "—"
+    whole = int(max(0.0, days))
+    return f"{whole}d"
+
+
+# Deterministically sort PreviewWindow rows by any column while keeping unknown Age/Size values at the bottom.
+# References: PreviewWindow._apply_sort(), tests/test_live_flow_scan.py.
+def sort_preview_rows(
+    rows: list[SourceFile],
+    col: str,
+    *,
+    ascending: bool = True,
+    selected: Optional[dict[str, bool]] = None,
+    now_utc: Optional[datetime] = None,
+) -> list[SourceFile]:
+    """Sort preview rows deterministically with unknown numeric values always last."""
+    sel = selected or {}
+
+    def tiebreak(f: SourceFile) -> tuple[str, str]:
+        return (f.asset.code.casefold(), f.filename.casefold())
+
+    if col == "age":
+        known = [f for f in rows if f.version.age_days(now_utc) is not None]
+        unknown = [f for f in rows if f.version.age_days(now_utc) is None]
+        known.sort(
+            key=lambda f: (
+                f.version.age_days(now_utc) or 0.0,
+                f.asset.code.casefold(),
+                f.filename.casefold(),
+            ),
+            reverse=not ascending,
+        )
+        unknown.sort(key=tiebreak)
+        return known + unknown
+
+    if col == "size":
+        known = [f for f in rows if f.size_bytes is not None]
+        unknown = [f for f in rows if f.size_bytes is None]
+        known.sort(
+            key=lambda f: (
+                f.size_bytes or 0,
+                f.asset.code.casefold(),
+                f.filename.casefold(),
+            ),
+            reverse=not ascending,
+        )
+        unknown.sort(key=tiebreak)
+        return known + unknown
+
+    key_map = {
+        "asset": lambda f: (f.asset.code.casefold(), f.filename.casefold()),
+        "category": lambda f: (f.asset.category.casefold(), f.asset.code.casefold(), f.filename.casefold()),
+        "taskver": lambda f: (
+            f"{f.version.task_name or ''}/{f.version.code}".casefold(),
+            f.filename.casefold(),
+        ),
+        "filename": lambda f: (f.filename.casefold(), f.asset.code.casefold()),
+        "source": lambda f: (
+            (f.archive_filename or f.kind.value).casefold(),
+            f.filename.casefold(),
+        ),
+        "retrieve": lambda f: (bool(sel.get(f.source_id, False)), f.asset.code.casefold()),
+    }
+    key_fn = key_map.get(col, key_map["asset"])
+    return sorted(rows, key=key_fn, reverse=not ascending)
+
+
+# Desktop GUI entry point: configure Windows AppUserModelID, theme ttk, apply icon, and launch Tk mainloop.
+# References: main.py, AppController, configure_windows_app_identity(), apply_window_icon().
 def run_app(app_data_dir: Optional[Path] = None) -> None:
     configure_windows_app_identity()
     root = tk.Tk()

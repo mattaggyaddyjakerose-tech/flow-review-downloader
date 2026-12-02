@@ -1,8 +1,27 @@
-"""Queue selection and exact version resolution for the review date."""
+"""Read-only review queue discovery, ZIP inspection, and file-size probing.
+
+Purpose:
+    Coordinates the complete Preview scan pipeline without downloading any file
+    payloads:
+    1. Converts the user's selected review date into a UTC half-open window.
+    2. Queries `FlowClient.find_review_sources()` for matching review versions.
+    3. Maps live or mock rows into `SourceFile` records and deduplicates them.
+    4. Applies `filters.filter_source_files()` (category + extension allowlist).
+    5. Auto-inspects remote/local ZIP directories via HTTP Range reads so only
+       eligible `.mb` / `.spp` members appear in the preview table.
+    6. Probes missing byte sizes in parallel for Direct files and unresolved ZIPs.
+
+Connections:
+    - Called by `ui.AppController._scan_preview()` and `ui.PreviewWindow._refresh()`.
+    - Uses `flow_client.py` (or `mock_flow_client.py`), `filters.py`,
+      `archive_service.py`, `paths.py`, `models.py`, and `settings.py`.
+    - Verified by `tests/test_review_and_download.py` and `tests/test_live_flow_scan.py`.
+"""
 
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -12,13 +31,23 @@ from .archive_service import ArchiveLimits, eligible_payload_members
 from .filters import FilterConfig, filter_source_files
 from .flow_client import FlowClient, FlowError
 from .mock_flow_client import MockFlowClient, build_mock_source_files
-from .models import ExclusionRecord, PreviewResult, ProjectInfo, ReviewerInfo, SourceFile, SourceKind
+from .models import (
+    ExclusionRecord,
+    PreviewResult,
+    ProjectInfo,
+    ReviewerInfo,
+    SourceFile,
+    SourceKind,
+    with_source_updates,
+)
 from .paths import format_review_date, resolve_review_destination
 from .settings import AppSettings
 
 log = logging.getLogger(__name__)
 
 
+# Convert a local calendar date and timezone into [midnight, next midnight) UTC ISO bounds.
+# References: ReviewQueryService.run(), flow_client.LiveFlowClient.find_review_sources().
 def local_day_bounds(
     review_day: date,
     tz_name: str = "local",
@@ -41,11 +70,15 @@ def local_day_bounds(
     )
 
 
+# High-level read-only orchestrator that turns a Flow review query into a PreviewResult.
+# References: ui.AppController._scan_preview(), ui.PreviewWindow._refresh().
 class ReviewQueryService:
+    # Bind the active FlowClient (live or mock) and AppSettings for a scan.
     def __init__(self, client: FlowClient, settings: AppSettings) -> None:
         self.client = client
         self.settings = settings
 
+    # Execute the full read-only scan: query Flow, filter, inspect ZIPs, probe sizes, build PreviewResult.
     def run(
         self,
         project: ProjectInfo,
@@ -54,6 +87,7 @@ class ReviewQueryService:
         output_root: Path,
         cancel_check=None,
     ) -> PreviewResult:
+        # Compute destination folder name (Review_<DDMonYYYY>) and UTC query bounds.
         label = format_review_date(review_day)
         dest = resolve_review_destination(output_root, review_day)
         _start, _end, start_iso, end_iso = local_day_bounds(
@@ -63,6 +97,7 @@ class ReviewQueryService:
         if cancel_check and cancel_check():
             raise FlowError("Scan cancelled")
 
+        # Query Flow (or MockFlowClient) for versions awaiting this reviewer.
         include_overdue = bool(self.settings.include_overdue)
         raw = self.client.find_review_sources(
             project.id,
@@ -75,13 +110,14 @@ class ReviewQueryService:
         if cancel_check and cancel_check():
             raise FlowError("Scan cancelled")
 
+        # Convert raw backend rows into candidate SourceFile objects.
         extra_exclusions: list[ExclusionRecord] = []
         if isinstance(self.client, MockFlowClient):
             candidates = build_mock_source_files(self.client, raw)
         else:
             candidates, extra_exclusions = self._sources_from_live_rows(raw)
 
-        # Deduplicate identical source IDs while retaining first provenance
+        # Deduplicate identical source IDs while retaining first provenance.
         seen: set[str] = set()
         deduped: list[SourceFile] = []
         for src in candidates:
@@ -90,6 +126,7 @@ class ReviewQueryService:
             seen.add(src.source_id)
             deduped.append(src)
 
+        # Apply studio category and extension allowlist rules (Weapons/Environment/Items/Vehicles + .mb/.spp).
         filter_cfg = FilterConfig(
             category_aliases=dict(self.settings.category_aliases),
             treat_props_as_items=self.settings.treat_props_as_items,
@@ -97,6 +134,7 @@ class ReviewQueryService:
         kept, exclusions = filter_source_files(deduped, filter_cfg)
         exclusions.extend(extra_exclusions)
 
+        # Auto-inspect ZIP central directories (no payload download) to expand eligible .mb/.spp members.
         files: list[SourceFile] = []
         unresolved: list[SourceFile] = []
         zip_diag_notes: list[str] = []
@@ -148,6 +186,7 @@ class ReviewQueryService:
                                 review_entity_id=src.review_entity_id,
                             )
                         )
+                    # Record a compact summary of non-.mb/.spp members skipped inside this ZIP.
                     if skipped_members:
                         ext_counts: dict[str, int] = {}
                         for sm in skipped_members:
@@ -195,6 +234,11 @@ class ReviewQueryService:
             else:
                 files.append(src)
 
+        # Probe missing sizes for direct files and unresolved ZIPs in parallel via 1-byte Range GET.
+        files = self._fill_missing_sizes(files, cancel_check=cancel_check)
+        unresolved = self._fill_missing_sizes(unresolved, cancel_check=cancel_check)
+
+        # Assemble human-readable diagnostic lines shown in the Preview Diagnostics panel.
         diagnostics = [
             f"Queue rows returned: {len(raw)}",
             f"Candidate files before filter: {len(deduped)}",
@@ -222,6 +266,44 @@ class ReviewQueryService:
             diagnostics=diagnostics,
         )
 
+    # Probe missing size_bytes in parallel using client.probe_file_size() without downloading payloads.
+    # References: flow_client.LiveFlowClient.probe_file_size(), archive_service.probe_remote_file_size().
+    def _fill_missing_sizes(
+        self, items: list[SourceFile], *, cancel_check=None
+    ) -> list[SourceFile]:
+        """Populate missing size_bytes via read-only size probes (parallel, best-effort)."""
+        missing_idx = [
+            i for i, src in enumerate(items) if src.size_bytes is None or src.size_bytes <= 0
+        ]
+        if not missing_idx:
+            return items
+
+        updated = list(items)
+
+        # Probe a single SourceFile index safely, ignoring transient probe errors.
+        def _probe_one(idx: int) -> tuple[int, Optional[int]]:
+            if cancel_check and cancel_check():
+                return idx, None
+            try:
+                return idx, self.client.probe_file_size(items[idx])
+            except Exception:
+                return idx, None
+
+        workers = min(6, len(missing_idx))
+        if workers <= 1:
+            for idx in missing_idx:
+                _, size = _probe_one(idx)
+                if size is not None and size > 0:
+                    updated[idx] = with_source_updates(updated[idx], size_bytes=size)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, size in pool.map(_probe_one, missing_idx):
+                    if size is not None and size > 0:
+                        updated[idx] = with_source_updates(updated[idx], size_bytes=size)
+        return updated
+
+    # Convert enriched Flow Version rows from LiveFlowClient into SourceFile candidates + exclusions.
+    # References: flow_client.LiveFlowClient._enrich_versions_with_files().
     def _sources_from_live_rows(
         self, rows: list[dict]
     ) -> tuple[list[SourceFile], list[ExclusionRecord]]:
@@ -255,17 +337,28 @@ class ReviewQueryService:
             if not task_name and isinstance(row.get("sg_task"), dict):
                 task_name = str(row["sg_task"].get("name") or "").strip() or None
 
+            # Preserve UTC submission/creation timestamp for the Preview Age column.
+            created_utc = row.get("_review_timestamp_utc")
+            if not created_utc:
+                raw_dt = row.get("created_at") or row.get("updated_at")
+                if isinstance(raw_dt, datetime):
+                    dt_val = raw_dt if raw_dt.tzinfo else raw_dt.replace(tzinfo=timezone.utc)
+                    created_utc = dt_val.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                elif isinstance(raw_dt, str) and raw_dt.strip():
+                    created_utc = raw_dt.strip()
+
             version = VersionRef(
                 id=int(row.get("id") or 0),
                 code=str(row.get("code") or f"id{row.get('id')}"),
                 name=str(row.get("name") or ""),
                 task_name=task_name,
                 status=row.get("sg_status_list"),
+                created_at_utc=created_utc,
             )
 
+            # Record an exclusion if a Version in Flow has no linked PublishedFile or Attachment.
             resolved = row.get("_resolved_files") or []
             if not resolved:
-                # Backward-compatible passthrough if caller supplied SourceFile list directly
                 raw_atts = row.get("attachments") or []
                 for att in raw_atts:
                     if isinstance(att, SourceFile):
@@ -284,6 +377,7 @@ class ReviewQueryService:
                     )
                 continue
 
+            # Emit one SourceFile per resolved attachment or PublishedFile dictionary.
             for entry in resolved:
                 if isinstance(entry, SourceFile):
                     out.append(entry)

@@ -1,3 +1,16 @@
+"""Integration-style unit tests for settings persistence, demo review scans, downloads, and LiveFlowClient guards.
+
+Purpose:
+    Exercises end-to-end workflows using `MockFlowClient` and `DownloadManager`:
+    remembering/clearing saved projects, category/extension/date/overdue filtering,
+    partial selection downloads, skipping unchecked ZIPs, rerun idempotency,
+    and verifying Live mode never silently falls back to MockFlowClient.
+
+Connections:
+    - Tests `settings.py`, `mock_flow_client.py`, `review_query.py`,
+      `download_manager.py`, and `flow_client.py`.
+"""
+
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -9,6 +22,7 @@ from flow_review_downloader.review_query import ReviewQueryService
 from flow_review_downloader.settings import AppSettings, save_settings, load_settings
 
 
+# Verify saved project_id and project_name persist across load_settings() and can be cleanly cleared.
 def test_settings_remember_project(tmp_path: Path):
     s = AppSettings(demo_mode=True, project_id=1001, project_name="Demo Game", output_root=str(tmp_path))
     save_settings(s, tmp_path)
@@ -21,6 +35,7 @@ def test_settings_remember_project(tmp_path: Path):
     assert load_settings(tmp_path).project_id is None
 
 
+# Verify today's demo scan enforces category allowlist, .mb/.spp extensions, status filtering, and unresolved ZIPs.
 def test_today_queue_categories_extensions_and_exclusions(tmp_path: Path):
     settings = AppSettings(demo_mode=True, output_root=str(tmp_path / "out"), include_overdue=False)
     client = MockFlowClient(settings, fixture_root=tmp_path / "fixtures")
@@ -59,6 +74,7 @@ def test_today_queue_categories_extensions_and_exclusions(tmp_path: Path):
     assert not any(f.version.code == "v099" for f in result.files)
 
 
+# Verify overdue reviews are omitted by default and included when `include_overdue=True`.
 def test_overdue_optional(tmp_path: Path):
     settings = AppSettings(demo_mode=True, output_root=str(tmp_path), include_overdue=False)
     client = MockFlowClient(settings, fixture_root=tmp_path / "fx")
@@ -74,6 +90,7 @@ def test_overdue_optional(tmp_path: Path):
     assert any(f.version.code == "v002" for f in result2.files)
 
 
+# Verify scanning a project with no assigned reviews returns an empty file list.
 def test_wrong_project_or_reviewer_empty(tmp_path: Path):
     settings = AppSettings(demo_mode=True, output_root=str(tmp_path))
     client = MockFlowClient(settings, fixture_root=tmp_path / "fx")
@@ -84,6 +101,7 @@ def test_wrong_project_or_reviewer_empty(tmp_path: Path):
     assert result.files == []
 
 
+# Verify selecting tomorrow's review date includes versions scheduled for tomorrow and labels DDMonYYYY accurately.
 def test_future_date_boundary(tmp_path: Path):
     settings = AppSettings(demo_mode=True, output_root=str(tmp_path))
     client = MockFlowClient(settings, fixture_root=tmp_path / "fx")
@@ -95,6 +113,7 @@ def test_future_date_boundary(tmp_path: Path):
     assert format_review_date(tomorrow) == result.review_date_label
 
 
+# Verify partial selection writes only chosen direct + ZIP-member payloads, omits ZIPs/PNGs, and skips on rerun.
 def test_partial_selection_download_and_zip_extract(tmp_path: Path):
     settings = AppSettings(
         demo_mode=True,
@@ -135,6 +154,7 @@ def test_partial_selection_download_and_zip_extract(tmp_path: Path):
     assert any(o.status == TransferStatus.ALREADY_PRESENT for o in summary2.outcomes)
 
 
+# Verify DownloadManager skips downloading parent ZIP archives when zero members from that ZIP are selected.
 def test_uncheck_all_zip_members_skips_archive(tmp_path: Path):
     settings = AppSettings(demo_mode=True, output_root=str(tmp_path / "reviews"))
     client = MockFlowClient(settings, fixture_root=tmp_path / "fx")
@@ -152,6 +172,7 @@ def test_uncheck_all_zip_members_skips_archive(tmp_path: Path):
     assert summary.success_count == 1
 
 
+# Verify MockFlowClient.discover_schema() reports healthy demo diagnostics.
 def test_diagnose_mock():
     client = MockFlowClient()
     client.connect()
@@ -161,6 +182,7 @@ def test_diagnose_mock():
     assert any("DEMO" in n for n in diag.notes)
 
 
+# Verify launch_create() reports a clean error when the configured executable path does not exist.
 def test_launch_create_reports_missing():
     client = MockFlowClient(AppSettings(create_launch_path="C:/definitely/missing/Create.exe"))
     ok, msg = client.launch_create()
@@ -168,6 +190,7 @@ def test_launch_create_reports_missing():
     assert "Could not find" in msg or "missing" in msg.lower() or "Failed" in msg or "DEMO" in msg
 
 
+# Verify Live mode always instantiates LiveFlowClient and auto-normalizes stale auth_method="mock" on load.
 def test_live_mode_never_uses_mock_client_even_with_stale_auth_method(tmp_path: Path):
     from flow_review_downloader.flow_client import LiveFlowClient, create_client
 
@@ -190,6 +213,7 @@ def test_live_mode_never_uses_mock_client_even_with_stale_auth_method(tmp_path: 
     assert loaded2.auth_method == "script"
 
 
+# Verify LiveFlowClient can list projects/reviewers before a reviewer_id is chosen, while connect() requires one.
 def test_live_client_lists_projects_and_reviewers_without_reviewer_id():
     import pytest
     from flow_review_downloader.flow_client import FlowReviewerRequiredError, LiveFlowClient

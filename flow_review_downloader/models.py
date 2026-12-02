@@ -1,18 +1,34 @@
-"""Typed records for review entries, sources, archive members, and download plans."""
+"""Core domain data models for Flow Review Downloader.
+
+Purpose:
+    Defines the typed enums and dataclasses shared across Flow querying,
+    eligibility filtering, ZIP inspection, download planning, and the GUI
+    (projects, reviewers, assets, versions with age math, source files,
+    exclusions, preview results, download plans, and transfer outcomes).
+
+Connections:
+    - Constructed by `flow_client.py`, `mock_flow_client.py`, and `review_query.py`.
+    - Filtered by `filters.py` and inspected by `archive_service.py`.
+    - Executed into outcomes by `download_manager.py` and rendered by `ui.py`.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
 
+# Classifies whether a preview row is a direct file, a member inside a ZIP, or an uninspected ZIP.
+# References: filters.filter_source_files(), review_query.ReviewQueryService, download_manager.DownloadManager.
 class SourceKind(str, Enum):
     DIRECT = "Direct"
     ZIP_MEMBER = "ZIP member"
     UNRESOLVED_ZIP = "Unresolved ZIP"
 
 
+# Lifecycle states reported by DownloadManager and rendered per row in ui.DownloadProgressWindow.
 class TransferStatus(str, Enum):
     PENDING = "Pending"
     DOWNLOADING = "Downloading"
@@ -24,6 +40,7 @@ class TransferStatus(str, Enum):
     CANCELLED = "Cancelled"
 
 
+# Lightweight descriptor for a Flow/ShotGrid Project shown in the main project selector.
 @dataclass(frozen=True)
 class ProjectInfo:
     id: int
@@ -31,6 +48,7 @@ class ProjectInfo:
     code: Optional[str] = None
 
 
+# Lightweight descriptor for a Flow/ShotGrid HumanUser shown in the reviewer selector.
 @dataclass(frozen=True)
 class ReviewerInfo:
     id: int
@@ -38,6 +56,8 @@ class ReviewerInfo:
     login: Optional[str] = None
 
 
+# Asset identity and canonical category (Weapons | Environment | Items | Vehicles).
+# References: filters.resolve_category().
 @dataclass(frozen=True)
 class AssetRef:
     id: int
@@ -46,6 +66,8 @@ class AssetRef:
     category: str  # canonical: Weapons | Environment | Items | Vehicles
 
 
+# Version/Task metadata attached to each file, including UTC timestamp for the Preview Age column.
+# References: ui._fmt_age_days(), ui.sort_preview_rows().
 @dataclass(frozen=True)
 class VersionRef:
     id: int
@@ -53,8 +75,31 @@ class VersionRef:
     name: str
     task_name: Optional[str] = None
     status: Optional[str] = None
+    created_at_utc: Optional[str] = None
+
+    # Compute elapsed days since created_at_utc (clamped >= 0.0), or None if timestamp is absent/unparseable.
+    def age_days(self, now_utc: Optional[datetime] = None) -> Optional[float]:
+        """Elapsed age in days since created_at_utc, or None if unknown."""
+        if not self.created_at_utc:
+            return None
+        try:
+            s = self.created_at_utc.strip()
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            now = now_utc or datetime.now(timezone.utc)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            delta = (now - dt).total_seconds() / 86400.0
+            return max(0.0, delta)
+        except Exception:
+            return None
 
 
+# One selectable payload (.mb / .spp) or unresolved ZIP archive surfaced in the Preview window.
+# References: review_query.ReviewQueryService.run(), download_manager.DownloadManager.build_plan().
 @dataclass(frozen=True)
 class SourceFile:
     """One selectable payload or unresolved archive row in the preview."""
@@ -84,12 +129,15 @@ class SourceFile:
     review_entity_id: Optional[int] = None
     notes: Optional[str] = None
 
+    # Return lowercase final file extension without leading dot (empty string if none).
     @property
     def extension(self) -> str:
         name = self.filename.rsplit(".", 1)
         return name[-1].lower() if len(name) == 2 else ""
 
 
+# Explains why a candidate file or asset was filtered out during preview discovery.
+# References: filters.filter_source_files(), ui.PreviewWindow.
 @dataclass
 class ExclusionRecord:
     reason: str
@@ -99,6 +147,8 @@ class ExclusionRecord:
     details: Optional[str] = None
 
 
+# Complete read-only scan output passed from ReviewQueryService to PreviewWindow.
+# References: review_query.ReviewQueryService.run(), ui.PreviewWindow.
 @dataclass
 class PreviewResult:
     project: ProjectInfo
@@ -111,6 +161,8 @@ class PreviewResult:
     diagnostics: list[str] = field(default_factory=list)
 
 
+# One chosen SourceFile paired with its collision-safe destination filename in the review folder.
+# References: paths.disambiguate_filename(), download_manager.DownloadManager.build_plan().
 @dataclass(frozen=True)
 class DownloadItem:
     source: SourceFile
@@ -118,6 +170,8 @@ class DownloadItem:
     selected: bool = True
 
 
+# Immutable execution plan linking selected DownloadItems and any parent ZIP archives needed once.
+# References: download_manager.DownloadManager.execute(), ui.DownloadProgressWindow.
 @dataclass
 class DownloadPlan:
     project: ProjectInfo
@@ -128,6 +182,8 @@ class DownloadPlan:
     archives_needed: dict[str, SourceFile] = field(default_factory=dict)
 
 
+# Final result recorded for a single DownloadItem in the summary and JSON manifest.
+# References: download_manager.DownloadManager._write_manifest().
 @dataclass
 class ItemOutcome:
     source_id: str
@@ -139,6 +195,8 @@ class ItemOutcome:
     content_hash: Optional[str] = None
 
 
+# Aggregate report returned when DownloadManager.execute() finishes, with success/failure counts.
+# References: ui.DownloadProgressWindow.finished().
 @dataclass
 class DownloadSummary:
     project: ProjectInfo
@@ -147,6 +205,7 @@ class DownloadSummary:
     selected_count: int
     outcomes: list[ItemOutcome] = field(default_factory=list)
 
+    # Count items that were newly saved or already present with identical content.
     @property
     def success_count(self) -> int:
         return sum(
@@ -155,11 +214,14 @@ class DownloadSummary:
             if o.status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT)
         )
 
+    # Count items that ended in TransferStatus.FAILED.
     @property
     def failed_count(self) -> int:
         return sum(1 for o in self.outcomes if o.status == TransferStatus.FAILED)
 
 
+# Result of Flow schema/connection discovery printed by --diagnose or shown in Settings.
+# References: flow_client.LiveFlowClient.discover_schema(), main.main().
 @dataclass
 class SchemaDiagnostic:
     site_url: str
@@ -172,5 +234,6 @@ class SchemaDiagnostic:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+# Return a shallow-copied SourceFile with selected fields updated (preserves immutability).
 def with_source_updates(source: SourceFile, **kwargs: Any) -> SourceFile:
     return replace(source, **kwargs)

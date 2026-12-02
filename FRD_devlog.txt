@@ -1,16 +1,391 @@
 ================================================================================
-FLOW REVIEW DOWNLOADER (FRD) - TELEGRAPHIC DEVLOG
+FLOW REVIEW DOWNLOADER (FRD) - DEVLOG, COMMENTING RULES, AND RECREATION PROMPT
 ================================================================================
 EFFORT HISTORY (historical context only, not a compute measure):
   Cloud agents on this account for this project: 3.
-  - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, ~22 h, still active)
+  - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Commits on main: 25 (through v15 + devlog updates).
-  Releases: v11 through v15 (v15 = App 1.0.6). Compute/token totals are not exposed here.
+  Releases: v11 through v16 (v16 = App 1.0.7).
+  Automated test suite: 47 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
-Format: Chronological telegraphic summary of goals, bugs found, root causes,
-        revisions, and fixes. Kept up to date inside each standalone release ZIP.
+Format:
+  1) Commenting Standards and Rules (mandatory for all project files)
+  2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
+     recreate this software from scratch if the codebase is ever lost)
+  3) Chronological Version History (v1 through v16)
+NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
+================================================================================
+
+================================================================================
+SECTION 1: COMMENTING STANDARDS AND RULES (MANDATORY FOR ALL FILES)
+================================================================================
+Every source, test, script, launcher, and configuration file in this repository
+(except strict JSON files such as config.example.json which forbid comments)
+MUST follow these commenting standards:
+
+1. Top-of-File Header (Purpose + Connections):
+   - Every Python module starts with a module docstring containing:
+     * A short plain-English summary line.
+     * `Purpose:` explaining what responsibilities the file owns.
+     * `Connections:` explicitly naming which modules/scripts call into this file
+       and which modules/services/tests this file depends on.
+   - Every PowerShell (.ps1), Batch (.bat), Shell (.sh), INI (.ini), and
+     requirements/ignore file starts with a header comment block (`<# ... #>`,
+     `REM`, or `#`) giving the same short plain-English Purpose and Connections.
+
+2. Block-Level Comments Above Every Code Block:
+   - Place a short plain-English comment directly above EVERY class, function,
+     method, test case, and major logical section describing:
+     * What the section/function is for.
+     * Any pertinent references (sibling functions, ShotGrid entity fields,
+       protocol constraints, UI callers, or tests).
+   - Format by file type:
+     * Python (.py): `# ...` directly above `class`, `def`, and key sections
+       (e.g. `# Register our explicit AppUserModelID on Windows...` right above
+       `def configure_windows_app_identity() -> None:`).
+     * PowerShell (.ps1) / Shell (.sh): `# ...` directly above every `function`
+       and main workflow step.
+     * Batch (.bat): `REM ...` directly above each setup/check/launch block.
+
+3. Accuracy, Safety, and Encoding Rules:
+   - Never include secret values, API keys, session tokens, or signed URLs in
+     comments.
+   - Never leave stale comments after refactoring; update the file header and
+     block comments in the same commit as code changes.
+   - All `.ps1`, `.bat`, and `.txt` files (including this DEVLOG) MUST remain
+     strictly 7-bit ASCII (no smart quotes, em-dashes, ellipses, or Unicode
+     arrows) so Windows PowerShell 5.1 never hits parser errors.
+   - Keep `standalone/FlowReviewDownloader/FRD_devlog.txt` and
+     `standalone/FlowReviewDownloader/app/flow_review_downloader/*.py` synced
+     with the repo root before every release.
+
+================================================================================
+SECTION 2: SOFTWARE RECREATION PROMPT / ARCHITECTURAL BLUEPRINT
+================================================================================
+Use the specification below as a complete prompt to recreate Flow Review
+Downloader from scratch if the repository or binaries are ever lost.
+
+--------------------------------------------------------------------------------
+2.1 MISSION AND HARD INVARIANTS
+--------------------------------------------------------------------------------
+Build a Windows-first (cross-platform testable on Linux/macOS) Python 3.11+
+Tkinter/ttk desktop utility named "Flow Review Downloader" that helps an Art
+Director / Lead Reviewer pull daily Maya (`.mb`) and Substance Painter (`.spp`)
+review deliverables from Autodesk Flow Production Tracking (formerly ShotGrid)
+into a single flat dated review folder on disk.
+
+Hard invariants that MUST ALWAYS hold:
+1. STRICTLY READ-ONLY AGAINST FLOW/SHOTGRID:
+   - Never create, update, delete, or upload any entity, status, note, or
+     attachment in Flow. Use only read RPCs (`find`, `find_one`, `schema_*`).
+2. STRICT CATEGORY ALLOWLIST (case-insensitive normalization):
+   - Allowed canonical categories ONLY:
+     * `Weapons` (aliases: weapon, weapons)
+     * `Environment` (aliases: environment, environments, env)
+     * `Items` (aliases: item, items; optional `prop`/`props` ONLY when user
+       enables `treat_props_as_items=True`, default False)
+     * `Vehicles` (aliases: vehicle, vehicles)
+   - Explicitly EXCLUDED (always, even if `.mb`/`.spp`): `Character`, `NPC`,
+     `Rig`, `Creature`, `Avatar`, `Human`, `Hero`, `Enemy`, and any unknown
+     category (never guessed; always recorded in Exclusions with reason).
+3. STRICT FILE EXTENSION ALLOWLIST:
+   - ONLY `.mb` and `.spp` (case-insensitive single final suffix, e.g. `.MB`,
+     `.SPP`) may ever be written to the review output folder.
+   - Reject double extensions like `example.mb.exe` and prohibited formats
+     (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.tga`, `.exr`, `.mp4`, `.mov`,
+     `.avi`, `.fbx`, `.obj`, `.ztl`, `.psd`, `.pdf`, `.txt`, `.json`, etc.).
+   - `.zip` archives are inspected for `.mb`/`.spp` members (preferring remote
+     HTTP Range central-directory peek); `.zip` files MUST NEVER be saved into
+     the review folder.
+4. FLAT DATED OUTPUT FOLDER:
+   - `<output_root>/Review_<DDMonYYYY>/` where `DD` is zero-padded 2-digit day,
+     `Mon` is fixed English 3-letter month (`Jan`..`Dec`, never OS-locale),
+     `YYYY` is 4-digit year, with NO spaces, dashes, or slashes (e.g.
+     `Review_01Dec2026`).
+   - All selected `.mb`/`.spp` files land flat inside that folder (no
+     subfolders). Collisions are deterministically disambiguated with
+     `__<asset>_<version>_<shortHash>.<ext>`.
+5. ZERO SECRETS IN FILES OR LOGS:
+   - Store Flow session tokens and optional Script API keys ONLY in OS
+     credential storage (`keyring`: Windows Credential Manager / macOS Keychain).
+   - Never persist secrets in `settings.json`, never print tokens or signed S3
+     query strings into logs, and enforce an approved download host allowlist
+     (default: `shotgrid.autodesk.com`, `shotgunstudio.com`, `autodesk.com`,
+     `amazonaws.com`, `cloudfront.net`, plus the configured Flow site host).
+6. NO FLOW CREATE LAUNCH REQUIRED:
+   - Clicking Start queries Flow/ShotGrid directly over HTTPS. Do NOT launch
+     Autodesk Flow Create (which causes WebSocket port 9006 collisions).
+
+--------------------------------------------------------------------------------
+2.2 TECH STACK AND PINNED DEPENDENCIES
+--------------------------------------------------------------------------------
+- Language: Python 3.11+ (tested on 3.11, 3.12, 3.13, 3.14)
+- GUI: Standard library `tkinter` + `ttk` (Windows `vista` theme / fallback `clam`)
+- Dependencies (`requirements.txt`):
+  * `shotgun_api3==3.10.5` (official Autodesk Flow / ShotGrid Python API)
+  * `keyring==25.6.0` (OS credential storage)
+  * `requests==2.32.3` (Autodesk ID App Session Launcher + REST token verify)
+  * `tzdata==2025.2` (IANA timezones on Windows for `zoneinfo`)
+  * `pytest==8.3.5` (automated test suite)
+- Zero third-party WebSocket/browser automation dependencies: Chromium CDP
+  communication uses a pure-stdlib RFC 6455 WebSocket client over `socket`.
+
+--------------------------------------------------------------------------------
+2.3 DIRECTORY LAYOUT AND MODULE CONNECTIONS
+--------------------------------------------------------------------------------
+Repo root:
+- `flow_review_downloader/`
+  * `__init__.py`        : Exports `APP_NAME = "Flow Review Downloader"` and
+                           `__version__ = "1.0.7"`.
+  * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
+  * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data-dir`),
+                           rotating log setup under `%LOCALAPPDATA%\FlowReviewDownloader\logs\app.log`,
+                           launches `ui.run_app()` or prints CLI diagnostics.
+  * `models.py`          : Immutable/dataclass domain models:
+                           - `SourceKind` (DIRECT, ZIP_MEMBER, UNRESOLVED_ZIP)
+                           - `TransferStatus` (PENDING, DOWNLOADING, EXTRACTING,
+                             COMPLETE, ALREADY_PRESENT, SKIPPED, FAILED, CANCELLED)
+                           - `ProjectInfo(id, name, code)`
+                           - `ReviewerInfo(id, name, login)`
+                           - `AssetRef(id, code, name, category)`
+                           - `VersionRef(id, code, name, task_name, status, created_at_utc)`
+                             with `.age_days(now_utc)` parsing ISO-8601 UTC strings.
+                           - `SourceFile(...)` (stable `source_id`, asset, version,
+                             filename, kind, size_bytes, attachment_id,
+                             published_file_id, download_url, local_path,
+                             archive_source_id, archive_filename,
+                             archive_member_name, archive_member_index, hashes)
+                           - `ExclusionRecord`, `PreviewResult`, `DownloadItem`,
+                             `DownloadPlan`, `ItemOutcome`, `DownloadSummary`,
+                             `DiagnosticReport`.
+  * `paths.py`           : Locale-independent `DDMonYYYY` date formatting/parsing,
+                           `review_folder_name()`, `resolve_review_destination()`,
+                           Windows-safe `sanitize_filename()` (strips `<>:"/\|?*`,
+                           control chars, trailing dots/spaces, Windows reserved
+                           device names CON/PRN/AUX/NUL/COM1-9/LPT1-9),
+                           `disambiguate_filename()`, `atomic_replace()`.
+  * `filters.py`         : `FilterConfig`, `resolve_category()`,
+                           `classify_filename()` -> ("payload" | "zip" | "prohibited"),
+                           `is_allowed_payload_filename()`, `zip_member_safe_name()`
+                           (blocks `..`, absolute paths, drive letters),
+                           `filter_source_files()`.
+  * `settings.py`        : `QueueMapping`, `AppSettings` (defaults:
+                           `demo_mode=False`, `auth_method="session"`,
+                           `include_overdue=True`, `transfer_concurrency=3`,
+                           `approved_download_hosts=[...]`), atomic JSON load/save
+                           under `%LOCALAPPDATA%\FlowReviewDownloader\settings.json`
+                           (auto-normalizes stale `auth_method="mock"` when
+                           `demo_mode=False`), keyring wrappers (`store_secret`,
+                           `load_secret`, `delete_secret`, `has_session_token`,
+                           `clear_session_token`), `staging_dir()`,
+                           `auth_browser_profile_dir()`.
+  * `autodesk_auth.py`   : Interactive Autodesk ID SSO browser login with ZERO
+                           manual password prompts:
+                           - `normalize_site_url()` -> `https://<host>` origin.
+                           - Strategy 1: ShotGrid App Session Launcher API
+                             (`POST /api/v1/auth/app_session_requests` + `PUT`
+                             polling + `DELETE` on cancel; strict host check).
+                           - Strategy 2 (primary for Autodesk ID SSO): Launches
+                             installed Edge/Chrome/Chromium in an isolated app
+                             profile with `--remote-debugging-port=<ephemeral>`
+                             pointed at `<site>/auth/renew?product=toolkit`,
+                             polls DevTools `Network.getCookies` over a pure-
+                             stdlib RFC 6455 WebSocket (`_cdp_call`), extracts
+                             `_session_id`, `shotgun_current_user_login`, and
+                             `csrf_token_u<id>`, verifies via `/api/v1/auth/access_token`
+                             (or falls back to `shotgun_api3` verification), and
+                             closes the helper browser cleanly.
+                           - JWT payload helper `decode_jwt_payload_unverified()`
+                             and `resolve_session_reviewer()`.
+  * `flow_client.py`     : Abstract `FlowClient` interface + `LiveFlowClient`:
+                           - Decouples `_connect_transport()` (authenticates
+                             `shotgun_api3.Shotgun` via `session_token` or
+                             `script_name`+`api_key`) from reviewer selection so
+                             `list_projects()` and `list_reviewers()` work before
+                             `reviewer_id` is saved.
+                           - `query_review_items()` mirrors Autodesk Flow Create
+                             "My Reviews":
+                             1) Queries active `Task`s where `task_reviewers`
+                                contains the reviewer (excluding final/omit
+                                statuses unless needed).
+                             2) Queries `Version`s linked to those tasks with
+                                pending-review status (auto-detects valid status
+                                codes via `schema_field_read("Version")` such as
+                                `rev` / `pending_review` / `na`).
+                             3) Filters by review date in configured timezone
+                                (today-only or all pending when `include_overdue=True`;
+                                counts and reports hidden older pending reviews).
+                             4) Batch-fetches `Asset` (`sg_asset_type`),
+                                `PublishedFile` (linked by `version` or `task`,
+                                capturing `path.url`, `path.id` when
+                                `type=="Attachment"`, `path.local_path*`,
+                                `file_size`/`size`), `Attachment` (`attachment_links`
+                                and `Version.attachments`), and `Note`
+                                (`note_links` -> `Note.attachments`).
+                           - `_build_http_opener(url)`: When downloading or
+                             probing a URL on the Flow server host itself
+                             (e.g. `/file_serve/attachment/<id>`), attaches
+                             `shotgun_api3`'s domain-scoped `_session_id` cookie
+                             handler (`sg.get_auth_cookie_handler()` +
+                             `sg._build_opener(...)`) so Flow serves the redirect
+                             to S3/CloudFront without leaking cookies to S3.
+                           - `download_attachment_to()`: Copies trusted local
+                             files if accessible, gives clear errors for
+                             unreachable `file://` studio paths, fetches HTTPS
+                             via `http_fetch_to_path(..., opener=...)`, and
+                             retries once with a freshly re-queried ShotGrid
+                             pre-signed URL on HTTP 403/400.
+                           - `test_connection()` and `discover_schema()`.
+  * `mock_flow_client.py`: Offline Demo Mode `MockFlowClient` generating sample
+                           fixtures (Weapons, Environment, Items, Vehicles,
+                           excluded Character, double-extension `.mb.exe`, `.png`,
+                           `.fbx`, inspectable ZIP, unresolved ZIP, overdue and
+                           future-dated versions) so users can explore the UI
+                           without a Flow account.
+  * `archive_service.py` : Local & remote ZIP inspection + selective extraction:
+                           - `ArchiveLimits` (max 5000 members, 8 GiB total
+                             uncompressed, 100x compression-ratio zip-bomb guard).
+                           - `HttpRangeReader`: File-like seekable reader using
+                             HTTP `GET` with `Range: bytes=<start>-<end>` (safe
+                             with S3 pre-signed GET URLs where HEAD returns 403),
+                             tail-buffered in 64 KiB chunks, hard-capped at
+                             512 KiB total metadata read.
+                           - `inspect_remote_zip_members()`: Opens
+                             `zipfile.ZipFile(HttpRangeReader(...))` to read ONLY
+                             the Central Directory without downloading payloads.
+                             Accepts optional `opener` for Flow-host cookies.
+                           - `probe_remote_file_size()`: Issues a single
+                             `Range: bytes=0-0` GET to learn exact file size from
+                             `Content-Range: bytes 0-0/<total>` (or 200
+                             `Content-Length`), immediately aborting HTML responses
+                             or unapproved hosts.
+                           - `extract_selected_members()`: Verifies member
+                             `(index, name)` identity hasn't changed, enforces
+                             zip-bomb limits, streams to `.partial`, atomically
+                             moves only checked `.mb`/`.spp` files into the
+                             review folder.
+  * `review_query.py`    : Read-only scan orchestrator (`ReviewQueryService.run()`):
+                           - Calls `client.query_review_items()`.
+                           - Maps live `PublishedFile` / `Attachment` / `Note`
+                             rows into `SourceFile` objects (carrying `size_bytes`,
+                             `attachment_id`, `published_file_id`, `created_at_utc`).
+                           - Runs `filters.filter_source_files()`.
+                           - Auto-inspects remote `.zip` files in parallel
+                             (up to 4 threads) via `client.inspect_remote_zip()`,
+                             promoting eligible `.mb`/`.spp` members directly into
+                             `PreviewResult.files` (and falling back to
+                             `unresolved_archives` only if Range fails).
+                           - Probes missing `size_bytes` on Direct files in
+                             parallel (up to 4 threads) via `client.probe_file_size()`.
+  * `download_manager.py`: Staged transfer & selective extraction engine:
+                           - `build_plan()` resolves final flat filenames with
+                             collision disambiguation and deduplicates parent ZIPs
+                             needed by selected `ZIP_MEMBER` items.
+                           - `execute()` runs a `ThreadPoolExecutor` (default
+                             concurrency 3):
+                             * Direct files: skips if already present with
+                               matching size; else downloads to `.staging/` using
+                               sanitized Windows-safe filenames (no `:`), verifies
+                               size/hash, atomically replaces into review folder,
+                               and retries transient errors with exponential
+                               backoff while stopping IMMEDIATELY on non-transient
+                               errors (`401`, `403`, `not accessible`, `html page`).
+                             * Parent ZIPs: downloads each needed archive once
+                               into `.staging/` (or reuses manually inspected copy),
+                               extracts ONLY selected `.mb`/`.spp` members, then
+                               deletes the staged `.zip` on completion.
+                             * Emits per-file and per-archive `ProgressCallback`
+                               events and writes a local JSON manifest to
+                               `%LOCALAPPDATA%\FlowReviewDownloader\manifests\`.
+                           - `http_fetch_to_path()`: Host-allowlisted streaming
+                             download (checks initial URL AND post-redirect URL),
+                             rejects `text/html` responses for binary files,
+                             supports `opener` (Flow cookie handler) and cooperative
+                             cancellation.
+  * `ui.py`              : Complete Tkinter/ttk desktop GUI:
+                           - Sets Windows `AppUserModelID = "Autodesk.FlowReviewDownloader.1.0"`
+                             before `tk.Tk()` and applies `assets/Review_Downloader.ico`
+                             to every root and `Toplevel` window.
+                           - `AppController`: Main window with Project picker,
+                             Reviewer picker, Review Date (`DDMonYYYY` + Today),
+                             Destination Root (+ live `<root>\Review_<DDMonYYYY>`
+                             preview), "Include all pending reviews" checkbox
+                             (default checked), Live/Demo status badge + quick
+                             "Sign in with Autodesk ID..." button, Settings,
+                             Diagnostics, and Start.
+                           - `SettingsDialog`: Demo/Live toggle, Flow Site URL,
+                             Auth method radio ("Autodesk ID (Recommended)" vs
+                             "Script API Key (Admin)"), Sign In / Sign Out buttons,
+                             Test Connection button, Output Root, Timezone,
+                             Unresolved ZIP & Props toggles, Queue Mapping fields.
+                           - `PreviewWindow`:
+                             * Columns: `Asset`, `Age` (whole days `0d`/`12d`),
+                               `Category`, `Task / Version`, `Filename`, `Source`
+                               (`Direct` or `ZIP: <archive>`), `Size`, `Retrieve`
+                               (checked/unchecked checkbox clickable or Spacebar).
+                             * All columns clickable to sort with visible up/down
+                               header arrows; default `Age` descending (oldest
+                               first); unknown Ages/Sizes always sorted last via
+                               pure helper `sort_preview_rows()`.
+                             * Live search box, Select All / Select None, live
+                               "Include all pending reviews" toggle, Change Folder,
+                               in-place Refresh (no dialog, preserves checkboxes by
+                               `source_id`), Exclusions & Diagnostics viewer, and
+                               Unresolved ZIP manual "Inspect ZIP..." fallback bar.
+                           - `DownloadProgressWindow` + `_TransferRowWidget`:
+                             * Top overall progress bar + `X / Y complete` counter.
+                             * Scrollable `tk.Canvas` + vertical `ttk.Scrollbar`
+                               with Windows/macOS `<MouseWheel>` and Linux
+                               `<Button-4>/<Button-5>` bindings.
+                             * One clean row per selected file (and per parent
+                               archive if any): Asset/Filename + individual
+                               horizontal `ttk.Progressbar` + live compact
+                               status/bytes + collapsible red inline error text on
+                               failure. No repeating noisy text log lines.
+                             * Reconciles every row with `DownloadSummary` at
+                               completion and swaps Cancel for "Open review folder"
+                               and "Close".
+- `assets/Review_Downloader.ico`: Custom yellow/black desktop and taskbar icon.
+- `tests/` (47 tests across 6 modules):
+  * `test_paths.py`: Date formatting/parsing, filename sanitization, collisions.
+  * `test_filters.py`: Category allowlist, Prop alias, extensions, double exts.
+  * `test_archive.py`: Local ZIP filtering, traversal blocking, selective extract.
+  * `test_autodesk_auth.py`: URL normalization, renew URL, App Session Launcher,
+    JWT decoding, cookie extraction, loopback RFC 6455 WebSocket CDP test,
+    missing-session error.
+  * `test_review_and_download.py`: Settings persistence, demo queue filtering,
+    overdue/future boundaries, partial downloads, skipping unchecked ZIPs,
+    Live-never-falls-back-to-Mock guard.
+  * `test_live_flow_scan.py`: Live Flow Create scan with `_FakeLiveSG`, real
+    loopback HTTP Range ZIP server (<128 KiB metadata check + extraction),
+    non-Range fallback, `probe_remote_file_size` + direct size population,
+    `_session_id` cookie-authenticated Flow download + HTML/local-path guards,
+    `VersionRef.age_days()` + `sort_preview_rows()`, and `DownloadManager`
+    per-file progress + non-transient early stop.
+- `standalone/FlowReviewDownloader/` (Windows one-click standalone package):
+  * `Install.bat` / `Install.ps1` (STRICT ASCII for PowerShell 5.1):
+    - Detects existing workstation Python 3.11+ (3.12/3.13/3.14 OK) via param ->
+      optional `PythonPath.txt` -> `FLOW_REVIEW_PYTHON` -> registry/PATH/
+      `%LOCALAPPDATA%\Python\pythoncore-*` / `%LOCALAPPDATA%\Programs\Python\*`
+      (rejecting `WindowsApps` stubs, verifying `tkinter`, picking newest) ->
+      interactive paste/browse prompt.
+    - Never uses PowerShell `python -c "..."` quoting (runs temp `.py` files
+      via `Start-Process` to avoid PowerShell 5.1 quoting and stderr traps).
+    - Copies `app/` into `%LOCALAPPDATA%\Programs\FlowReviewDownloader`, creates
+      private `.venv`, installs pinned `requirements.txt`, writes
+      `.venv\Lib\site-packages\flow_review_downloader.pth`, verifies imports,
+      creates Desktop + Start Menu `.lnk` shortcuts pointing to `pythonw.exe -m
+      flow_review_downloader` with `Review_Downloader.ico`, and launches the app.
+  * `Uninstall.bat` / `Uninstall.ps1`: Removes install folder + shortcuts while
+    preserving `%LOCALAPPDATA%\FlowReviewDownloader` settings/logs.
+  * `START_HERE.txt`, `PythonPath.txt.example`, `FRD_devlog.txt`.
+  * Release ZIP layout: `FlowReviewDownloader-standalone-v<N>.zip` containing
+    top-level folder `FlowReviewDownloader/` (never containing `__pycache__`,
+    `*.pyc`, `.venv`, or workstation-specific `PythonPath.txt`).
+
+================================================================================
+SECTION 3: CHRONOLOGICAL VERSION HISTORY
 ================================================================================
 
 [INIT / v1.0.0 - Baseline Build & Standalone Installer]
@@ -97,7 +472,7 @@ Format: Chronological telegraphic summary of goals, bugs found, root causes,
   - Implemented live SourceFile mapping in review_query.py + Exclusions &
     Diagnostics viewer in PreviewWindow.
 - Result (verified by user): Scanning completed and found live Flow item
-  Ritual Weapon Asset Library / Ritual_AssetPack_FinalDelivery_01.zip!
+  Ritual Weapon Asset Library / Ritual_AssetPack_FinalDelivery_01.zip.
 
 [v15 (App 1.0.6) - Eliminate Create Launch, Auto-Peek ZIPs, In-Place Refresh]
 - Issues reported on v14:
@@ -118,24 +493,70 @@ Format: Chronological telegraphic summary of goals, bugs found, root causes,
      Windows NTFS.
 - Fix:
   - Removed Flow Create launch from Start (and removed Create.exe field from
-    Settings); Start now queries ShotGrid directly. (Also added running-process
-    / port-9006 guard inside launch_flow_create helper.)
+    Settings); Start now queries ShotGrid directly.
   - Added read-only HTTP Range ZIP Central Directory reader (HttpRangeReader /
     inspect_remote_zip_members in archive_service.py) using GET + Range
-    (S3 pre-signed URL safe, ~64 KiB metadata read, zero payload download,
-    graceful fallback if server ignores Range). Live scans now auto-inspect
-    ZIPs and populate the main Preview table immediately with real .mb/.spp
-    filenames, sizes, and "ZIP: <archive>" source labels.
-  - Rewrote Preview Refresh to run cleanly in-place with NO scary dialog, NO
-    Create launch, and NO re-login; preserved selections by source_id.
-  - Defaulted "Include all pending reviews (including earlier days)" to True,
-    added a live toggle directly in the Preview toolbar, and surfaced a
-    one-click "Include earlier pending reviews & refresh" button in the Scan
-    summary banner whenever older pending reviews are filtered out.
-  - Sanitized DownloadManager staging filenames (stripping ':' and unsafe
-    chars) and added 1-time S3 pre-signed URL refresh on HTTP 403/400.
-  - Added this FRD_devlog.txt to repo and standalone release ZIPs.
-  - Verified with 43 automated tests (including real HTTP Range ZIP server and
-    selective extraction).
+    (~64 KiB metadata read, zero payload download, graceful fallback).
+  - Rewrote Preview Refresh to run cleanly in-place with NO confirmation popup,
+    NO Create launch, and NO re-login; preserved selections by source_id.
+  - Defaulted "Include all pending reviews (including earlier days)" to True
+    with a live toggle in PreviewWindow.
+  - Sanitized DownloadManager staging filenames and added 1-time S3 URL refresh.
+- Result (verified by user on live Flow): Found all 5 files across Project
+  Valor (2 direct .mb files + 3 auto-inspected ZIP members) and extracted the
+  3 ZIP members cleanly; surfaced the 2 Direct file failures fixed in v16.
 
+[v16 (App 1.0.7) - Preview Age/Sort/Sizes, Per-File Scrollable Download UI,
+                   Flow Cookie Auth Fix, Project-Wide Commenting & Blueprint DEVLOG]
+- Issues reported / requested after testing v15:
+  1) Preview window needed an `Age` column (in days) between `Asset` and
+     `Category`, visibly sortable columns (`^`/`v`), and populated file sizes
+     for Direct (non-ZIP) files (which previously showed `--`).
+  2) Download progress window dumped repeating text lines and lacked a
+     scrollbar; needed one clean progress bar row per file + vertical scrollbar.
+  3) The 2 Direct PublishedFile downloads (`M60_Ritual_Blockout_01.mb` and
+     `AKM_JunkyardDog_Blockout.mb`) failed (`Saved 3/5; failed 2`) because
+     Flow `/file_serve/attachment/<id>` URLs require the ShotGrid `_session_id`
+     session cookie (plain `urllib.request.urlopen` received a login redirect
+     or 401/403).
+  4) Project-wide commenting standard upgrade: every file must have a top-of-file
+     plain-English purpose & connections header and a short plain-English
+     comment directly above every code block/function/class, with the rules and
+     a detailed recreation blueprint documented in FRD_devlog.txt.
+- Fix:
+  - PreviewWindow (`ui.py`, `models.py`, `review_query.py`, `archive_service.py`,
+    `flow_client.py`):
+    * Added `VersionRef.age_days()`, `_fmt_age_days()`, and `Age` column
+      between `Asset` and `Category`.
+    * Added clickable column sorting with up/down header arrows (default `Age`
+      descending, unknown ages/sizes always sorted last via `sort_preview_rows()`).
+    * Populated Direct file sizes via ShotGrid `PublishedFile` size fields plus
+      parallel 1-byte HTTP Range GET probes (`probe_remote_file_size()`).
+  - DownloadProgressWindow (`ui.py`, `download_manager.py`):
+    * Replaced repeating text log with `_TransferRowWidget` rows (one row per
+      file + parent archive row) inside a vertically scrollable `tk.Canvas` +
+      `ttk.Scrollbar` with Windows/macOS/Linux mousewheel support, live
+      determinate/indeterminate per-file progress bars, and collapsible red
+      inline error messages on failure.
+  - Direct file download auth fix (`flow_client.py`, `download_manager.py`,
+    `archive_service.py`):
+    * Added `LiveFlowClient._build_http_opener(url)` attaching `shotgun_api3`'s
+      domain-scoped `_session_id` auth cookie handler whenever requesting URLs
+      on the Flow server host (used for downloads, Range ZIP peeks, and size
+      probes) without leaking cookies onto S3 redirects.
+    * Captured `attachment_id` on `PublishedFile.path` (`type=="Attachment"`)
+      and added `sg.get_attachment_download_url()` fallback.
+    * Guarded downloads and size probes against `text/html` login/error pages,
+      improved unreachable `file://` studio path errors, and stopped retries
+      immediately on non-transient errors (`401`, `403`, `html page`,
+      `not accessible`).
+  - Commenting standards & DEVLOG:
+    * Upgraded every Python app module (14 files), test module (6 files),
+      PowerShell/Batch/Shell script (9 files), and config file with top-of-file
+      purpose/connections headers and block-level plain-English comments.
+    * Expanded `FRD_devlog.txt` into a complete Commenting Rules + Software
+      Recreation Prompt + Chronological History reference synced into the
+      standalone release ZIP.
+  - Verification: 47/47 automated tests passing, strict ASCII verified on all
+    `.ps1`/`.bat`/`.txt` files, standalone package synced and released as v16.
 ================================================================================

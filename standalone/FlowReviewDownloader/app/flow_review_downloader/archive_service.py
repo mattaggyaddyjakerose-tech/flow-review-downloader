@@ -1,7 +1,21 @@
-"""Safe ZIP enumeration and selective extraction.
+"""Safe ZIP inspection (local and HTTP Range) and selective extraction.
 
-Never uses extractall. Rejects traversal, absolute paths, symlinks, encrypted
-archives, nested ZIPs (initial implementation), and oversized expansion.
+Purpose:
+    Enumerates ZIP archive contents safely without ever calling `extractall()`,
+    enforces zip-bomb and zip-slip safety caps (member count, decompressed size,
+    compression ratio, no symlinks, no encrypted archives, no nested ZIPs),
+    reads remote S3/Flow ZIP Central Directories via HTTP Range GET requests
+    (`HttpRangeReader`) without downloading file payloads, probes remote file
+    sizes via 1-byte Range GET (`probe_remote_file_size`), and streams only
+    user-selected `.mb` / `.spp` members atomically into the review folder.
+
+Connections:
+    - Used by `flow_client.py` (`inspect_zip_metadata`, `probe_file_size`) and
+      `review_query.py` (`eligible_payload_members`) during read-only Preview scans.
+    - Used by `download_manager.py` (`extract_selected_members`) and `ui.py`
+      (manual "Inspect ZIP") during download/extraction.
+    - Delegates filename/path checks to `filters.py` and disk checks to `paths.py`.
+    - Verified by `tests/test_archive.py` and `tests/test_live_flow_scan.py`.
 """
 
 from __future__ import annotations
@@ -24,6 +38,8 @@ from .paths import available_disk_bytes
 log = logging.getLogger(__name__)
 
 
+# Immutable metadata record describing one member inside a ZIP archive.
+# References: list_zip_members(), eligible_payload_members(), review_query.py.
 @dataclass(frozen=True)
 class ZipMemberInfo:
     index: int
@@ -35,6 +51,7 @@ class ZipMemberInfo:
     is_symlink: bool
 
 
+# Safety caps against oversized archives and decompression bombs (populated from settings.AppSettings).
 @dataclass
 class ArchiveLimits:
     max_archive_bytes: int = 2 * 1024 * 1024 * 1024
@@ -43,17 +60,22 @@ class ArchiveLimits:
     max_compression_ratio: float = 100.0
 
 
+# User-facing error raised when a ZIP fails integrity, policy, or safety checks.
 class ArchiveError(Exception):
     """User-facing archive problem."""
 
 
+# Signals that a remote server does not honor HTTP Range requests (triggers manual Inspect ZIP fallback).
 class RemoteRangeUnsupportedError(ArchiveError):
     """Raised when a remote server does not support HTTP Range reads."""
 
 
+# Regex parsing HTTP Content-Range headers such as "bytes 100-199/1000".
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
 
 
+# Enforce HTTP/HTTPS scheme and host allowlist before sending requests or following redirects.
+# References: HttpRangeReader, probe_remote_file_size(), flow_client._approved_hosts().
 def _check_approved_url(url: str, approved_hosts: list[str]) -> None:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http"):
@@ -70,6 +92,8 @@ def _check_approved_url(url: str, approved_hosts: list[str]) -> None:
             raise PermissionError(f"Download host not approved: {host}")
 
 
+# Seekable RawIOBase adapter allowing Python's zipfile to read remote ZIP headers over HTTP Range.
+# References: inspect_remote_zip_members(), flow_client.LiveFlowClient.inspect_zip_metadata().
 class HttpRangeReader(io.RawIOBase):
     """Seekable read-only stream over an HTTP(S) URL using Range requests.
 
@@ -78,6 +102,7 @@ class HttpRangeReader(io.RawIOBase):
     GET URLs succeed on the first round-trip.
     """
 
+    # Validate the target URL, initialize chunk cache, and fetch the trailing 64 KiB EOCD block.
     def __init__(
         self,
         url: str,
@@ -86,6 +111,7 @@ class HttpRangeReader(io.RawIOBase):
         initial_tail_bytes: int = 65536,
         max_metadata_bytes: int = 4 * 1024 * 1024,
         timeout: int = 20,
+        opener: Optional[urllib.request.OpenerDirector] = None,
     ) -> None:
         super().__init__()
         _check_approved_url(url, approved_hosts)
@@ -93,12 +119,20 @@ class HttpRangeReader(io.RawIOBase):
         self._approved_hosts = list(approved_hosts)
         self._max_metadata_bytes = max(65536, int(max_metadata_bytes))
         self._timeout = timeout
+        self._opener = opener
         self._bytes_fetched = 0
         self._pos = 0
         self._chunks: list[tuple[int, bytes]] = []
         self.total_size: int = 0
         self._bootstrap_tail(initial_tail_bytes)
 
+    # Open an HTTP request using the optional ShotGrid cookie opener or default urllib.
+    def _open(self, req: urllib.request.Request):
+        if self._opener is not None:
+            return self._opener.open(req, timeout=self._timeout)
+        return urllib.request.urlopen(req, timeout=self._timeout)
+
+    # Fetch the tail of the remote ZIP (`Range: bytes=-65536`) to discover total size and EOCD record.
     def _bootstrap_tail(self, tail_bytes: int) -> None:
         req = urllib.request.Request(
             self._url,
@@ -106,7 +140,7 @@ class HttpRangeReader(io.RawIOBase):
             headers={"Range": f"bytes=-{tail_bytes}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with self._open(req) as resp:
                 status = getattr(resp, "status", 200)
                 final_url = resp.geturl()
                 if final_url and final_url != self._url:
@@ -147,6 +181,7 @@ class HttpRangeReader(io.RawIOBase):
                 raise RemoteRangeUnsupportedError("HTTP 416 Range Not Satisfiable") from exc
             raise ArchiveError(f"HTTP {exc.code} reading ZIP directory") from exc
 
+    # Fetch an inclusive byte span `[start, end_inclusive]` within the metadata byte budget.
     def _fetch_range(self, start: int, end_inclusive: int) -> bytes:
         length = end_inclusive - start + 1
         if length <= 0:
@@ -161,7 +196,7 @@ class HttpRangeReader(io.RawIOBase):
             headers={"Range": f"bytes={start}-{end_inclusive}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with self._open(req) as resp:
                 status = getattr(resp, "status", 200)
                 if status != 206:
                     raise RemoteRangeUnsupportedError(
@@ -174,6 +209,7 @@ class HttpRangeReader(io.RawIOBase):
         except urllib.error.HTTPError as exc:
             raise ArchiveError(f"HTTP {exc.code} reading ZIP directory") from exc
 
+    # Return cached bytes if `[start, start+length)` is already covered by a previously fetched chunk.
     def _get_cached(self, start: int, length: int) -> Optional[bytes]:
         end = start + length
         for c_start, c_data in self._chunks:
@@ -183,6 +219,7 @@ class HttpRangeReader(io.RawIOBase):
                 return c_data[offset : offset + length]
         return None
 
+    # Standard io.RawIOBase capability flags and cursor accessors required by zipfile.ZipFile.
     def readable(self) -> bool:
         return True
 
@@ -192,6 +229,7 @@ class HttpRangeReader(io.RawIOBase):
     def tell(self) -> int:
         return self._pos
 
+    # Move the virtual file cursor (supports SEEK_SET, SEEK_CUR, and SEEK_END for ZIP EOCD scanning).
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
         if whence == io.SEEK_SET:
             new_pos = offset
@@ -206,6 +244,7 @@ class HttpRangeReader(io.RawIOBase):
         self._pos = min(new_pos, self.total_size)
         return self._pos
 
+    # Read up to `size` bytes from cache or fetch at least 64 KiB via HTTP Range to minimize round-trips.
     def read(self, size: int = -1) -> bytes:
         if self._pos >= self.total_size:
             return b""
@@ -218,7 +257,7 @@ class HttpRangeReader(io.RawIOBase):
         if cached is not None:
             self._pos += len(cached)
             return cached
-        # Fetch at least 64 KiB (clamped to remaining metadata budget & file size) to minimize round-trips
+        # Fetch at least 64 KiB (clamped to remaining metadata budget & file size) to minimize round-trips.
         fetch_len = max(size, min(65536, self.total_size - self._pos))
         end_incl = min(self.total_size - 1, self._pos + fetch_len - 1)
         chunk = self._fetch_range(self._pos, end_incl)
@@ -226,6 +265,7 @@ class HttpRangeReader(io.RawIOBase):
         self._pos += len(out)
         return out
 
+    # Populate a writable buffer for RawIOBase compatibility.
     def readinto(self, b) -> int:
         data = self.read(len(b))
         n = len(data)
@@ -233,18 +273,22 @@ class HttpRangeReader(io.RawIOBase):
         return n
 
 
+# Convenience entry point: inspect a remote ZIP's Central Directory over HTTP Range and return (members, total_bytes).
+# References: flow_client.LiveFlowClient.inspect_zip_metadata().
 def inspect_remote_zip_members(
     url: str,
     *,
     approved_hosts: list[str],
     limits: Optional[ArchiveLimits] = None,
     max_metadata_bytes: int = 4 * 1024 * 1024,
+    opener: Optional[urllib.request.OpenerDirector] = None,
 ) -> tuple[list[ZipMemberInfo], int]:
     """Read ZIP central directory over HTTP Range without downloading payloads."""
     reader = HttpRangeReader(
         url,
         approved_hosts=approved_hosts,
         max_metadata_bytes=max_metadata_bytes,
+        opener=opener,
     )
     try:
         members = list_zip_members(reader, limits=limits)
@@ -253,15 +297,74 @@ def inspect_remote_zip_members(
         reader.close()
 
 
+# Regex extracting the total byte count after '/' in an HTTP Content-Range header.
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+(?:\d+-\d+|\*)/(\d+)", re.IGNORECASE)
+
+
+# Probe a remote file's byte size with a 1-byte Range GET (S3 pre-signed GET compatible; rejects HTML pages).
+# References: flow_client.LiveFlowClient.probe_file_size(), review_query.ReviewQueryService._fill_missing_sizes().
+def probe_remote_file_size(
+    url: str,
+    *,
+    approved_hosts: list[str],
+    timeout: int = 12,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> Optional[int]:
+    """Return total byte size of a remote file using a 1-byte HTTP Range GET.
+
+    Uses GET + Range: bytes=0-0 (not HEAD) so S3 pre-signed GET URLs succeed.
+    Never downloads file payloads.
+    """
+    _check_approved_url(url, approved_hosts)
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Range": "bytes=0-0"},
+    )
+    try:
+        ctx = (
+            opener.open(req, timeout=timeout)
+            if opener is not None
+            else urllib.request.urlopen(req, timeout=timeout)
+        )
+        with ctx as resp:
+            final_url = resp.geturl()
+            if final_url and final_url != url:
+                _check_approved_url(final_url, approved_hosts)
+            if str(resp.headers.get("Content-Type") or "").lower().startswith("text/html"):
+                return None
+            status = getattr(resp, "status", 200)
+            if status == 206:
+                cr = resp.headers.get("Content-Range") or ""
+                m = _CONTENT_RANGE_TOTAL_RE.match(cr.strip())
+                if m:
+                    return int(m.group(1))
+            cl_raw = resp.headers.get("Content-Length")
+            if cl_raw and cl_raw.strip().isdigit():
+                val = int(cl_raw.strip())
+                if status == 200 or val > 1:
+                    return val
+            return None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416:
+            cr = (exc.headers.get("Content-Range") if exc.headers else None) or ""
+            m = _CONTENT_RANGE_TOTAL_RE.match(cr.strip())
+            if m:
+                return int(m.group(1))
+            return 0
+        raise ArchiveError(f"HTTP {exc.code} probing file size") from exc
+
+
+# Detect Unix symbolic-link entries encoded in ZipInfo.external_attr so they are never extracted.
 def _is_symlink_member(info: zipfile.ZipInfo) -> bool:
-    # External attributes: upper 16 bits are Unix mode when create_system == 3
     if info.create_system == 3:
         mode = (info.external_attr >> 16) & 0xFFFF
         return (mode & 0o170000) == 0o120000  # S_IFLNK
-    # Also reject members with symlink flag in some ZIP variants via extra fields — best effort
     return False
 
 
+# Read and validate every member header in a ZIP (rejecting encrypted, oversized, or bomb archives).
+# References: inspect_remote_zip_members(), mock_flow_client.build_mock_source_files(), ui.PreviewWindow.
 def list_zip_members(
     archive: Path | BinaryIO | bytes,
     limits: Optional[ArchiveLimits] = None,
@@ -269,9 +372,6 @@ def list_zip_members(
     limits = limits or ArchiveLimits()
     zf, owns = _open_zip(archive)
     try:
-        if getattr(zf, "fp", None) is not None:
-            # Size check when backed by a real file
-            pass
         infos = zf.infolist()
         if len(infos) > limits.max_members:
             raise ArchiveError(
@@ -288,7 +388,7 @@ def list_zip_members(
             is_symlink = _is_symlink_member(info)
             basename = zip_member_safe_name(info.filename) if not is_dir else ""
             if not is_dir and basename is None:
-                # Still list unsafe names so callers can report exclusion — mark basename empty
+                # Keep unsafe names in the member list with empty basename so callers can log exclusions.
                 basename = ""
             total_uncompressed += max(0, info.file_size)
             if total_uncompressed > limits.max_decompressed_bytes:
@@ -318,6 +418,8 @@ def list_zip_members(
             zf.close()
 
 
+# Filter a ZIP's ZipMemberInfo list down to safe, non-symlink, non-nested .mb / .spp payloads.
+# References: review_query.ReviewQueryService.run(), ui.PreviewWindow._inspect_zip().
 def eligible_payload_members(
     members: Iterable[ZipMemberInfo],
 ) -> list[ZipMemberInfo]:
@@ -330,13 +432,14 @@ def eligible_payload_members(
             continue
         if not is_allowed_payload_filename(m.basename):
             continue
-        # Nested zip: skip in initial implementation
         if m.basename.lower().endswith(".zip"):
             continue
         result.append(m)
     return result
 
 
+# Stream only the chosen ZIP members into `destination_dir` via sibling `.partial` files + atomic rename.
+# References: download_manager.DownloadManager.execute(), tests/test_archive.py.
 def extract_selected_members(
     archive: Path,
     selections: list[tuple[int, str]],
@@ -400,7 +503,7 @@ def extract_selected_members(
             if dest.exists():
                 raise ArchiveError(f"Refusing to overwrite existing file: {dest}")
 
-            # Stream to a sibling partial file then rename
+            # Stream member bytes to a sibling `.partial` file, verify size cap, then atomically rename.
             partial = destination_dir / f".{final_name}.partial"
             if partial.exists():
                 partial.unlink()
@@ -419,7 +522,7 @@ def extract_selected_members(
                         out.write(chunk)
                         if progress:
                             progress(final_name, bytes_written, info.file_size)
-                # CRC is validated by zipfile when the member is fully read
+                # zipfile validates member CRC once the stream finishes reading.
                 os_replace = __import__("os").replace
                 os_replace(str(partial), str(dest))
                 written.append((index, dest))
@@ -433,6 +536,7 @@ def extract_selected_members(
     return written
 
 
+# Open a Path, raw bytes, or seekable BinaryIO as a zipfile.ZipFile and track ownership for cleanup.
 def _open_zip(archive: Path | BinaryIO | bytes) -> tuple[zipfile.ZipFile, bool]:
     if isinstance(archive, Path):
         return zipfile.ZipFile(archive, "r"), True
@@ -441,6 +545,7 @@ def _open_zip(archive: Path | BinaryIO | bytes) -> tuple[zipfile.ZipFile, bool]:
     return zipfile.ZipFile(archive, "r"), False
 
 
+# Stream an archive into the AppData staging folder while enforcing a hard byte limit.
 def copy_archive_to_staging(
     source: Path | BinaryIO,
     staging_path: Path,

@@ -1,19 +1,24 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click install of Flow Review Downloader for Windows (v12).
+  One-click Windows installer for Flow Review Downloader (v16).
 
-  Finds Python 3.11 or newer (including 3.14) via:
-    1) Optional PythonPath.txt next to Install.bat (full path to python.exe)
-    2) FLOW_REVIEW_PYTHON environment variable
-    3) PATH / registry / common folders (no machine-specific hardcoding)
-       If several usable Pythons exist, picks the newest.
-    4) Prompt: paste path or browse for python.exe
+.DESCRIPTION
+  Purpose:
+    Installs Flow Review Downloader into %LOCALAPPDATA%\Programs\FlowReviewDownloader
+    using an existing workstation Python 3.11+ interpreter (including 3.14), creates
+    a private .venv, installs pinned dependencies, writes a .pth bridge, creates
+    Desktop and Start Menu shortcuts with the bundled icon, and launches the app.
 
-  Does NOT install a second Python. You point it at the workstation copy.
-  Avoids PowerShell -c quoting (that caused SyntaxError: '(' was never closed).
+  Connections:
+    - Invoked by standalone/FlowReviewDownloader/Install.bat.
+    - Copies payload from standalone/FlowReviewDownloader/app/ (flow_review_downloader/,
+      assets/, fixtures/, requirements.txt).
+    - Reads optional PythonPath.txt (modeled on PythonPath.txt.example) or
+      FLOW_REVIEW_PYTHON env var before auto-detecting workstation Python.
+    - Removed cleanly by standalone/FlowReviewDownloader/Uninstall.ps1.
 
-  NOTE: Keep this file ASCII-only for Windows PowerShell 5.1.
+  NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 compatibility.
 #>
 [CmdletBinding()]
 param(
@@ -21,6 +26,7 @@ param(
     [switch]$NoLaunch
 )
 
+# Configure strict error handling and compute package, payload, and target install paths.
 $ErrorActionPreference = "Stop"
 $PackageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PayloadRoot = Join-Path $PackageRoot "app"
@@ -29,10 +35,12 @@ $IconPath = Join-Path $InstallRoot "assets\Review_Downloader.ico"
 $Launcher = Join-Path $InstallRoot "launch.bat"
 $PythonPathFile = Join-Path $PackageRoot "PythonPath.txt"
 
+# Colored console status helpers for consistent installer output.
 function Write-Info([string]$msg) { Write-Host ("  " + $msg) -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host ("  " + $msg) -ForegroundColor Green }
 function Write-Warn([string]$msg) { Write-Host ("  " + $msg) -ForegroundColor Yellow }
 
+# Reload Machine and User PATH from the Windows registry into this PowerShell process.
 function Refresh-ProcessPath {
     $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $user = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -41,9 +49,8 @@ function Refresh-ProcessPath {
     $env:Path = $machine + ";" + $user
 }
 
-# Run python.exe without PowerShell call-operator / stderr quirks.
-# PS 5.1 + $ErrorActionPreference=Stop treats native stderr redirects as
-# terminating errors, which made healthy python.exe look "unrunnable".
+# Execute a short Python probe via a temporary .py file and Start-Process to avoid
+# PowerShell 5.1 -c quoting bugs and $ErrorActionPreference=Stop stderr traps.
 function Invoke-PythonCapture {
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
@@ -106,6 +113,7 @@ function Invoke-PythonCapture {
     return [pscustomobject]$result
 }
 
+# Convert a dotted version label (e.g. "3.14.0") into an integer rank for newest-first sorting.
 function Convert-VersionToNumber([string]$Label) {
     if (-not $Label) { return 0 }
     $parts = $Label.Split('.')
@@ -116,6 +124,7 @@ function Convert-VersionToNumber([string]$Label) {
     return (($maj * 1000000) + ($min * 1000) + $pat)
 }
 
+# Query a candidate python.exe for its "major.minor.patch" version string.
 function Get-PythonVersionLabel([string]$Exe) {
     # Avoid % formatting (cmd-style env expansion risk) and PS stderr traps.
     $r = Invoke-PythonCapture -Exe $Exe -Code "import sys; print(str(sys.version_info[0])+'.'+str(sys.version_info[1])+'.'+str(sys.version_info[2]))"
@@ -126,6 +135,7 @@ function Get-PythonVersionLabel([string]$Exe) {
     return ""
 }
 
+# Return human-readable diagnostics explaining why a candidate python.exe succeeded or failed to run.
 function Get-PythonProbeDetail([string]$Exe) {
     $r = Invoke-PythonCapture -Exe $Exe -Code "import sys; print(str(sys.version_info[0])+'.'+str(sys.version_info[1])+'.'+str(sys.version_info[2]))"
     if ($r.Error) { return ("launch error: " + $r.Error) }
@@ -140,6 +150,7 @@ function Get-PythonProbeDetail([string]$Exe) {
     return "ran but produced no version output"
 }
 
+# Verify a candidate interpreter is not a WindowsApps stub and reports Python 3.11 or newer.
 function Test-PythonVersion([string]$Exe) {
     try {
         if (-not $Exe) { return $false }
@@ -157,12 +168,14 @@ function Test-PythonVersion([string]$Exe) {
     }
 }
 
+# Verify a candidate python.exe includes Tkinter (required for the desktop GUI).
 function Test-PythonHasTk([string]$Exe) {
     $r = Invoke-PythonCapture -Exe $Exe -Code "import tkinter; print('TK_OK')"
     if ($r.Error) { return $false }
     return (($r.StdOut + $r.StdErr) -match 'TK_OK')
 }
 
+# Normalize a user-supplied file or folder path into a concrete python.exe path if it exists.
 function Resolve-PythonCandidate([string]$PathOrDir) {
     if (-not $PathOrDir) { return $null }
     $p = $PathOrDir.Trim().Trim('"')
@@ -176,6 +189,7 @@ function Resolve-PythonCandidate([string]$PathOrDir) {
     return $null
 }
 
+# Validate a chosen python.exe against existence, non-stub, Python 3.11+, and Tkinter checks.
 function Assert-UsablePython([string]$Exe) {
     if (-not $Exe) { throw "No python.exe path provided." }
     if ($Exe -match 'WindowsApps') {
@@ -198,6 +212,7 @@ function Assert-UsablePython([string]$Exe) {
     return $Exe
 }
 
+# Enumerate installed Python interpreters registered under HKCU/HKLM PythonCore registry keys.
 function Find-PythonFromRegistry {
     $roots = @(
         "HKCU:\Software\Python\PythonCore",
@@ -228,6 +243,7 @@ function Find-PythonFromRegistry {
     return $found
 }
 
+# Gather deduplicated python.exe candidates from registry, py launcher, PATH, and standard Windows install trees.
 function Get-PythonCandidates {
     Refresh-ProcessPath
     $candidates = New-Object System.Collections.Generic.List[string]
@@ -299,6 +315,7 @@ function Get-PythonCandidates {
     return @($candidates | Select-Object -Unique)
 }
 
+# Print a diagnostic table showing every auto-detected Python candidate and its version/Tkinter status.
 function Show-PythonDiagnostics {
     $cands = Get-PythonCandidates
     if (-not $cands -or $cands.Count -eq 0) {
@@ -322,6 +339,7 @@ function Show-PythonDiagnostics {
     }
 }
 
+# Read an optional user-created PythonPath.txt next to Install.bat to override auto-detection.
 function Read-PythonPathFile {
     if (-not (Test-Path -LiteralPath $PythonPathFile)) { return $null }
     $line = (Get-Content -LiteralPath $PythonPathFile -ErrorAction SilentlyContinue |
@@ -331,6 +349,7 @@ function Read-PythonPathFile {
     return (Resolve-PythonCandidate $line)
 }
 
+# Open a native Windows file picker so the user can browse directly to python.exe.
 function Browse-ForPython {
     try {
         Add-Type -AssemblyName System.Windows.Forms | Out-Null
@@ -350,6 +369,7 @@ function Browse-ForPython {
     return $null
 }
 
+# Interactively prompt the user to paste or browse for python.exe and persist a valid pick to PythonPath.txt.
 function Prompt-ForPython {
     Write-Host ""
     Write-Host "  Could not auto-select a usable Python (need 3.11+ with tkinter)."
@@ -396,6 +416,7 @@ function Prompt-ForPython {
     }
 }
 
+# Resolve a usable Python 3.11+ interpreter with Tkinter in priority order: param -> PythonPath.txt -> env -> newest auto-detected -> prompt.
 function Ensure-Python {
     # 1) -PythonExe argument
     if ($PythonExe) {
@@ -468,6 +489,7 @@ function Ensure-Python {
     return (Prompt-ForPython)
 }
 
+# Copy the bundled application tree (app/) into %LOCALAPPDATA%\Programs\FlowReviewDownloader while excluding caches.
 function Copy-Payload {
     if (-not (Test-Path $PayloadRoot)) {
         throw "Package is incomplete - missing 'app' folder next to Install.bat."
@@ -487,6 +509,7 @@ function Copy-Payload {
     }
 }
 
+# Create or overwrite a Windows .lnk shortcut pointing to the installed interpreter/launcher with the app icon.
 function New-AppShortcut {
     param(
         [string]$ShortcutPath,
@@ -512,9 +535,10 @@ function New-AppShortcut {
     $sc.Save()
 }
 
-# --- main --------------------------------------------------------------------
+# --- Main install workflow ---------------------------------------------------
+# Print banner, validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v12)" -ForegroundColor White
+Write-Host "  Flow Review Downloader - Install (v16)" -ForegroundColor White
 Write-Host "  =====================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."

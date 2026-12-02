@@ -1,8 +1,19 @@
-"""Category and extension eligibility rules.
+"""Asset category and file extension eligibility rules.
 
-Canonical allowed asset types: Weapons, Environment, Items, Vehicles.
-Character-linked work is always excluded when studio metadata identifies it.
-Unknown / ambiguous categories are excluded pending mapping correction.
+Purpose:
+    Enforces the reviewer's strict allowlist:
+    - Allowed canonical asset categories: Weapons, Environment, Items, Vehicles.
+    - Character-family categories are always excluded.
+    - Ambiguous categories (such as Props unless explicitly enabled) are excluded.
+    - Allowed standalone/extracted payload extensions: `.mb` and `.spp` only.
+    - Prohibits compound executable traps (e.g. `example.mb.exe`) and unsafe ZIP
+      member paths (absolute paths, `..` traversal, Windows drives/UNC).
+
+Connections:
+    - Called by `review_query.py` during preview construction.
+    - Called by `archive_service.py` to filter ZIP members safely before extraction.
+    - Configured from `settings.AppSettings` (`treat_props_as_items`, `category_aliases`).
+    - Verified by `tests/test_filters.py`.
 """
 
 from __future__ import annotations
@@ -14,9 +25,10 @@ from typing import Iterable, Optional
 from .models import ExclusionRecord, SourceFile, SourceKind
 
 
+# Only Maya binary (.mb) and Substance Painter (.spp) payloads are eligible for review download.
 ALLOWED_EXTENSIONS = frozenset({"mb", "spp"})
 
-# Extensions that must never be retrieved as standalone payloads.
+# Explicit denylist of common studio/media/executable formats that must never be downloaded.
 PROHIBITED_STANDALONE_EXTENSIONS = frozenset(
     {
         "png",
@@ -49,9 +61,10 @@ PROHIBITED_STANDALONE_EXTENSIONS = frozenset(
     }
 )
 
+# Canonical category names displayed in the Preview table and accepted for download.
 CANONICAL_ALLOWED = frozenset({"Weapons", "Environment", "Items", "Vehicles"})
 
-# Character-family labels that must always be excluded when identified by metadata.
+# Character-family labels that are always excluded regardless of alias settings.
 CHARACTER_LABELS = frozenset(
     {
         "character",
@@ -67,8 +80,7 @@ CHARACTER_LABELS = frozenset(
     }
 )
 
-# Default alias map — exact match after normalization. Configurable in settings.
-# Do NOT auto-map "Prop"/"Props" to Items unless the studio verifies that alias.
+# Default normalized alias map; "Prop"/"Props" is omitted unless treat_props_as_items is enabled.
 DEFAULT_CATEGORY_ALIASES: dict[str, str] = {
     "weapon": "Weapons",
     "weapons": "Weapons",
@@ -82,19 +94,23 @@ DEFAULT_CATEGORY_ALIASES: dict[str, str] = {
 }
 
 
+# Runtime filter policy built from AppSettings and passed into resolve_category/filter_source_files.
 @dataclass
 class FilterConfig:
     category_aliases: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_CATEGORY_ALIASES)
     )
-    # When True, Prop/Props map to Items (must be verified with studio).
+    # When True, Prop/Props map to Items (opt-in via Settings).
     treat_props_as_items: bool = False
 
 
+# Lowercase and collapse underscores/dashes/whitespace for consistent category lookup.
 def _normalize_label(value: str) -> str:
     return " ".join(value.strip().lower().replace("_", " ").replace("-", " ").split())
 
 
+# Map a raw Flow sg_asset_type value to a canonical allowed category or an exclusion reason.
+# References: review_query.ReviewQueryService, filter_source_files().
 def resolve_category(
     raw_category: Optional[str], config: Optional[FilterConfig] = None
 ) -> tuple[Optional[str], Optional[str]]:
@@ -115,7 +131,7 @@ def resolve_category(
         aliases.setdefault("prop", "Items")
         aliases.setdefault("props", "Items")
 
-    # Exact canonical match (case-insensitive)
+    # Exact canonical match (case-insensitive).
     for canonical in CANONICAL_ALLOWED:
         if label == _normalize_label(canonical):
             return canonical, None
@@ -124,7 +140,7 @@ def resolve_category(
     if mapped in CANONICAL_ALLOWED:
         return mapped, None
 
-    # Ambiguous / unknown — exclude pending mapping correction
+    # Flag Props explicitly so the user knows which Settings toggle controls it.
     if label in {"prop", "props"} and not config.treat_props_as_items:
         return None, (
             f"Ambiguous category '{raw_category}': Props are not auto-mapped to Items "
@@ -134,9 +150,8 @@ def resolve_category(
     return None, f"Unknown or unmapped category: {raw_category}"
 
 
+# Extract only the final lowercase extension (rejects compound traps like example.mb.exe).
 def extension_of(filename: str) -> str:
-    # Use PureWindowsPath so trailing Windows-style names are handled consistently.
-    # Reject compound traps like example.mb.exe by requiring the final suffix only.
     name = PureWindowsPath(filename).name
     if not name or name.endswith(".") or name.startswith("."):
         return ""
@@ -145,21 +160,25 @@ def extension_of(filename: str) -> str:
     return name.rsplit(".", 1)[-1].lower()
 
 
+# Return True only if filename has an approved payload extension (.mb or .spp) and is not executable.
 def is_allowed_payload_filename(filename: str) -> bool:
     ext = extension_of(filename)
     if ext not in ALLOWED_EXTENSIONS:
         return False
-    # Belt-and-suspenders: reject names that also look like executables etc.
+    # Belt-and-suspenders guard against executable endings.
     lower = filename.lower()
     if lower.endswith(".exe") or lower.endswith(".bat") or lower.endswith(".cmd"):
         return False
     return True
 
 
+# Return True when filename ends in .zip (case-insensitive).
 def is_zip_filename(filename: str) -> bool:
     return extension_of(filename) == "zip"
 
 
+# Classify a filename as 'payload', 'zip', or 'prohibited' with a human-readable reason.
+# References: review_query.ReviewQueryService, filter_source_files().
 def classify_filename(
     filename: str,
 ) -> tuple[str, Optional[str]]:
@@ -176,6 +195,8 @@ def classify_filename(
     return "prohibited", f"Unapproved extension .{ext}: {filename}"
 
 
+# Filter candidate SourceFiles by category first, then extension/kind, returning (kept, exclusions).
+# References: review_query.ReviewQueryService.run().
 def filter_source_files(
     candidates: Iterable[SourceFile],
     config: Optional[FilterConfig] = None,
@@ -198,7 +219,7 @@ def filter_source_files(
             )
             continue
 
-        # Rebuild with canonical category for downstream consistency
+        # Normalize the asset category label on the SourceFile for consistent UI grouping/sorting.
         asset = src.asset
         if asset.category != canonical:
             from .models import AssetRef
@@ -231,6 +252,7 @@ def filter_source_files(
                 notes=src.notes,
             )
 
+        # Unresolved ZIP rows are allowed into the unresolved section only if they end in .zip.
         if src.kind == SourceKind.UNRESOLVED_ZIP:
             if not is_zip_filename(src.filename):
                 exclusions.append(
@@ -245,6 +267,7 @@ def filter_source_files(
             kept.append(src)
             continue
 
+        # ZIP member rows must match an allowed payload extension (.mb / .spp).
         if src.kind == SourceKind.ZIP_MEMBER:
             kind, why = classify_filename(src.filename)
             if kind != "payload":
@@ -260,7 +283,7 @@ def filter_source_files(
             kept.append(src)
             continue
 
-        # Direct
+        # Direct standalone files must be approved payloads (never uninspected ZIPs or prohibited media).
         kind, why = classify_filename(src.filename)
         if kind == "zip":
             # Direct ZIP without member list should be expressed as UNRESOLVED_ZIP upstream.
@@ -289,9 +312,11 @@ def filter_source_files(
     return kept, exclusions
 
 
+# Validate a ZIP entry's internal path against zip-slip/traversal/UNC/drive injection and return its basename.
+# References: archive_service.list_zip_members(), archive_service.eligible_payload_members().
 def zip_member_safe_name(member_name: str) -> Optional[str]:
     """Return basename if the ZIP member path is safe; else None."""
-    # Reject absolute / drive / UNC / traversal before any extraction.
+    # Reject absolute paths, Windows drives, UNC paths, and '..' segments before extraction.
     raw = member_name.replace("\\", "/")
     if not raw or raw.endswith("/"):
         return None
@@ -301,7 +326,6 @@ def zip_member_safe_name(member_name: str) -> Optional[str]:
     parts = posix.parts
     if any(p in ("..", "") for p in parts):
         return None
-    # Windows drive / UNC style sneaking in
     if ":" in raw or raw.startswith("//") or raw.startswith("\\\\"):
         return None
     name = posix.name

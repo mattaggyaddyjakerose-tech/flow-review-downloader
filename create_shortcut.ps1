@@ -1,17 +1,24 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Create or update the desktop shortcut "Flow Review Downloader.lnk".
+  Create or update the Desktop shortcut "Flow Review Downloader.lnk" for a repo checkout.
 
 .DESCRIPTION
-  Idempotent. Targets launch.bat with working directory = repo root and
-  IconLocation = absolute path to assets\Review_Downloader.ico, index 0.
+  Purpose:
+    Idempotently writes a Windows .lnk shortcut on the user's Desktop pointing
+    at launch.bat with the repository root as working directory and the bundled
+    assets\Review_Downloader.ico icon.
+
+  Connections:
+    - Targets launch.bat (which launches .venv\Scripts\pythonw.exe -m flow_review_downloader).
+    - Uses assets\Review_Downloader.ico (matched by ui.apply_window_icon()).
 #>
 [CmdletBinding()]
 param(
     [string]$InstallRoot = ""
 )
 
+# Resolve target install root, launcher script, icon path, and Desktop shortcut path.
 $ErrorActionPreference = "Stop"
 $Root = if ($InstallRoot) { $InstallRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $Root = (Resolve-Path $Root).Path
@@ -21,28 +28,31 @@ $icon = Join-Path $Root "assets\Review_Downloader.ico"
 $desktop = [Environment]::GetFolderPath("Desktop")
 $shortcutPath = Join-Path $desktop "Flow Review Downloader.lnk"
 
+# Validate launcher existence and check whether the custom icon is available.
 if (-not (Test-Path $launcher)) {
     throw "Launcher not found: $launcher"
 }
 
 if (-not (Test-Path $icon)) {
-    Write-Warning "Supplied icon missing: $icon — shortcut will be created without a custom icon."
+    Write-Warning "Supplied icon missing: $icon - shortcut will be created without a custom icon."
     $iconLocation = $null
 } else {
     $iconLocation = "$icon,0"
 }
 
+# Create or overwrite the WScript.Shell .lnk shortcut pointing to launch.bat.
 $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($shortcutPath)
 $sc.TargetPath = $launcher
 $sc.WorkingDirectory = $Root
-$sc.WindowStyle = 7  # Minimized — launch.bat starts pythonw without an extra console when possible
+$sc.WindowStyle = 7  # Minimized - launch.bat starts pythonw without an extra console when possible
 $sc.Description = "Autodesk Flow Daily Review Downloader"
 if ($iconLocation) {
     $sc.IconLocation = $iconLocation
 }
 $sc.Save()
 
+# Report the final shortcut metadata to the user.
 Write-Host "Shortcut updated: $shortcutPath"
 Write-Host "  Target:  $launcher"
 Write-Host "  Working: $Root"

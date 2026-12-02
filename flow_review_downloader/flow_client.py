@@ -1,7 +1,25 @@
-"""Flow / ShotGrid client interface, live adapter, schema discovery, and auth.
+"""Flow / ShotGrid read-only API client, schema discovery, and Create launcher.
 
-Uses shotgun_api3 when available. Field names in queue mapping are candidates
-until schema discovery confirms them for the studio site.
+Purpose:
+    Defines the abstract `FlowClient` contract and the production
+    `LiveFlowClient` adapter built on `shotgun_api3`. Authenticates via Autodesk
+    ID session tokens or Script API keys, discovers studio schemas, queries the
+    reviewer's pending review queue matching Flow Create (`Task.task_reviewers`
+    -> `Version.sg_task` plus Version/Note/PublishedFile/Attachment links),
+    performs read-only HTTP Range ZIP inspections and 1-byte file-size probes,
+    downloads files using ShotGrid's auth cookie opener when fetching from the
+    Flow host, and launches or focuses Autodesk Flow Create without spawning
+    duplicate Port 9006 instances.
+
+Connections:
+    - Instantiated via `create_client()` from `main.py` and `ui.AppController`.
+    - Subclassed for offline mode by `mock_flow_client.MockFlowClient`.
+    - Consumed by `review_query.ReviewQueryService` for read-only scans and by
+      `ui.PreviewWindow._download()` / `download_manager.DownloadManager` for
+      file transfers.
+    - Uses `autodesk_auth.py`, `archive_service.py`, `download_manager.py`,
+      `models.py`, and `settings.py`.
+    - Verified by `tests/test_live_flow_scan.py`.
 """
 
 from __future__ import annotations
@@ -15,6 +33,7 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+import urllib.request
 from urllib.parse import urlparse
 
 from .models import ProjectInfo, ReviewerInfo, SchemaDiagnostic, SourceFile
@@ -29,53 +48,67 @@ from .settings import (
 log = logging.getLogger(__name__)
 
 
+# Base exception for Flow/ShotGrid client errors.
 class FlowError(Exception):
     pass
 
 
+# Raised when Flow rejects credentials or an authentication prerequisite is missing.
 class FlowAuthError(FlowError):
     pass
 
 
+# Signals that the stored Autodesk ID session token is missing or expired (prompts re-sign-in).
 class FlowSessionExpiredError(FlowAuthError):
     """Autodesk ID browser session is missing or expired — summon Autodesk ID login."""
 
 
+# Signals that Flow transport is authenticated, but no HumanUser reviewer is chosen yet.
 class FlowReviewerRequiredError(FlowAuthError):
     """Transport is authenticated to Flow, but no HumanUser reviewer is selected yet."""
 
 
+# Abstract read-only interface implemented by LiveFlowClient and MockFlowClient.
+# References: review_query.ReviewQueryService, ui.AppController.
 class FlowClient(ABC):
     """Read-only Flow Production Tracking client."""
 
+    # Authenticate and return the active reviewer.
     @abstractmethod
     def connect(self) -> ReviewerInfo:
         ...
 
+    # Return non-template projects visible to the authenticated user/script.
     @abstractmethod
     def list_projects(self) -> list[ProjectInfo]:
         ...
 
+    # Look up one project by numeric ID.
     @abstractmethod
     def get_project(self, project_id: int) -> Optional[ProjectInfo]:
         ...
 
+    # Return the currently bound HumanUser reviewer.
     @abstractmethod
     def current_reviewer(self) -> ReviewerInfo:
         ...
 
+    # List active HumanUser accounts matching an optional search string.
     @abstractmethod
     def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
         """Return HumanUser reviewers (optionally filtered by name/login)."""
 
+    # Verify site connectivity and auth without requiring a pre-selected reviewer.
     @abstractmethod
     def test_connection(self) -> tuple[bool, str, Optional[ReviewerInfo]]:
         """Verify connection without requiring a reviewer. Returns (ok, message, auto_reviewer)."""
 
+    # Inspect Flow entity/field schema for --diagnose and Settings diagnostics.
     @abstractmethod
     def discover_schema(self) -> SchemaDiagnostic:
         ...
 
+    # Query versions/tasks awaiting this reviewer within the requested UTC window.
     @abstractmethod
     def find_review_sources(
         self,
@@ -87,12 +120,14 @@ class FlowClient(ABC):
     ) -> list[dict[str, Any]]:
         """Return raw review-linked source records for the query layer."""
 
+    # Download a direct file or parent ZIP archive into a staging destination path.
     @abstractmethod
     def download_attachment_to(
         self, source: SourceFile, dest: Path, progress=None, cancel_check=None
     ) -> Path:
         ...
 
+    # Read a ZIP's central directory without downloading payloads (optional capability).
     def inspect_zip_metadata(
         self, source: SourceFile, limits=None
     ) -> Optional[tuple[list[Any], Optional[int]]]:
@@ -102,11 +137,19 @@ class FlowClient(ABC):
         """
         return None
 
+    # Probe remote or local file byte size without downloading the file body.
+    def probe_file_size(self, source: SourceFile) -> Optional[int]:
+        """Return known or probed byte size for a direct/archive file (read-only)."""
+        return source.size_bytes
+
+    # Launch or bring forward the local Autodesk Flow Create desktop app.
     @abstractmethod
     def launch_create(self) -> tuple[bool, str]:
         """Open or bring forward Flow Create. Returns (ok, message)."""
 
 
+# Factory returning MockFlowClient in Demo Mode or LiveFlowClient for live Flow sites.
+# References: main.main(), ui.AppController.
 def create_client(settings: AppSettings) -> FlowClient:
     if settings.demo_mode:
         from .mock_flow_client import MockFlowClient
@@ -115,9 +158,12 @@ def create_client(settings: AppSettings) -> FlowClient:
     return LiveFlowClient(settings)
 
 
+# Production read-only Flow client backed by shotgun_api3 and authenticated HTTP fetches.
+# References: review_query.ReviewQueryService, autodesk_auth.resolve_session_reviewer().
 class LiveFlowClient(FlowClient):
     """Production adapter using shotgun_api3 (read-only usage)."""
 
+    # Initialize client state, optional temporary secret override (for Test Connection), and schema cache.
     def __init__(
         self, settings: AppSettings, secret_override: Optional[str] = None
     ) -> None:
@@ -130,6 +176,7 @@ class LiveFlowClient(FlowClient):
         self._field_cache: dict[str, dict[str, Any]] = {}
         self.last_scan_diagnostics: list[str] = []
 
+    # Open and validate a shotgun_api3.Shotgun connection (session token, script key, or legacy user).
     def _connect_transport(self):
         """Establish and verify the shotgun_api3 session without requiring reviewer_id."""
         if self._sg is not None:
@@ -231,9 +278,11 @@ class LiveFlowClient(FlowClient):
                 ) from exc
             raise FlowAuthError(f"Authentication to {site} failed: {exc}") from exc
 
+    # Ensure an active shotgun_api3 connection exists before running any Flow query.
     def _require(self):
         return self._connect_transport()
 
+    # Resolve the HumanUser who owns the current Autodesk ID session token (used after browser sign-in).
     def resolve_authenticated_user(
         self, hint_user_id: Optional[int] = None
     ) -> Optional[ReviewerInfo]:
@@ -252,6 +301,7 @@ class LiveFlowClient(FlowClient):
             )
         return None
 
+    # Resolve the active reviewer from stored reviewer_id, session identity, or user login.
     def _resolve_reviewer(self, sg) -> Optional[ReviewerInfo]:
         if self.settings.reviewer_id:
             user = sg.find_one(
@@ -294,6 +344,7 @@ class LiveFlowClient(FlowClient):
                 )
         return None
 
+    # Connect transport and ensure a valid HumanUser reviewer is bound (raises FlowReviewerRequiredError otherwise).
     def connect(self) -> ReviewerInfo:
         sg = self._connect_transport()
         resolved = self._resolve_reviewer(sg)
@@ -309,6 +360,7 @@ class LiveFlowClient(FlowClient):
         self._reviewer = resolved
         return self._reviewer
 
+    # Run a read-only connection check for Settings -> Test Connection (counts projects + auto-matches reviewer).
     def test_connection(self) -> tuple[bool, str, Optional[ReviewerInfo]]:
         try:
             sg = self._connect_transport()
@@ -323,6 +375,7 @@ class LiveFlowClient(FlowClient):
         except Exception as exc:
             return False, str(exc), None
 
+    # Fetch all non-template Flow Projects sorted alphabetically by name.
     def list_projects(self) -> list[ProjectInfo]:
         sg = self._require()
         rows = sg.find(
@@ -336,6 +389,7 @@ class LiveFlowClient(FlowClient):
             for r in rows
         ]
 
+    # Look up a single Flow Project by ID (returns None if deleted or inaccessible).
     def get_project(self, project_id: int) -> Optional[ProjectInfo]:
         sg = self._require()
         row = sg.find_one(
@@ -345,12 +399,14 @@ class LiveFlowClient(FlowClient):
             return None
         return ProjectInfo(id=row["id"], name=row.get("name") or "", code=row.get("code"))
 
+    # Return the active HumanUser reviewer, connecting first if needed.
     def current_reviewer(self) -> ReviewerInfo:
         if self._reviewer is None:
             self.connect()
         assert self._reviewer is not None
         return self._reviewer
 
+    # Query active Flow HumanUsers (up to 200) for the Reviewer picker dialog.
     def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
         sg = self._require()
         q = (query or "").strip()
@@ -386,6 +442,7 @@ class LiveFlowClient(FlowClient):
             for r in rows
         ]
 
+    # Cache and return schema_field_read(entity_type) metadata so repeated scans avoid redundant RPCs.
     def _entity_fields(self, sg: Any, entity_type: str) -> dict[str, Any]:
         if entity_type not in self._field_cache:
             try:
@@ -395,6 +452,7 @@ class LiveFlowClient(FlowClient):
                 self._field_cache[entity_type] = {}
         return self._field_cache[entity_type]
 
+    # Normalize a ShotGrid datetime, date, or ISO string into a timezone-aware UTC datetime.
     @staticmethod
     def _parse_timestamp(value: Any) -> Optional[datetime]:
         if value is None:
@@ -416,6 +474,7 @@ class LiveFlowClient(FlowClient):
                 return None
         return None
 
+    # Paginate through sg.find() results deterministically in ascending ID order up to max_pages.
     @staticmethod
     def _sg_find_all(
         sg: Any,
@@ -444,6 +503,7 @@ class LiveFlowClient(FlowClient):
             page += 1
         return rows
 
+    # Intersect configured pending statuses with live Version.sg_status_list schema values ("rev", "Pending Review").
     def _resolve_pending_status_codes(
         self, ver_fields: dict[str, Any]
     ) -> list[str]:
@@ -469,6 +529,7 @@ class LiveFlowClient(FlowClient):
 
         return detected or configured
 
+    # Inspect the live Flow site schema and return a SchemaDiagnostic summary for Settings / --diagnose.
     def discover_schema(self) -> SchemaDiagnostic:
         sg = self._require()
         reviewer: Optional[ReviewerInfo] = None
@@ -526,6 +587,8 @@ class LiveFlowClient(FlowClient):
             queue_mapping_ok=queue_ok,
         )
 
+    # Discover pending-review versions matching Flow Create's My Reviews queue and batch-enrich linked files.
+    # References: review_query.ReviewQueryService.run(), _enrich_versions_with_files().
     def find_review_sources(
         self,
         project_id: int,
@@ -715,6 +778,10 @@ class LiveFlowClient(FlowClient):
                 raw_ts = task_obj.get("updated_at")
 
             ts = self._parse_timestamp(raw_ts)
+            if ts is not None:
+                row["_review_timestamp_utc"] = ts.astimezone(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
             if ts is None:
                 if include_overdue:
                     in_window.append(row)
@@ -744,6 +811,8 @@ class LiveFlowClient(FlowClient):
 
         return self._enrich_versions_with_files(sg, in_window, tasks_by_id)
 
+    # Batch-fetch Assets, PublishedFiles, Attachments, and Note attachments for the matched Versions.
+    # References: find_review_sources(), review_query.ReviewQueryService._sources_from_live_rows().
     def _enrich_versions_with_files(
         self,
         sg: Any,
@@ -797,6 +866,8 @@ class LiveFlowClient(FlowClient):
                     "task",
                     "entity",
                     "version_number",
+                    "file_size",
+                    "sg_file_size",
                     "created_at",
                 )
                 if f in pf_fields
@@ -933,7 +1004,17 @@ class LiveFlowClient(FlowClient):
 
             for pf in linked_pfs:
                 path_info = pf.get("path") if isinstance(pf.get("path"), dict) else {}
+                pf_att_id = (
+                    int(path_info["id"])
+                    if path_info.get("type") == "Attachment" and path_info.get("id")
+                    else None
+                )
                 url = str(path_info.get("url") or "").strip() or None
+                if not url and pf_att_id and hasattr(sg, "get_attachment_download_url"):
+                    try:
+                        url = sg.get_attachment_download_url(path_info) or None
+                    except Exception:
+                        pass
                 local_path = (
                     str(
                         path_info.get("local_path_windows")
@@ -950,6 +1031,13 @@ class LiveFlowClient(FlowClient):
                 )
                 if not fname:
                     continue
+                pf_size_raw = (
+                    pf.get("file_size")
+                    or pf.get("sg_file_size")
+                    or path_info.get("file_size")
+                    or path_info.get("size")
+                )
+                pf_size = int(pf_size_raw) if isinstance(pf_size_raw, (int, float)) and pf_size_raw > 0 else None
                 pf_total += 1
                 resolved.append(
                     {
@@ -957,8 +1045,9 @@ class LiveFlowClient(FlowClient):
                         "filename": fname,
                         "download_url": url,
                         "local_path": local_path,
+                        "attachment_id": pf_att_id,
                         "published_file_id": int(pf["id"]),
-                        "size_bytes": None,
+                        "size_bytes": pf_size,
                         "origin": "PublishedFile",
                     }
                 )
@@ -1025,6 +1114,7 @@ class LiveFlowClient(FlowClient):
         )
         return versions
 
+    # Build the HTTP host allowlist covering the Flow site, Autodesk/ShotGrid, S3, and CloudFront.
     def _approved_hosts(self) -> list[str]:
         hosts = list(self.settings.approved_download_hosts)
         if not hosts and self.settings.site_url:
@@ -1038,6 +1128,7 @@ class LiveFlowClient(FlowClient):
                 hosts.append("cloudfront.net")
         return hosts
 
+    # Resolve (local_path, download_url) for a SourceFile, refreshing expired Flow links on demand.
     def _resolve_download_target(
         self, source: SourceFile, *, force_refresh: bool = False
     ) -> tuple[Optional[str], Optional[str]]:
@@ -1076,6 +1167,16 @@ class LiveFlowClient(FlowClient):
                 if pf:
                     path_info = pf.get("path") or {}
                     url = str(path_info.get("url") or "").strip() or None
+                    if (
+                        not url
+                        and path_info.get("type") == "Attachment"
+                        and path_info.get("id")
+                        and hasattr(sg, "get_attachment_download_url")
+                    ):
+                        try:
+                            url = sg.get_attachment_download_url(path_info) or None
+                        except Exception:
+                            pass
                     if not local_path:
                         local_path = (
                             str(
@@ -1088,6 +1189,37 @@ class LiveFlowClient(FlowClient):
                         )
         return local_path, url
 
+    # Attach ShotGrid's domain-scoped _session_id cookie opener when fetching from the Flow server host.
+    # References: shotgun_api3.Shotgun.get_auth_cookie_handler(), download_manager.http_fetch_to_path().
+    def _build_http_opener(self, url: str):
+        """Return a urllib opener carrying the ShotGrid auth cookie when fetching from the Flow host."""
+        sg = self._sg
+        if sg is None:
+            return None
+        target_host = (urlparse(url or "").hostname or "").lower()
+        if not target_host:
+            return None
+        flow_hosts = set()
+        site_host = (urlparse(self.settings.site_url or "").hostname or "").lower()
+        if site_host:
+            flow_hosts.add(site_host)
+        cfg_server = str(getattr(getattr(sg, "config", None), "server", "") or "").lower()
+        if cfg_server:
+            flow_hosts.add(cfg_server.split(":")[0])
+        if target_host not in flow_hosts:
+            return None
+        try:
+            if hasattr(sg, "get_auth_cookie_handler"):
+                cookie_handler = sg.get_auth_cookie_handler()
+                if hasattr(sg, "_build_opener"):
+                    return sg._build_opener(cookie_handler)
+                return urllib.request.build_opener(cookie_handler)
+        except Exception as exc:
+            log.debug("Could not attach Flow auth cookie handler for %s: %s", target_host, exc)
+        return None
+
+    # Inspect a local or remote ZIP's Central Directory without downloading payloads (retries once on 403/400).
+    # References: archive_service.inspect_remote_zip_members(), review_query.ReviewQueryService.run().
     def inspect_zip_metadata(
         self, source: SourceFile, limits=None
     ) -> Optional[tuple[list[Any], Optional[int]]]:
@@ -1124,6 +1256,7 @@ class LiveFlowClient(FlowClient):
                 url,
                 approved_hosts=hosts,
                 limits=limits,
+                opener=self._build_http_opener(url),
             )
         except ArchiveError as exc:
             # Retry once with a fresh Flow pre-signed URL if S3 returned 403/400
@@ -1137,6 +1270,7 @@ class LiveFlowClient(FlowClient):
                             fresh_url,
                             approved_hosts=hosts,
                             limits=limits,
+                            opener=self._build_http_opener(fresh_url),
                         )
                 except Exception:
                     pass
@@ -1146,6 +1280,60 @@ class LiveFlowClient(FlowClient):
             log.info("Remote ZIP range inspect fallback for %s: %s", source.filename, exc)
             return None
 
+    # Probe remote or local file byte size via 1-byte HTTP Range GET (retries once with refreshed Flow URL).
+    # References: archive_service.probe_remote_file_size(), review_query.ReviewQueryService._fill_missing_sizes().
+    def probe_file_size(self, source: SourceFile) -> Optional[int]:
+        """Probe remote/local file byte size without downloading payloads."""
+        if source.size_bytes is not None and source.size_bytes > 0:
+            return source.size_bytes
+        from .archive_service import ArchiveError, probe_remote_file_size
+
+        try:
+            local_path, url = self._resolve_download_target(source)
+        except Exception as exc:
+            log.debug("Size probe target lookup failed for %s: %s", source.source_id, exc)
+            return None
+
+        if local_path:
+            lp = Path(local_path)
+            if lp.is_file():
+                try:
+                    self._check_trusted_local(lp)
+                    return lp.stat().st_size
+                except Exception:
+                    return None
+
+        if not url:
+            return None
+
+        hosts = self._approved_hosts()
+        try:
+            return probe_remote_file_size(
+                url,
+                approved_hosts=hosts,
+                opener=self._build_http_opener(url),
+            )
+        except ArchiveError as exc:
+            if ("HTTP 403" in str(exc) or "HTTP 400" in str(exc)) and (
+                source.attachment_id or source.published_file_id
+            ):
+                try:
+                    _, fresh_url = self._resolve_download_target(source, force_refresh=True)
+                    if fresh_url and fresh_url != url:
+                        return probe_remote_file_size(
+                            fresh_url,
+                            approved_hosts=hosts,
+                            opener=self._build_http_opener(fresh_url),
+                        )
+                except Exception:
+                    pass
+            log.debug("Remote size probe failed for %s: %s", source.filename, exc)
+            return None
+        except Exception as exc:
+            log.debug("Remote size probe failed for %s: %s", source.filename, exc)
+            return None
+
+    # Verify that a local/UNC file path lies inside settings.trusted_network_roots when configured.
     def _check_trusted_local(self, path: Path) -> None:
         roots = [Path(r) for r in self.settings.trusted_network_roots]
         if roots:
@@ -1158,6 +1346,8 @@ class LiveFlowClient(FlowClient):
                     continue
             raise FlowError(f"Local path is outside trusted roots: {path}")
 
+    # Copy from trusted local storage or download over HTTPS (with Flow auth cookies & 403 URL refresh).
+    # References: download_manager.http_fetch_to_path(), _build_http_opener().
     def download_attachment_to(
         self, source: SourceFile, dest: Path, progress=None, cancel_check=None
     ) -> Path:
@@ -1174,7 +1364,14 @@ class LiveFlowClient(FlowClient):
             return dest
 
         if not url:
+            if local_path:
+                raise FlowError(f"Local studio path not accessible from this PC: {local_path}")
             raise FlowError(f"No downloadable URL for source {source.source_id}")
+
+        if url.lower().startswith("file://"):
+            if local_path:
+                raise FlowError(f"Local studio path not accessible from this PC: {local_path}")
+            raise FlowError(f"Source is a local-only file link not accessible from this PC: {url}")
 
         hosts = self._approved_hosts()
         try:
@@ -1186,6 +1383,7 @@ class LiveFlowClient(FlowClient):
                 progress=progress,
                 expected_size=source.size_bytes,
                 filename=source.filename,
+                opener=self._build_http_opener(url),
             )
         except IOError as exc:
             # Refresh short-lived Flow S3 pre-signed URL once on HTTP 403/400
@@ -1202,13 +1400,16 @@ class LiveFlowClient(FlowClient):
                         progress=progress,
                         expected_size=source.size_bytes,
                         filename=source.filename,
+                        opener=self._build_http_opener(fresh_url),
                     )
             raise
 
+    # Launch or bring forward local Autodesk Flow Create using the configured path.
     def launch_create(self) -> tuple[bool, str]:
         return launch_flow_create(self.settings.create_launch_path)
 
 
+# Probe whether a loopback TCP port (such as Flow Create's port 9006) is already listening.
 def _is_local_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.15) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -1217,6 +1418,7 @@ def _is_local_port_listening(port: int, host: str = "127.0.0.1", timeout: float 
         return False
 
 
+# Detect an already-running Flow Create process on Windows (port 9006 or tasklist check) to avoid duplicates.
 def _is_flow_create_running(configured_path: str = "") -> bool:
     """Detect an already-running Flow Create / ShotGrid Create instance on Windows.
 
@@ -1256,6 +1458,7 @@ def _is_flow_create_running(configured_path: str = "") -> bool:
     return False
 
 
+# Restore and foreground an already-open Flow Create desktop window on Windows via Win32 EnumWindows.
 def _focus_existing_create_window() -> bool:
     """Best-effort bring an existing Flow Create window to the foreground on Windows."""
     if not sys.platform.startswith("win"):
@@ -1294,6 +1497,8 @@ def _focus_existing_create_window() -> bool:
     return False
 
 
+# Open Autodesk Flow Create from configured or standard Windows install paths, reusing any running instance.
+# References: ui.AppController._on_start().
 def launch_flow_create(configured_path: str = "") -> tuple[bool, str]:
     """Open Flow Create using a verified path or common Windows install locations.
 

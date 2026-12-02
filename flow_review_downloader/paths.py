@@ -1,8 +1,18 @@
-"""Date formatting, destination safety, and collision handling.
+"""Review folder naming, Windows filename sanitization, and collision safety.
 
-Review folders use Review_<DDMonYYYY> with fixed English month abbreviations
-and zero-padded days (e.g. Review_01Dec2026). No spaces, slashes, or dashes
-in the date token. Underscores are preferred for generated suffixes.
+Purpose:
+    Formats daily review folder names (`Review_<DDMonYYYY>` with fixed English
+    month names), sanitizes filenames against Windows invalid characters and
+    reserved device names, deterministically disambiguates duplicate names,
+    guards destination path containment, and performs non-overwriting atomic
+    moves.
+
+Connections:
+    - Used by `review_query.py` and `ui.py` to compute `Review_<DDMonYYYY>` paths.
+    - Used by `download_manager.py` and `archive_service.py` to keep every
+      written file safely inside the target review folder without overwriting
+      unrelated files.
+    - Verified by `tests/test_paths.py`.
 """
 
 from __future__ import annotations
@@ -15,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path, PureWindowsPath
 from typing import Iterable, Optional
 
-# Fixed English abbreviations — never depend on system locale.
+# Fixed English month abbreviations so Review_<DDMonYYYY> never varies by OS locale.
 _MONTHS = (
     "Jan",
     "Feb",
@@ -31,6 +41,7 @@ _MONTHS = (
     "Dec",
 )
 
+# Windows reserved DOS device names that cannot be used as bare filename stems.
 _WINDOWS_RESERVED = frozenset(
     {
         "CON",
@@ -42,9 +53,12 @@ _WINDOWS_RESERVED = frozenset(
     }
 )
 
+# Regex matching characters forbidden in Windows filenames (plus ASCII control chars).
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
+# Format a date/datetime as zero-padded DDMonYYYY (e.g. 02Dec2026).
+# References: review_folder_name(), ui.AppController.
 def format_review_date(d: date | datetime) -> str:
     """Return DDMonYYYY (e.g. 01Dec2026, 12Dec2026)."""
     if isinstance(d, datetime):
@@ -52,6 +66,7 @@ def format_review_date(d: date | datetime) -> str:
     return f"{d.day:02d}{_MONTHS[d.month - 1]}{d.year:04d}"
 
 
+# Parse a DDMonYYYY label back into a Python date; raises ValueError on bad format.
 def parse_review_date_label(label: str) -> date:
     """Parse a DDMonYYYY label back to a date."""
     if len(label) < 9:
@@ -66,36 +81,43 @@ def parse_review_date_label(label: str) -> date:
     return date(year, month, day)
 
 
+# Build the canonical daily review subfolder name: Review_<DDMonYYYY>.
 def review_folder_name(d: date | datetime | str) -> str:
     if isinstance(d, str):
         label = d
-        # Validate
+        # Validate string labels before embedding in a path.
         parse_review_date_label(label)
     else:
         label = format_review_date(d)
     return f"Review_{label}"
 
 
-def resolve_review_destination(output_root: Path | str, review_date: date | datetime | str) -> Path:
+# Combine output_root and Review_<DDMonYYYY> into a resolved absolute Path.
+# References: review_query.ReviewQueryService.run(), ui.AppController.
+def resolve_review_destination(
+    output_root: Path | str, review_date: date | datetime | str
+) -> Path:
     root = Path(output_root).expanduser().resolve()
     return root / review_folder_name(review_date)
 
 
+# Strip directories, replace illegal Windows chars, guard reserved stems, and cap length.
+# References: disambiguate_filename(), archive_service.extract_selected_members().
 def sanitize_filename(name: str, replacement: str = "_") -> str:
     """Sanitize a filename for Windows while preserving the original when safe."""
-    # Operate on the basename only.
+    # Operate on the basename only so upstream paths cannot inject subdirectories.
     base = PureWindowsPath(name).name
     base = _INVALID_WIN_CHARS.sub(replacement, base)
     base = base.rstrip(" .")
     if not base:
         base = "unnamed"
     stem, dot, ext = base.partition(".")
-    # Reserved device names (compare stem without extension)
+    # Append _file when the stem collides with a Windows reserved device name (CON, NUL, etc.).
     check = stem.upper()
     if check in _WINDOWS_RESERVED:
         stem = f"{stem}_file"
         base = f"{stem}{dot}{ext}" if dot else stem
-    # Cap excessive lengths (Windows MAX_PATH concerns handled at full-path level)
+    # Cap basename length to leave headroom under Windows MAX_PATH limits.
     if len(base) > 180:
         if dot and ext:
             keep = 180 - len(ext) - 1
@@ -105,10 +127,12 @@ def sanitize_filename(name: str, replacement: str = "_") -> str:
     return base
 
 
+# Normalize filenames for case-insensitive Windows collision detection.
 def _casefold_key(name: str) -> str:
     return name.casefold()
 
 
+# Build a deterministic short suffix from asset, version, and source_id for duplicate filenames.
 def collision_suffix(source_id: str, asset_code: str, version_code: str) -> str:
     """Deterministic short suffix from asset/version/source-id."""
     digest = hashlib.sha1(
@@ -119,6 +143,8 @@ def collision_suffix(source_id: str, asset_code: str, version_code: str) -> str:
     return f"{safe_asset}_{safe_ver}_{digest}"
 
 
+# Return a sanitized filename guaranteed not to collide (case-insensitively) with `reserved`.
+# References: download_manager.DownloadManager.build_plan().
 def disambiguate_filename(
     original: str,
     source_id: str,
@@ -143,7 +169,7 @@ def disambiguate_filename(
 
     candidate = sanitize_filename(candidate)
     if _casefold_key(candidate) in reserved_keys:
-        # Extremely unlikely hash collision — append counter.
+        # Extremely unlikely hash collision — append an incrementing counter.
         n = 2
         while True:
             if dot:
@@ -157,6 +183,8 @@ def disambiguate_filename(
     return candidate
 
 
+# Verify that `target` resolves strictly inside `destination_root` to prevent path traversal.
+# References: download_manager.DownloadManager, archive_service.extract_selected_members().
 def ensure_within_destination(target: Path, destination_root: Path) -> Path:
     """Resolve target and ensure it stays inside destination_root."""
     dest = destination_root.resolve()
@@ -170,6 +198,8 @@ def ensure_within_destination(target: Path, destination_root: Path) -> Path:
     return resolved
 
 
+# Atomically move a staged file to its final path, refusing to clobber any existing file.
+# References: download_manager.DownloadManager, archive_service.extract_selected_members().
 def atomic_replace(src: Path, dest: Path) -> None:
     """Atomically move src into dest without overwriting an existing different file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -178,12 +208,14 @@ def atomic_replace(src: Path, dest: Path) -> None:
     os.replace(str(src), str(dest))
 
 
+# Query available free disk space in bytes (POSIX statvfs with Windows shutil.disk_usage fallback).
+# References: download_manager.DownloadManager.execute().
 def available_disk_bytes(path: Path) -> Optional[int]:
     try:
         usage = os.statvfs(path if path.exists() else path.parent)
         return usage.f_bavail * usage.f_frsize
     except (AttributeError, FileNotFoundError, OSError):
-        # Windows: shutil.disk_usage
+        # Windows does not expose os.statvfs; fall back to shutil.disk_usage.
         try:
             import shutil
 
@@ -192,5 +224,6 @@ def available_disk_bytes(path: Path) -> Optional[int]:
             return None
 
 
+# Convenience helper returning True when running on Windows.
 def is_windows() -> bool:
     return sys.platform.startswith("win")

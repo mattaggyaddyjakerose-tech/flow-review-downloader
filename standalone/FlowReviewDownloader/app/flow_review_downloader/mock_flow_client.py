@@ -1,4 +1,18 @@
-"""Realistic local fixtures with no live Flow calls. Clearly labeled demo mode."""
+"""Offline mock Flow client and local fixture generator for Demo Mode and tests.
+
+Purpose:
+    Implements the `FlowClient` abstract interface entirely against local mock
+    fixtures under `fixtures/mock_data/` with zero network calls. Covers
+    allowed categories, character exclusion, prohibited extensions, compound
+    `.mb.exe` traps, mixed ZIP archives, unresolved ZIPs, overdue items, and
+    future-dated items so the entire UI and test suite can run offline.
+
+Connections:
+    - Subclasses `flow_client.FlowClient` and is returned by `flow_client.create_client()`
+      when `settings.demo_mode` is True.
+    - Used by `review_query.ReviewQueryService` (`build_mock_source_files()`) and
+      `tests/test_review_and_download.py`.
+"""
 
 from __future__ import annotations
 
@@ -21,12 +35,19 @@ from .models import (
 from .settings import AppSettings
 
 
+# Offline FlowClient implementation backed by deterministic local fixture files.
+# References: flow_client.FlowClient, review_query.ReviewQueryService.
 class MockFlowClient(FlowClient):
     """In-memory studio slice for development and acceptance tests."""
 
-    def __init__(self, settings: Optional[AppSettings] = None, fixture_root: Optional[Path] = None) -> None:
+    # Initialize demo reviewers, projects, and ensure sample fixture files exist on disk.
+    def __init__(
+        self, settings: Optional[AppSettings] = None, fixture_root: Optional[Path] = None
+    ) -> None:
         self.settings = settings or AppSettings(demo_mode=True, auth_method="mock")
-        self.fixture_root = fixture_root or Path(__file__).resolve().parent.parent / "fixtures" / "mock_data"
+        self.fixture_root = (
+            fixture_root or Path(__file__).resolve().parent.parent / "fixtures" / "mock_data"
+        )
         self.fixture_root.mkdir(parents=True, exist_ok=True)
         self._reviewers = [
             ReviewerInfo(id=42, name="Alex Reviewer", login="areviewer"),
@@ -45,6 +66,7 @@ class MockFlowClient(FlowClient):
         ]
         self._ensure_fixtures()
 
+    # Select the active mock reviewer matching settings.reviewer_id (no network I/O).
     def connect(self) -> ReviewerInfo:
         if self.settings.reviewer_id:
             for r in self._reviewers:
@@ -53,18 +75,22 @@ class MockFlowClient(FlowClient):
                     break
         return self._reviewer
 
+    # Return the list of demo projects.
     def list_projects(self) -> list[ProjectInfo]:
         return list(self._projects)
 
+    # Look up a single demo project by numeric ID.
     def get_project(self, project_id: int) -> Optional[ProjectInfo]:
         for p in self._projects:
             if p.id == project_id:
                 return p
         return None
 
+    # Return the active demo reviewer.
     def current_reviewer(self) -> ReviewerInfo:
         return self._reviewer
 
+    # Filter demo reviewers by case-insensitive substring on name or login.
     def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
         q = (query or "").strip().lower()
         if not q:
@@ -75,6 +101,7 @@ class MockFlowClient(FlowClient):
             if q in (r.name or "").lower() or q in (r.login or "").lower()
         ]
 
+    # Return an immediate demo-mode success message for Settings -> Test Connection.
     def test_connection(self) -> tuple[bool, str, Optional[ReviewerInfo]]:
         return (
             True,
@@ -82,13 +109,22 @@ class MockFlowClient(FlowClient):
             self._reviewer,
         )
 
+    # Return a synthetic schema diagnostic clearly labeled as DEMO MODE.
     def discover_schema(self) -> SchemaDiagnostic:
         return SchemaDiagnostic(
             site_url="https://demo.example.shotgunstudio.com",
             authenticated=True,
             reviewer=self._reviewer,
             projects=self.list_projects(),
-            entity_types=["Project", "Asset", "Version", "Task", "PublishedFile", "Attachment", "Playlist"],
+            entity_types=[
+                "Project",
+                "Asset",
+                "Version",
+                "Task",
+                "PublishedFile",
+                "Attachment",
+                "Playlist",
+            ],
             notes=[
                 "DEMO MODE — no live Flow calls.",
                 "Queue mapping uses mock Version.sg_reviewer + Version.sg_review_date.",
@@ -97,6 +133,8 @@ class MockFlowClient(FlowClient):
             raw={"mode": "mock"},
         )
 
+    # Filter the in-memory demo catalog by project, reviewer, review date window, and overdue toggle.
+    # References: review_query.ReviewQueryService.run().
     def find_review_sources(
         self,
         project_id: int,
@@ -125,6 +163,7 @@ class MockFlowClient(FlowClient):
                 rows.append(row)
         return rows
 
+    # Stream a local mock fixture file to `dest` while emitting DownloadManager progress callbacks.
     def download_attachment_to(
         self, source: SourceFile, dest: Path, progress=None, cancel_check=None
     ) -> Path:
@@ -146,17 +185,25 @@ class MockFlowClient(FlowClient):
                 out.write(chunk)
                 written += len(chunk)
                 if progress:
-                    progress(source.filename, TransferStatus.DOWNLOADING, written, total, "Downloading")
+                    progress(
+                        source.filename,
+                        TransferStatus.DOWNLOADING,
+                        written,
+                        total,
+                        "Downloading",
+                    )
         return dest
 
+    # Attempt to launch local Autodesk Flow Create, prefixing error notes with [DEMO].
     def launch_create(self) -> tuple[bool, str]:
         ok, msg = launch_flow_create(self.settings.create_launch_path)
         if not ok:
             return False, f"[DEMO] {msg}"
         return ok, msg
 
-    # --- fixtures -----------------------------------------------------------------
+    # --- Fixture creation and mock review catalog ---------------------------------
 
+    # Materialize deterministic sample .mb, .spp, prohibited, and .zip files on disk if absent.
     def _ensure_fixtures(self) -> None:
         weapons = self.fixture_root / "weapons"
         env = self.fixture_root / "environment"
@@ -185,6 +232,7 @@ class MockFlowClient(FlowClient):
         write(weapons / "mesh.fbx", b"FBX_MOCK")
         write(weapons / "example.mb.exe", b"NOT_A_MAYA_FILE")
 
+        # Mixed ZIP containing both eligible (.mb/.spp) and prohibited (.png/.fbx/.ztl) members.
         mixed = zips / "tank_package.zip"
         if not mixed.exists():
             _write_zip(
@@ -198,7 +246,7 @@ class MockFlowClient(FlowClient):
                 },
             )
 
-        # Unresolved-style archive (same bytes; member listing withheld by query layer)
+        # Unresolved-style archive whose member list is intentionally withheld until inspected.
         unresolved = zips / "item_bundle_unknown.zip"
         if not unresolved.exists():
             _write_zip(
@@ -210,7 +258,7 @@ class MockFlowClient(FlowClient):
                 },
             )
 
-        # Malicious / edge-case archive for tests
+        # Path-traversal archive used by security tests to confirm ../escape.mb is blocked.
         evil = zips / "evil_paths.zip"
         if not evil.exists():
             _write_zip(
@@ -221,6 +269,7 @@ class MockFlowClient(FlowClient):
                 },
             )
 
+    # Return the synthetic review queue exercising all categories, statuses, dates, and ZIP types.
     def _catalog(self) -> list[dict[str, Any]]:
         """Authoritative mock review queue for project 1001 / reviewer 42."""
         today = date.today()
@@ -291,7 +340,6 @@ class MockFlowClient(FlowClient):
                         "kind": "zip_with_members",
                         **att(z / "tank_package.zip", 9031),
                     },
-                    # Also a newer unrelated publish that must NOT replace the review version
                 ],
             },
             {
@@ -330,7 +378,7 @@ class MockFlowClient(FlowClient):
                     },
                 ],
             },
-            # Completed — must be excluded
+            # Completed version — must be excluded from pending review scans.
             {
                 "id": 508,
                 "status": "apr",
@@ -341,7 +389,7 @@ class MockFlowClient(FlowClient):
                     {"filename": "sword_A.mb", "kind": "direct", **att(w / "sword_A.mb", 9071)},
                 ],
             },
-            # Future date — excluded unless that date is selected
+            # Future-dated version — excluded unless that future date is picked.
             {
                 "id": 509,
                 "status": "rev",
@@ -352,7 +400,7 @@ class MockFlowClient(FlowClient):
                     {"filename": "plaza_B.MB", "kind": "direct", **att(e / "plaza_B.MB", 9081)},
                 ],
             },
-            # Overdue pending
+            # Overdue pending version — included when include_overdue is enabled.
             {
                 "id": 510,
                 "status": "rev",
@@ -365,16 +413,20 @@ class MockFlowClient(FlowClient):
             },
         ]
 
+    # Locate a fixture file on disk by explicit local_path or recursive filename search.
     def _path_for_source(self, source: SourceFile) -> Path:
         if source.local_path:
             return Path(source.local_path)
-        # Fallback search in fixtures
         for path in self.fixture_root.rglob(source.filename):
             return path
         raise FileNotFoundError(source.filename)
 
 
-def build_mock_source_files(client: MockFlowClient, rows: list[dict[str, Any]]) -> list[SourceFile]:
+# Expand raw mock catalog rows into pre-filter SourceFile candidates (direct, ZIP member, or unresolved ZIP).
+# References: review_query.ReviewQueryService.run(), archive_service.eligible_payload_members().
+def build_mock_source_files(
+    client: MockFlowClient, rows: list[dict[str, Any]]
+) -> list[SourceFile]:
     """Expand mock catalog rows into SourceFile candidates (pre-filter)."""
     from .archive_service import eligible_payload_members, list_zip_members
 
@@ -386,12 +438,19 @@ def build_mock_source_files(client: MockFlowClient, rows: list[dict[str, Any]]) 
             name=row["asset"]["name"],
             category=row["asset"]["category"],
         )
+        due_dt = row.get("due")
+        created_iso = (
+            due_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if isinstance(due_dt, datetime)
+            else None
+        )
         version = VersionRef(
             id=row["version"]["id"],
             code=row["version"]["code"],
             name=row["version"]["name"],
             task_name=row["version"].get("task_name"),
             status=row.get("status"),
+            created_at_utc=created_iso,
         )
         for f in row["files"]:
             kind = f["kind"]
@@ -455,12 +514,14 @@ def build_mock_source_files(client: MockFlowClient, rows: list[dict[str, Any]]) 
     return out
 
 
+# Helper that builds a mock ZIP fixture from a {member_name: raw_bytes} dictionary.
 def _write_zip(path: Path, members: dict[str, bytes]) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, data in members.items():
             zf.writestr(name, data)
 
 
+# Compute a lowercase hex SHA-256 digest for a mock fixture file.
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -469,8 +530,8 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+# Parse an ISO-8601 UTC string (supporting both 'Z' and explicit offsets) into a timezone-aware datetime.
 def _parse_iso(value: str) -> datetime:
-    # Accept both ...Z and offset forms
     if value.endswith("Z"):
         value = value[:-1] + "+00:00"
     dt = datetime.fromisoformat(value)

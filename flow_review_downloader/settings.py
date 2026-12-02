@@ -1,7 +1,18 @@
-"""Non-secret persistent configuration under %LOCALAPPDATA%/FlowReviewDownloader/.
+"""Persistent application settings and OS-keyring secret management.
 
-Secrets (API script keys, session tokens) are stored via keyring when available,
-never in settings JSON, logs, or version control.
+Purpose:
+    Defines `AppSettings` and `QueueMapping`, persists non-secret configuration
+    atomically to `%LOCALAPPDATA%/FlowReviewDownloader/settings.json` (or XDG
+    config on Linux/macOS), manages AppData subdirectories (`logs`, `manifests`,
+    `staging`, `auth_browser_profile`), and stores/loads/deletes sensitive
+    credentials (Flow session tokens, Script API keys) via the OS keyring.
+
+Connections:
+    - Read at startup by `main.py` and edited by `ui.SettingsDialog`.
+    - Consumed by `flow_client.py`, `review_query.py`, `download_manager.py`,
+      and `autodesk_auth.py`.
+    - Imports default category aliases from `filters.py` and app directory
+      constants from `__init__.py`.
 """
 
 from __future__ import annotations
@@ -18,10 +29,13 @@ from . import APP_DATA_DIRNAME, APP_NAME
 from .filters import DEFAULT_CATEGORY_ALIASES
 
 
+# Filenames and OS-keyring service identifier shared across secret helpers.
 SETTINGS_FILENAME = "settings.json"
 KEYRING_SERVICE = "FlowReviewDownloader"
 
 
+# Configurable ShotGrid/Flow queue schema fields verified against Flow Create.
+# References: flow_client.LiveFlowClient.find_review_sources(), ui.SettingsDialog.
 @dataclass
 class QueueMapping:
     """Configurable review-queue mapping — verified against Create during setup.
@@ -46,6 +60,8 @@ class QueueMapping:
     )
 
 
+# Non-secret user preferences persisted in settings.json (never stores tokens or passwords).
+# References: load_settings(), save_settings(), ui.SettingsDialog.
 @dataclass
 class AppSettings:
     site_url: str = ""
@@ -80,10 +96,12 @@ class AppSettings:
     reviewer_id: Optional[int] = None
     reviewer_name: str = ""
 
+    # Serialize settings and nested QueueMapping into a JSON-safe dictionary.
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         return data
 
+    # Rehydrate AppSettings from JSON while ignoring unknown keys for forward compatibility.
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
         queue_data = data.pop("queue", None) or {}
@@ -99,6 +117,7 @@ class AppSettings:
         return settings
 
 
+# Resolve the per-user AppData directory (%LOCALAPPDATA%/FlowReviewDownloader on Windows).
 def default_app_data_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -110,10 +129,13 @@ def default_app_data_dir() -> Path:
     return Path.home() / ".config" / APP_DATA_DIRNAME
 
 
+# Return the full path to settings.json inside the active AppData directory.
 def settings_path(app_data_dir: Optional[Path] = None) -> Path:
     return (app_data_dir or default_app_data_dir()) / SETTINGS_FILENAME
 
 
+# Load settings.json (returning defaults if absent) and normalize legacy demo/live flags.
+# References: main.main(), ui.AppController.
 def load_settings(app_data_dir: Optional[Path] = None) -> AppSettings:
     path = settings_path(app_data_dir)
     if not path.exists():
@@ -129,6 +151,8 @@ def load_settings(app_data_dir: Optional[Path] = None) -> AppSettings:
     return settings
 
 
+# Write settings.json atomically using a temporary file + fsync + os.replace.
+# References: ui.SettingsDialog._save(), ui.AppController.
 def save_settings(settings: AppSettings, app_data_dir: Optional[Path] = None) -> Path:
     """Atomic save of non-secret settings."""
     directory = app_data_dir or default_app_data_dir()
@@ -152,30 +176,40 @@ def save_settings(settings: AppSettings, app_data_dir: Optional[Path] = None) ->
     return path
 
 
+# Ensure and return the rotating log directory under AppData.
+# References: main._configure_logging().
 def logs_dir(app_data_dir: Optional[Path] = None) -> Path:
     path = (app_data_dir or default_app_data_dir()) / "logs"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
+# Ensure and return the download manifest history directory under AppData.
+# References: download_manager.DownloadManager._write_manifest().
 def manifests_dir(app_data_dir: Optional[Path] = None) -> Path:
     path = (app_data_dir or default_app_data_dir()) / "manifests"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
+# Ensure and return the temporary staging directory used during downloads and ZIP extraction.
+# References: download_manager.DownloadManager.execute().
 def staging_dir(app_data_dir: Optional[Path] = None) -> Path:
     path = (app_data_dir or default_app_data_dir()) / "staging"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
+# Ensure and return the isolated Chromium/Edge profile directory used for Autodesk ID login.
+# References: autodesk_auth.sign_in_via_browser_window(), ui.SettingsDialog._on_sign_out_autodesk().
 def auth_browser_profile_dir(app_data_dir: Optional[Path] = None) -> Path:
     path = (app_data_dir or default_app_data_dir()) / "auth_browser_profile"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
+# Save a secret (session token or API key) in the OS keyring, with a 0600 file fallback for headless CI.
+# References: ui.AutodeskSignInDialog, ui.SettingsDialog._save().
 def store_secret(key: str, value: str) -> None:
     """Store a secret in the OS keyring. Falls back to a restricted file only if keyring fails."""
     try:
@@ -206,6 +240,8 @@ def store_secret(key: str, value: str) -> None:
         raise
 
 
+# Retrieve a stored secret from the OS keyring (or restricted fallback file).
+# References: flow_client.LiveFlowClient.connect(), has_session_token().
 def load_secret(key: str) -> Optional[str]:
     try:
         import keyring
@@ -221,6 +257,8 @@ def load_secret(key: str) -> Optional[str]:
     return None
 
 
+# Remove a secret from both the OS keyring and any restricted fallback file.
+# References: clear_session_token().
 def delete_secret(key: str) -> None:
     try:
         import keyring
@@ -236,6 +274,7 @@ def delete_secret(key: str) -> None:
         target.unlink()
 
 
+# Normalize a Flow site URL to scheme://netloc so secret lookup keys match regardless of trailing paths.
 def _canonical_site_key(site_url: str) -> str:
     raw = (site_url or "").strip().rstrip("/")
     if not raw:
@@ -248,18 +287,23 @@ def _canonical_site_key(site_url: str) -> str:
     return raw
 
 
+# Build the keyring key name for a Flow Script API key.
 def script_api_key_secret_name(site_url: str, script_name: str) -> str:
     return f"script_api_key::{_canonical_site_key(site_url)}::{script_name}"
 
 
+# Build the keyring key name for a legacy Flow user password.
 def user_password_secret_name(site_url: str, user_login: str) -> str:
     return f"user_password::{_canonical_site_key(site_url)}::{user_login}"
 
 
+# Build the keyring key name for an Autodesk ID Flow session token.
 def session_token_secret_name(site_url: str) -> str:
     return f"session_token::{_canonical_site_key(site_url)}"
 
 
+# Return True if a saved Flow session token currently exists for site_url.
+# References: ui.SettingsDialog._refresh_session_status(), ui.AppController.
 def has_session_token(site_url: str) -> bool:
     site = _canonical_site_key(site_url)
     if not site:
@@ -267,6 +311,7 @@ def has_session_token(site_url: str) -> bool:
     return bool(load_secret(session_token_secret_name(site)))
 
 
+# Delete any saved Flow session token for site_url (used on Sign Out and token expiry).
 def clear_session_token(site_url: str) -> None:
     site = _canonical_site_key(site_url)
     if not site:

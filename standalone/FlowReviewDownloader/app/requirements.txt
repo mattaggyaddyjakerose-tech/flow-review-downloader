@@ -1,7 +1,16 @@
-# Pinned dependencies for Flow Review Downloader
-# shotgun_api3 is the official Autodesk Flow / ShotGrid Python API client.
+# Pinned Python dependencies for Flow Review Downloader.
+# Purpose: Locks tested versions of the Autodesk Flow SDK, OS credential store,
+#   HTTP client, IANA timezone data (Windows), and unit test runner.
+# Connections: Installed by setup.ps1, scripts/cloud-agent-install.sh, and
+#   standalone/FlowReviewDownloader/Install.ps1 (copied to app/requirements.txt).
+
+# Official Autodesk Flow Production Tracking (ShotGrid) Python API client.
 shotgun_api3==3.10.5
+# Cross-platform OS credential storage (Windows Credential Manager / macOS Keychain).
 keyring==25.6.0
+# HTTP client used by autodesk_auth.py for App Session Launcher and REST token checks.
 requests==2.32.3
+# IANA timezone database for zoneinfo on Windows workstations.
 tzdata==2025.2
+# Automated unit test framework for tests/test_*.py.
 pytest==8.3.5

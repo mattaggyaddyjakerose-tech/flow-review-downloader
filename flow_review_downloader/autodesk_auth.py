@@ -1,26 +1,22 @@
 """Interactive Autodesk ID browser sign-in for Autodesk Flow Production Tracking.
 
-Supports two browser-based flows so users never have to type a Flow login,
-email, password, or Personal Access Token into Settings:
+Purpose:
+    Acquires a valid Flow `session_token` (`_session_id`) via browser-based
+    Autodesk ID / SSO login so users never type passwords or Personal Access
+    Tokens into Settings. Supports two strategies:
+    1. Flow App Session Launcher (`/internal_api/app_session_request`), opening
+       the user's default browser and polling until approved.
+    2. Isolated Edge/Chrome `--app=<site>/auth/renew?product=toolkit` window
+       monitored over loopback Chrome DevTools Protocol (pure stdlib WebSocket)
+       to capture the HttpOnly `_session_id` cookie and user hints.
+    Also exchanges/verifies session tokens and resolves the signed-in HumanUser.
 
-1. Flow App Session Launcher (preferred, zero external dependencies):
-   - POST <site>/internal_api/app_session_request
-   - Opens the returned approval URL in the user's default system browser
-     (which redirects through Autodesk ID / studio SSO if needed).
-   - Polls PUT <site>/internal_api/app_session_request/<id> until approved
-     and receives a one-time sessionToken + userLogin.
-
-2. Chromium / Edge App-Window fallback (for sites where the App Session
-   Launcher is disabled):
-   - Launches Microsoft Edge or Google Chrome in --app=<site>/auth/renew
-     mode with an isolated app-only profile and loopback-only DevTools port.
-   - Waits until navigation lands on <site>/auth/landing, reads the HttpOnly
-     _session_id cookie via Chrome DevTools Protocol (pure stdlib WebSocket),
-     and immediately closes the login window.
-
-The resulting session_token is used directly with shotgun_api3.Shotgun(site,
-session_token=...) and can be exchanged at /api/v1/auth/access_token
-(grant_type=session_token) to identify the signed-in HumanUser.
+Connections:
+    - Invoked by `ui.AutodeskSignInDialog` and `ui.SettingsDialog`.
+    - Identity resolution (`resolve_session_reviewer`) is used by `flow_client.py`
+      and `ui.py` to auto-select the signed-in reviewer.
+    - Captured tokens are persisted via `settings.store_secret()`.
+    - Verified by `tests/test_autodesk_auth.py`.
 """
 
 from __future__ import annotations
@@ -51,18 +47,22 @@ from .models import ReviewerInfo
 
 log = logging.getLogger(__name__)
 
+# Product identifier required by Flow v8.x /auth/renew (matches Autodesk tk-core).
 _RENEW_PRODUCT_IDENTIFIER = "toolkit"
 _USER_AGENT = f"FlowReviewDownloader/{__version__} Python/{platform.python_version()}"
 
 
+# Base exception raised when interactive Autodesk ID sign-in fails.
 class AutodeskAuthError(Exception):
     """Base error for Autodesk ID interactive sign-in."""
 
 
+# Raised when the user cancels sign-in or closes the login browser window early.
 class AutodeskAuthCancelled(AutodeskAuthError):
     """User cancelled or closed the browser sign-in flow."""
 
 
+# Holds the request ID and browser approval URL returned by Flow's App Session Launcher.
 @dataclass
 class AppSessionPending:
     site_url: str
@@ -70,6 +70,8 @@ class AppSessionPending:
     approve_url: str
 
 
+# Returned on successful sign-in with the captured Flow session token and optional user hints.
+# References: ui.AutodeskSignInDialog, flow_client.LiveFlowClient.
 @dataclass
 class AutodeskAuthResult:
     site_url: str
@@ -80,6 +82,8 @@ class AutodeskAuthResult:
     method_used: str = ""  # "app_session_launcher" | "browser_webview"
 
 
+# Normalize a user-entered Flow site URL down to its origin (scheme://host[:port]).
+# References: ui.SettingsDialog, build_renew_url(), start_app_session_request().
 def normalize_site_url(site_url: str) -> str:
     """Normalize a Flow Production Tracking URL to its origin (scheme://host[:port]).
 
@@ -102,6 +106,7 @@ def normalize_site_url(site_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
 
 
+# Ensure a server-supplied browser approval URL belongs to the Flow site or trusted Autodesk domains.
 def _is_safe_approve_url(approve_url: str, site_url: str) -> bool:
     parsed = urlparse(approve_url)
     site_parsed = urlparse(site_url)
@@ -118,6 +123,8 @@ def _is_safe_approve_url(approve_url: str, site_url: str) -> bool:
 # --- Strategy 1: Flow App Session Launcher -----------------------------------
 
 
+# Request a pending browser-approval session from Flow's internal App Session Launcher endpoint.
+# References: sign_in_with_autodesk_id(), poll_app_session_request().
 def start_app_session_request(
     site_url: str,
     app_name: str = APP_NAME,
@@ -187,6 +194,7 @@ def start_app_session_request(
     return AppSessionPending(site_url=site, request_id=sid, approve_url=approve_url)
 
 
+# Best-effort DELETE cleanup of an unapproved or cancelled App Session Launcher request.
 def _cleanup_app_session_request(
     pending: AppSessionPending,
     client: Any,
@@ -206,6 +214,8 @@ def _cleanup_app_session_request(
         pass
 
 
+# Poll Flow's App Session Launcher endpoint until the user approves, denies, or cancels.
+# References: sign_in_with_autodesk_id().
 def poll_app_session_request(
     pending: AppSessionPending,
     cancel_event: Optional[threading.Event] = None,
@@ -270,6 +280,7 @@ def poll_app_session_request(
             _cleanup_app_session_request(pending, client)
 
 
+# Sleep up to `seconds`, waking immediately if `cancel_event` is set.
 def _sleep_interruptible(seconds: float, cancel_event: Optional[threading.Event]) -> None:
     if cancel_event is None:
         time.sleep(seconds)
@@ -280,6 +291,8 @@ def _sleep_interruptible(seconds: float, cancel_event: Optional[threading.Event]
 # --- Strategy 2: Chromium / Edge App-Window (/auth/renew -> /auth/landing) ---
 
 
+# Locate an installed Microsoft Edge or Google Chrome executable on Windows, macOS, or Linux.
+# References: sign_in_via_browser_window().
 def find_chromium_browser() -> Optional[str]:
     """Find Microsoft Edge or Google Chrome on this machine."""
     candidates: list[str] = []
@@ -327,12 +340,14 @@ def find_chromium_browser() -> Optional[str]:
     return None
 
 
+# Ask the OS kernel for an unused localhost TCP port for Chrome DevTools Protocol.
 def _pick_free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
 
 
+# Read exactly `n` bytes from a blocking socket into/out of a shared bytearray buffer.
 def _recv_exact(sock: socket.socket, n: int, buf: bytearray) -> bytes:
     while len(buf) < n:
         chunk = sock.recv(max(4096, n - len(buf)))
@@ -344,6 +359,7 @@ def _recv_exact(sock: socket.socket, n: int, buf: bytearray) -> bytes:
     return out
 
 
+# Encode a masked RFC 6455 client WebSocket frame (zero external websocket dependencies).
 def _ws_build_client_frame(payload: bytes, opcode: int = 0x1) -> bytes:
     """Build a masked RFC 6455 client frame."""
     header = bytearray([0x80 | (opcode & 0x0F)])
@@ -362,6 +378,7 @@ def _ws_build_client_frame(payload: bytes, opcode: int = 0x1) -> bytes:
     return bytes(header) + masked
 
 
+# Decode one RFC 6455 WebSocket frame from the CDP socket and return (fin, opcode, payload).
 def _ws_read_frame(sock: socket.socket, buf: bytearray) -> tuple[bool, int, bytes]:
     """Read one RFC 6455 frame and return (fin, opcode, payload)."""
     b1, b2 = _recv_exact(sock, 2, buf)
@@ -380,6 +397,8 @@ def _ws_read_frame(sock: socket.socket, buf: bytearray) -> tuple[bool, int, byte
     return fin, opcode, data
 
 
+# Execute a single Chrome DevTools Protocol RPC over a loopback-only WebSocket connection.
+# References: _read_flow_cookies_via_cdp().
 def _cdp_call(
     ws_url: str,
     method: str,
@@ -424,7 +443,9 @@ def _cdp_call(
         header_end = raw_headers.index(b"\r\n\r\n") + 4
         header_text = raw_headers[:header_end].decode("iso-8859-1", errors="replace")
         if "101" not in header_text.splitlines()[0] or expected_accept not in header_text:
-            raise ConnectionError(f"Unexpected CDP handshake response: {header_text.splitlines()[0]}")
+            raise ConnectionError(
+                f"Unexpected CDP handshake response: {header_text.splitlines()[0]}"
+            )
 
         recv_buf = bytearray(raw_headers[header_end:])
         cmd_id = 1
@@ -452,6 +473,7 @@ def _cdp_call(
         raise AutodeskAuthError(f"Timed out waiting for CDP response to {method}")
 
 
+# Check whether a browser cookie domain matches the target Flow site host (exact or subdomain).
 def _cookie_matches_host(domain_raw: str, target_host: str) -> tuple[bool, bool]:
     """Return (matches, is_exact) for a cookie domain against site_host."""
     domain = str(domain_raw or "").lstrip(".").lower()
@@ -464,6 +486,7 @@ def _cookie_matches_host(domain_raw: str, target_host: str) -> tuple[bool, bool]
     return False, False
 
 
+# Pick the best matching `_session_id` cookie value for `site_host` (preferring exact host match).
 def _extract_session_cookie(cookies: list[dict[str, Any]], site_host: str) -> Optional[str]:
     target_host = site_host.lower()
     best: Optional[str] = None
@@ -481,6 +504,8 @@ def _extract_session_cookie(cookies: list[dict[str, Any]], site_host: str) -> Op
     return best
 
 
+# Extract (_session_id, user_login, user_id) from Flow browser cookies for auto-selecting the reviewer.
+# References: _read_flow_cookies_via_cdp(), tests/test_autodesk_auth.py.
 def _extract_flow_cookies(
     cookies: list[dict[str, Any]], site_host: str
 ) -> tuple[Optional[str], str, Optional[int]]:
@@ -510,6 +535,8 @@ def _extract_flow_cookies(
     return session_token, user_login, user_id
 
 
+# Construct Flow's Unified Login renew URL (`?product=toolkit` prevents Flow v8.x 404 after SSO).
+# References: sign_in_via_browser_window(), tests/test_autodesk_auth.py.
 def build_renew_url(site_url: str, product: str = _RENEW_PRODUCT_IDENTIFIER) -> str:
     """Build Flow Production Tracking's Unified Login Flow renew URL.
 
@@ -520,6 +547,8 @@ def build_renew_url(site_url: str, product: str = _RENEW_PRODUCT_IDENTIFIER) -> 
     return f"{site}/auth/renew?product={product}"
 
 
+# Validate a captured Flow `_session_id` via REST /api/v1/auth/access_token (with shotgun_api3 fallback).
+# References: sign_in_via_browser_window().
 def verify_session_token(
     site_url: str,
     session_token: str,
@@ -574,6 +603,8 @@ def verify_session_token(
         return False, None
 
 
+# Launch an isolated Edge/Chrome app window to Flow's login page and capture `_session_id` via CDP.
+# References: sign_in_with_autodesk_id(), settings.auth_browser_profile_dir().
 def sign_in_via_browser_window(
     site_url: str,
     profile_dir: Path,
@@ -615,7 +646,7 @@ def sign_in_via_browser_window(
         stderr=subprocess.DEVNULL,
     )
     try:
-        # Wait for DevTools HTTP endpoint on loopback
+        # Wait for the loopback DevTools HTTP endpoint to begin answering requests.
         cdp_base = f"http://127.0.0.1:{port}"
         ready = False
         start_deadline = time.monotonic() + 12.0
@@ -642,6 +673,7 @@ def sign_in_via_browser_window(
         if on_status:
             on_status("Complete Autodesk ID sign-in in the popup window…")
 
+        # Poll open tabs until Flow lands on /auth/landing or holds a verified _session_id cookie.
         deadline = time.monotonic() + max_wait_seconds
         saw_page = False
         last_logged_loc = ""
@@ -689,7 +721,7 @@ def sign_in_via_browser_window(
 
                 ws_url = str(page.get("webSocketDebuggerUrl") or "")
 
-                # Primary completion signal (matches Autodesk tk-core): /auth/landing
+                # Primary completion signal (matches Autodesk tk-core): /auth/landing.
                 if path.startswith("/auth/landing"):
                     token, user_login, user_id = _read_flow_cookies_via_cdp(
                         cdp_base, ws_url, site, site_host, page_url=page_url
@@ -703,8 +735,7 @@ def sign_in_via_browser_window(
                             method_used="browser_webview",
                         )
 
-                # Safety net: if Flow redirected to home/projects/etc. instead of /auth/landing,
-                # verify whether the browser now holds an authenticated _session_id cookie.
+                # Safety net: if Flow redirected elsewhere after SSO, verify whether _session_id is valid.
                 now = time.monotonic()
                 if now - last_fallback_probe >= 1.5:
                     last_fallback_probe = now
@@ -727,6 +758,7 @@ def sign_in_via_browser_window(
 
         raise AutodeskAuthError("Timed out waiting for Autodesk ID sign-in to complete.")
     finally:
+        # Always terminate the temporary login browser window once done or cancelled.
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -738,6 +770,7 @@ def sign_in_via_browser_window(
             pass
 
 
+# Try Network.getCookies -> page Storage.getCookies -> browser Storage.getCookies over CDP.
 def _read_flow_cookies_via_cdp(
     cdp_base: str,
     page_ws_url: str,
@@ -777,6 +810,7 @@ def _read_flow_cookies_via_cdp(
     return None, "", None
 
 
+# Backward-compatible helper returning only the `_session_id` cookie token via CDP.
 def _read_session_cookie_via_cdp(
     cdp_base: str, page_ws_url: str, site: str, site_host: str
 ) -> Optional[str]:
@@ -787,6 +821,7 @@ def _read_session_cookie_via_cdp(
 # --- Identity resolution from session_token ----------------------------------
 
 
+# Decode the Base64URL payload segment of a JWT access token to read the HumanUser claim.
 def decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
     """Decode the middle JSON payload segment of a JWT without logging it."""
     parts = (token or "").split(".")
@@ -802,6 +837,7 @@ def decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
         return {}
 
 
+# Exchange a Flow session_token at /api/v1/auth/access_token and extract the HumanUser ID from the JWT.
 def resolve_user_id_from_session_token(
     site_url: str,
     session_token: str,
@@ -839,6 +875,8 @@ def resolve_user_id_from_session_token(
     return None
 
 
+# Resolve the signed-in Flow HumanUser using cookie user_id, login/email hint, or JWT exchange.
+# References: flow_client.LiveFlowClient.connect(), ui.AutodeskSignInDialog.
 def resolve_session_reviewer(
     site_url: str,
     session_token: str,
@@ -903,6 +941,8 @@ def resolve_session_reviewer(
 # --- High-level orchestrator -------------------------------------------------
 
 
+# Entry point for interactive Autodesk ID sign-in: try App Session Launcher first, then browser fallback.
+# References: ui.AutodeskSignInDialog._worker().
 def sign_in_with_autodesk_id(
     site_url: str,
     profile_dir: Path,
