@@ -1,9 +1,13 @@
 ================================================================================
 FLOW REVIEW DOWNLOADER (FRD) - TELEGRAPHIC DEVLOG
 ================================================================================
-TOTAL COMPUTE: not exposed to the agent (no token/compute meter available).
-  Run wall-clock: Dec 01 2026 10:30 AM CST -> Dec 02 2026 08:45 AM CST (~22.2 h)
-  as of Dec 02 2026 8:45 AM CST. Commits: 23 on main (incl. v15 + devlog).
+EFFORT HISTORY (historical context only, not a compute measure):
+  Cloud agents on this account for this project: 3.
+  - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, ~22 h, still active)
+  - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
+  - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
+  Commits on main: 23 (through v15 + devlog updates).
+  Releases: v11 through v15 (v15 = App 1.0.6). Compute/token totals are not exposed here.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format: Chronological telegraphic summary of goals, bugs found, root causes,
         revisions, and fixes. Kept up to date inside each standalone release ZIP.
