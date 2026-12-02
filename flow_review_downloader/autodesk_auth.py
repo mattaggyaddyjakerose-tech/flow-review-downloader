@@ -49,7 +49,7 @@ log = logging.getLogger(__name__)
 
 # Product identifier required by Flow v8.x /auth/renew (matches Autodesk tk-core).
 _RENEW_PRODUCT_IDENTIFIER = "toolkit"
-_USER_AGENT = f"FlowReviewDownloader/{__version__} Python/{platform.python_version()}"
+_USER_AGENT = f"FRIDA/{__version__} Python/{platform.python_version()}"
 
 
 # Base exception raised when interactive Autodesk ID sign-in fails.

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Developer environment setup script for Flow Review Downloader (Windows).
+  Developer environment setup script for FRIDA - Flow Review Item Download Assistant (Windows).
 
 .DESCRIPTION
   Purpose:
@@ -12,7 +12,7 @@
   Connections:
     - Installs dependencies listed in requirements.txt.
     - Prepares the .venv used by launch.bat, create_shortcut.ps1, and pytest.
-    - Standalone end-user installs use standalone/FlowReviewDownloader/Install.ps1 instead.
+    - Standalone end-user installs use standalone/FRIDA/Install.ps1 instead.
 #>
 [CmdletBinding()]
 param(
@@ -112,7 +112,7 @@ Write-Info "Verifying imports / Tkinter"
 & $venvPython -c "import tkinter; import shotgun_api3; import keyring; import flow_review_downloader; print('OK', flow_review_downloader.__version__)"
 
 # Verify the bundled Windows icon exists for window chrome and Desktop shortcuts.
-$icon = Join-Path $Root "assets\Review_Downloader.ico"
+$icon = Join-Path $Root "assets\FRIDA.ico"
 if (-not (Test-Path $icon)) {
     Write-Warn "Icon missing: $icon - application will run without a custom icon; shortcut creation will report this."
 } else {

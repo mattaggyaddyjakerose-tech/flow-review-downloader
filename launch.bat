@@ -1,8 +1,8 @@
 @echo off
 REM ============================================================================
-REM Flow Review Downloader - Repo Windows Launcher
+REM FRIDA (Flow Review Item Download Assistant) - Repo Windows Launcher
 REM Purpose:
-REM   Launches the Python desktop app from the repo-local .venv created by
+REM   Launches the FRIDA desktop app from the repo-local .venv created by
 REM   setup.ps1, preferring pythonw.exe so no extra console window stays open.
 REM Connections:
 REM   - Invokes flow_review_downloader/__main__.py via pythonw.exe or python.exe.
@@ -14,7 +14,7 @@ REM Resolve repo root, venv interpreters, and ensure the per-user log directory 
 set "ROOT=%~dp0"
 set "VENV_PY=%ROOT%.venv\Scripts\python.exe"
 set "VENV_PYW=%ROOT%.venv\Scripts\pythonw.exe"
-set "LOGDIR=%LOCALAPPDATA%\FlowReviewDownloader\logs"
+set "LOGDIR=%LOCALAPPDATA%\FRIDA\logs"
 if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 
 REM Guard against launching before setup.ps1 has created the virtual environment.

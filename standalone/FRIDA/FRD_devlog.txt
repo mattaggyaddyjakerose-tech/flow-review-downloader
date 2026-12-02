@@ -1,19 +1,19 @@
 ================================================================================
-FLOW REVIEW DOWNLOADER (FRD) - DEVLOG, COMMENTING RULES, AND RECREATION PROMPT
+FRIDA (FLOW REVIEW ITEM DOWNLOAD ASSISTANT) - DEVLOG, RULES & RECREATION PROMPT
 ================================================================================
 EFFORT HISTORY (historical context only, not a compute measure):
   Cloud agents on this account for this project: 3.
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v16 (v16 = App 1.0.7).
-  Automated test suite: 47 passing unit and local-HTTP integration tests.
+  Releases: v11 through v17 (v17 = FRIDA App 1.0.8).
+  Automated test suite: 55 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
-     recreate this software from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v16)
+     recreate FRIDA from scratch if the codebase is ever lost)
+  3) Chronological Version History (v1 through v17)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -56,24 +56,24 @@ MUST follow these commenting standards:
    - All `.ps1`, `.bat`, and `.txt` files (including this DEVLOG) MUST remain
      strictly 7-bit ASCII (no smart quotes, em-dashes, ellipses, or Unicode
      arrows) so Windows PowerShell 5.1 never hits parser errors.
-   - Keep `standalone/FlowReviewDownloader/FRD_devlog.txt` and
-     `standalone/FlowReviewDownloader/app/flow_review_downloader/*.py` synced
+   - Keep `standalone/FRIDA/FRD_devlog.txt` and
+     `standalone/FRIDA/app/flow_review_downloader/*.py` synced
      with the repo root before every release.
 
 ================================================================================
 SECTION 2: SOFTWARE RECREATION PROMPT / ARCHITECTURAL BLUEPRINT
 ================================================================================
-Use the specification below as a complete prompt to recreate Flow Review
-Downloader from scratch if the repository or binaries are ever lost.
+Use the specification below as a complete prompt to recreate FRIDA (Flow Review
+Item Download Assistant) from scratch if the repository or binaries are ever lost.
 
 --------------------------------------------------------------------------------
 2.1 MISSION AND HARD INVARIANTS
 --------------------------------------------------------------------------------
 Build a Windows-first (cross-platform testable on Linux/macOS) Python 3.11+
-Tkinter/ttk desktop utility named "Flow Review Downloader" that helps an Art
-Director / Lead Reviewer pull daily Maya (`.mb`) and Substance Painter (`.spp`)
-review deliverables from Autodesk Flow Production Tracking (formerly ShotGrid)
-into a single flat dated review folder on disk.
+Tkinter/ttk desktop utility named "FRIDA" (Flow Review Item Download Assistant)
+that helps an Art Director / Lead Reviewer pull daily Maya (`.mb`) and Substance
+Painter (`.spp`) review deliverables from Autodesk Flow Production Tracking
+(formerly ShotGrid) into a single flat dated review folder on disk.
 
 Hard invariants that MUST ALWAYS hold:
 1. STRICTLY READ-ONLY AGAINST FLOW/SHOTGRID:
@@ -136,11 +136,14 @@ Hard invariants that MUST ALWAYS hold:
 --------------------------------------------------------------------------------
 Repo root:
 - `flow_review_downloader/`
-  * `__init__.py`        : Exports `APP_NAME = "Flow Review Downloader"` and
-                           `__version__ = "1.0.7"`.
+  * `__init__.py`        : Exports `APP_NAME = "FRIDA"`, `APP_FULL_NAME =
+                           "FRIDA - Flow Review Item Download Assistant"`,
+                           `APP_DATA_DIRNAME = "FRIDA"`,
+                           `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
+                           and `__version__ = "1.0.8"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
-  * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data-dir`),
-                           rotating log setup under `%LOCALAPPDATA%\FlowReviewDownloader\logs\app.log`,
+  * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
+                           rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
                            launches `ui.run_app()` or prints CLI diagnostics.
   * `models.py`          : Immutable/dataclass domain models:
                            - `SourceKind` (DIRECT, ZIP_MEMBER, UNRESOLVED_ZIP)
@@ -174,9 +177,12 @@ Repo root:
                            `demo_mode=False`, `auth_method="session"`,
                            `include_overdue=True`, `transfer_concurrency=3`,
                            `approved_download_hosts=[...]`), atomic JSON load/save
-                           under `%LOCALAPPDATA%\FlowReviewDownloader\settings.json`
-                           (auto-normalizes stale `auth_method="mock"` when
-                           `demo_mode=False`), keyring wrappers (`store_secret`,
+                           under `%LOCALAPPDATA%\FRIDA\settings.json`
+                           (transparently migrating legacy
+                           `%LOCALAPPDATA%\FlowReviewDownloader\settings.json`
+                           and OS keyring secrets on upgrade; auto-normalizing
+                           stale `auth_method="mock"` when `demo_mode=False`),
+                           keyring wrappers (`store_secret`,
                            `load_secret`, `delete_secret`, `has_session_token`,
                            `clear_session_token`), `staging_dir()`,
                            `auth_browser_profile_dir()`.
@@ -297,23 +303,31 @@ Repo root:
                                deletes the staged `.zip` on completion.
                              * Emits per-file and per-archive `ProgressCallback`
                                events and writes a local JSON manifest to
-                               `%LOCALAPPDATA%\FlowReviewDownloader\manifests\`.
+                               `                               %LOCALAPPDATA%\FRIDA\manifests\`.
+                               File promotion via `paths.atomic_replace()` is
+                               cross-drive safe (tries `os.replace`, and on
+                               Windows `WinError 17` / POSIX `EXDEV` streams
+                               into a temp file on the destination drive before
+                               atomically replacing and unlinking staging).
                            - `http_fetch_to_path()`: Host-allowlisted streaming
                              download (checks initial URL AND post-redirect URL),
                              rejects `text/html` responses for binary files,
                              supports `opener` (Flow cookie handler) and cooperative
                              cancellation.
   * `ui.py`              : Complete Tkinter/ttk desktop GUI:
-                           - Sets Windows `AppUserModelID = "Autodesk.FlowReviewDownloader.1.0"`
-                             before `tk.Tk()` and applies `assets/Review_Downloader.ico`
-                             to every root and `Toplevel` window.
-                           - `AppController`: Main window with Project picker,
-                             Reviewer picker, Review Date (`DDMonYYYY` + Today),
-                             Destination Root (+ live `<root>\Review_<DDMonYYYY>`
-                             preview), "Include all pending reviews" checkbox
-                             (default checked), Live/Demo status badge + quick
-                             "Sign in with Autodesk ID..." button, Settings,
-                             Diagnostics, and Start.
+                           - Sets Windows `AppUserModelID = "Autodesk.FRIDA.1.0"`
+                             before `tk.Tk()` and applies both `assets/FRIDA.png`
+                             (`iconphoto`) and multi-size `assets/FRIDA.ico`
+                             (`iconbitmap`) to every root and `Toplevel` window.
+                           - `AppController`: Main window with FRIDA header
+                             ("FRIDA - Flow Review Item Download Assistant"),
+                             Project picker, Reviewer picker, Review Date
+                             (`DDMonYYYY` + Today), Destination Root (+ live
+                             `<root>\Review_<DDMonYYYY>` preview), "Include all
+                             pending reviews" checkbox (default checked),
+                             Live/Demo status badge + quick "Sign in with
+                             Autodesk ID..." button, Settings, Diagnostics, and
+                             Start.
                            - `SettingsDialog`: Demo/Live toggle, Flow Site URL,
                              Auth method radio ("Autodesk ID (Recommended)" vs
                              "Script API Key (Admin)"), Sign In / Sign Out buttons,
@@ -333,6 +347,12 @@ Repo root:
                                in-place Refresh (no dialog, preserves checkboxes by
                                `source_id`), Exclusions & Diagnostics viewer, and
                                Unresolved ZIP manual "Inspect ZIP..." fallback bar.
+                             * Primary action button labeled `FETCH`: starts
+                               downloading immediately with NO confirmation popup
+                               and plays `assets/FRIDA_FETCH.wav` asynchronously
+                               via stdlib `winsound.PlaySound(..., SND_FILENAME |
+                               SND_ASYNC)` on Windows (catching all audio errors
+                               so downloads are never blocked).
                            - `DownloadProgressWindow` + `_TransferRowWidget`:
                              * Top overall progress bar + `X / Y complete` counter.
                              * Scrollable `tk.Canvas` + vertical `ttk.Scrollbar`
@@ -346,8 +366,11 @@ Repo root:
                              * Reconciles every row with `DownloadSummary` at
                                completion and swaps Cancel for "Open review folder"
                                and "Close".
-- `assets/Review_Downloader.ico`: Custom yellow/black desktop and taskbar icon.
-- `tests/` (47 tests across 6 modules):
+- `assets/FRIDA.ico` + `assets/FRIDA.png`: Multi-size (16..256 px) FRIDA desktop,
+  titlebar, and Windows taskbar icons.
+- `assets/FRIDA_FETCH.wav` (+ source `FRIDA_FETCH.m4a`): 44.1 kHz 16-bit PCM WAV
+  cue played asynchronously when pressing FETCH in Preview.
+- `tests/` (55 tests across 7 modules):
   * `test_paths.py`: Date formatting/parsing, filename sanitization, collisions.
   * `test_filters.py`: Category allowlist, Prop alias, extensions, double exts.
   * `test_archive.py`: Local ZIP filtering, traversal blocking, selective extract.
@@ -363,7 +386,12 @@ Repo root:
     `_session_id` cookie-authenticated Flow download + HTML/local-path guards,
     `VersionRef.age_days()` + `sort_preview_rows()`, and `DownloadManager`
     per-file progress + non-transient early stop.
-- `standalone/FlowReviewDownloader/` (Windows one-click standalone package):
+  * `test_frida_and_cross_drive.py`: FRIDA branding constants, multi-size
+    `FRIDA.ico`/`FRIDA.png`/`FRIDA_FETCH.wav` validation, Windows `winsound`
+    async FETCH cue playback + silent error handling, legacy settings/keyring
+    migration & cleanup, and cross-drive `WinError 17`/`EXDEV` safe
+    `atomic_replace()` + `DownloadManager` zero-retry completion.
+- `standalone/FRIDA/` (Windows one-click standalone package):
   * `Install.bat` / `Install.ps1` (STRICT ASCII for PowerShell 5.1):
     - Detects existing workstation Python 3.11+ (3.12/3.13/3.14 OK) via param ->
       optional `PythonPath.txt` -> `FLOW_REVIEW_PYTHON` -> registry/PATH/
@@ -372,17 +400,19 @@ Repo root:
       interactive paste/browse prompt.
     - Never uses PowerShell `python -c "..."` quoting (runs temp `.py` files
       via `Start-Process` to avoid PowerShell 5.1 quoting and stderr traps).
-    - Copies `app/` into `%LOCALAPPDATA%\Programs\FlowReviewDownloader`, creates
-      private `.venv`, installs pinned `requirements.txt`, writes
+    - Copies `app/` into `%LOCALAPPDATA%\Programs\FRIDA`, creates private `.venv`,
+      installs pinned `requirements.txt`, writes
       `.venv\Lib\site-packages\flow_review_downloader.pth`, verifies imports,
-      creates Desktop + Start Menu `.lnk` shortcuts pointing to `pythonw.exe -m
-      flow_review_downloader` with `Review_Downloader.ico`, and launches the app.
+      migrates legacy `%LOCALAPPDATA%\FlowReviewDownloader\settings.json` into
+      `%LOCALAPPDATA%\FRIDA\`, removes legacy `Flow Review Downloader.lnk`
+      shortcuts, creates `FRIDA.lnk` Desktop + Start Menu shortcuts pointing to
+      `pythonw.exe -m flow_review_downloader` with `FRIDA.ico`, and launches FRIDA.
   * `Uninstall.bat` / `Uninstall.ps1`: Removes install folder + shortcuts while
-    preserving `%LOCALAPPDATA%\FlowReviewDownloader` settings/logs.
+    preserving `%LOCALAPPDATA%\FRIDA` settings/logs.
   * `START_HERE.txt`, `PythonPath.txt.example`, `FRD_devlog.txt`.
-  * Release ZIP layout: `FlowReviewDownloader-standalone-v<N>.zip` containing
-    top-level folder `FlowReviewDownloader/` (never containing `__pycache__`,
-    `*.pyc`, `.venv`, or workstation-specific `PythonPath.txt`).
+  * Release ZIP layout: `FRIDA-standalone-v<N>.zip` containing top-level folder
+    `FRIDA/` (never containing `__pycache__`, `*.pyc`, `.venv`, or
+    workstation-specific `PythonPath.txt`).
 
 ================================================================================
 SECTION 3: CHRONOLOGICAL VERSION HISTORY
@@ -559,4 +589,58 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
       standalone release ZIP.
   - Verification: 47/47 automated tests passing, strict ASCII verified on all
     `.ps1`/`.bat`/`.txt` files, standalone package synced and released as v16.
+
+[v17 (App 1.0.8) - FRIDA Rebrand, New Icons, Instant FETCH + Audio Cue,
+                   and Cross-Drive WinError 17 / EXDEV Download Fix]
+- Changes & user-reported bug fix:
+  1) Full rebrand to FRIDA (Flow Review Item Download Assistant):
+     - Updated app identity (`APP_NAME = "FRIDA"`, `APP_FULL_NAME = "FRIDA -
+       Flow Review Item Download Assistant"`, `APP_DATA_DIRNAME = "FRIDA"`,
+       `KEYRING_SERVICE = "FRIDA"`, `APP_USER_MODEL_ID = "Autodesk.FRIDA.1.0"`,
+       log file `frida.log`), main window header banner, window titles, dialogs,
+       scripts (`setup.ps1`, `create_shortcut.ps1`, `launch.bat`), standalone
+       package folder (`standalone/FRIDA/`), installer/uninstaller, README, and
+       DEVLOG.
+     - Seamless backward compatibility: `settings.py` and `Install.ps1`
+       transparently migrate existing `%LOCALAPPDATA%\FlowReviewDownloader`
+       settings and browser auth profiles to `%LOCALAPPDATA%\FRIDA`, and
+       `load_secret()`/`delete_secret()` transparently read/migrate/clean legacy
+       `FlowReviewDownloader` OS keyring entries so existing users keep their
+       site URL, project, destination, and Autodesk ID sign-in seamlessly.
+       `Install.ps1` also cleans up legacy `Flow Review Downloader.lnk`
+       shortcuts and `%LOCALAPPDATA%\Programs\FlowReviewDownloader`.
+  2) New FRIDA desktop, window, and Windows taskbar icons:
+     - Generated crisp multi-size `assets/FRIDA.ico` (embedded 32-bit PNG frames
+       at 16, 24, 32, 48, 64, 128, and 256 px) and `assets/FRIDA.png` (256x256)
+       from the FRIDA artwork, wired into `ui.apply_window_icon()` (`iconphoto`
+       + `iconbitmap`), `create_shortcut.ps1`, and `standalone/FRIDA/Install.ps1`.
+  3) Preview FETCH button & non-blocking audio cue (no confirmation popup):
+     - Renamed Preview's `Download selected` button to `FETCH`.
+     - Removed the `messagebox.askyesno` confirmation prompt so pressing `FETCH`
+       starts downloading immediately.
+     - Bundled `assets/FRIDA_FETCH.wav` (16-bit PCM 44.1 kHz stereo converted
+       from `FRIDA_FETCH.m4a`) and added `ui.play_fetch_sound()` using stdlib
+       `winsound.PlaySound(..., SND_FILENAME | SND_ASYNC)` on Windows (with
+       non-blocking POSIX fallbacks and graceful error swallowing so audio
+       issues never interrupt fetching).
+  4) Cross-drive download bug fix (`WinError 17` / `errno.EXDEV`):
+     - Root cause: On Windows workstations where `%LOCALAPPDATA%` staging sits
+       on `C:\` and the review output folder sits on `D:\` (or another drive),
+       `paths.atomic_replace()` called `os.replace(C:\...\pf_13513.partial,
+       D:\...\file.mb)` which failed with `[WinError 17] The system cannot move
+       the file to a different disk drive`, causing `DownloadManager` to retry
+       and re-download the file 3 times before failing.
+     - Fix: Audited every staged/partial/extracted file promotion across
+       `paths.py`, `download_manager.py`, and `archive_service.py`. Updated
+       `paths.atomic_replace()` to try `os.replace` first for zero-copy
+       same-drive atomicity and, on `errno.EXDEV` or `winerror == 17`, stream-
+       copy in 1 MiB chunks into a sibling `.partial` temp file on the
+       destination drive, `fsync`, atomically `os.replace` on the destination
+       drive, unlink the staging file, and always clean up the destination temp
+       file on failure. Routed `archive_service.extract_selected_members()`
+       through `atomic_replace()` as well.
+  - Verification: Added unit tests covering FRIDA identity/assets, `FETCH`
+    Windows `winsound` async playback + error swallowing, legacy settings &
+    keyring migration, and cross-drive `WinError 17`/`EXDEV` promotion with zero
+    re-download retries. All automated tests and strict ASCII checks pass.
 ================================================================================

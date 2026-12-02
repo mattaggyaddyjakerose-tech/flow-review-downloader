@@ -1,16 +1,18 @@
-"""Tkinter/ttk desktop user interface for Flow Review Downloader.
+"""Tkinter/ttk desktop user interface for FRIDA (Flow Review Item Download Assistant).
 
 Purpose:
     Implements the complete graphical workflow:
-    - Main launcher window (`AppController`): project/reviewer pickers, review
-      date and destination folder controls, Autodesk ID sign-in status,
-      read-only schema diagnostics, and "Start Daily Review".
+    - Main launcher window (`AppController`): FRIDA identity header,
+      project/reviewer pickers, review date and destination folder controls,
+      Autodesk ID sign-in status, read-only schema diagnostics, and "Start
+      Daily Review".
     - Modal dialogs (`ProjectPicker`, `ReviewerPicker`, `AutodeskSignInDialog`,
       `SettingsDialog`, `ScanProgress`).
     - Sortable, filterable Preview table (`PreviewWindow`): displays Asset, Age
       (days), Category, Task/Version, Filename, Size, Source, and Retrieve
       checkboxes; supports column sorting with arrows, category filtering,
-      manual ZIP inspection, refresh, and exclusions/diagnostics view.
+      manual ZIP inspection, refresh, exclusions/diagnostics view, and instant
+      one-click `FETCH` with non-blocking audio cue (`assets/FRIDA_FETCH.wav`).
     - Scrollable per-file Download window (`_TransferRowWidget`,
       `DownloadProgressWindow`): shows one clean row + progress bar per file
       (plus any parent archive) inside a vertical-scrollbar canvas.
@@ -22,7 +24,7 @@ Connections:
       `review_query.py` for read-only scans, `archive_service.py` for manual
       ZIP inspection, and `download_manager.py` for staged downloads.
     - Pure sorting/formatting helpers (`_fmt_size`, `_fmt_age_days`,
-      `sort_preview_rows`) are unit-tested in `tests/test_live_flow_scan.py`.
+      `sort_preview_rows`) and `play_fetch_sound()` are unit-tested under `tests/`.
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-from . import APP_NAME, __version__
+from . import APP_FULL_NAME, APP_NAME, __version__
 from .archive_service import ArchiveLimits, eligible_payload_members, list_zip_members
 from .autodesk_auth import (
     AutodeskAuthCancelled,
@@ -87,19 +89,69 @@ from .settings import (
 
 log = logging.getLogger(__name__)
 
-# Stable Windows Application User Model ID so the taskbar groups and icons this app separately from pythonw.exe.
-APP_USER_MODEL_ID = "Autodesk.FlowReviewDownloader.1.0"
+# Stable Windows Application User Model ID so the taskbar groups and icons FRIDA separately from pythonw.exe.
+APP_USER_MODEL_ID = "Autodesk.FRIDA.1.0"
 
 
-# Locate the bundled application icon (`assets/Review_Downloader.ico`) relative to the package root.
+# Locate the bundled multi-size Windows icon (`assets/FRIDA.ico`) relative to the package root.
 def icon_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "assets" / "Review_Downloader.ico"
+    return Path(__file__).resolve().parent.parent / "assets" / "FRIDA.ico"
 
 
-# Register our explicit AppUserModelID on Windows before creating Tk windows so the taskbar shows our custom icon.
-# References: run_app(), create_shortcut.ps1, standalone/FlowReviewDownloader/Install.ps1.
+# Locate the bundled 256x256 PNG icon (`assets/FRIDA.png`) for Tkinter `iconphoto` support.
+def icon_png_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "assets" / "FRIDA.png"
+
+
+# Locate the bundled FETCH sound effect (`assets/FRIDA_FETCH.wav`) for non-blocking Windows playback.
+def fetch_sound_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "assets" / "FRIDA_FETCH.wav"
+
+
+# Play the bundled FETCH sound asynchronously without blocking downloads or raising on audio errors.
+# References: fetch_sound_path(), PreviewWindow._download().
+def play_fetch_sound(sound_path: Optional[Path] = None) -> bool:
+    """Play the FRIDA FETCH audio cue asynchronously; swallow all audio errors gracefully."""
+    path = sound_path or fetch_sound_path()
+    if not path.is_file():
+        log.debug("FETCH sound asset missing: %s", path)
+        return False
+    abs_path = str(path.resolve())
+    try:
+        if sys.platform.startswith("win"):
+            import winsound
+
+            winsound.PlaySound(abs_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return True
+        # Non-blocking best-effort fallback on macOS/Linux dev environments.
+        if sys.platform == "darwin":
+            player = shutil.which("afplay")
+            if player:
+                subprocess.Popen(
+                    [player, abs_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+        else:
+            for candidate in ("paplay", "aplay"):
+                player = shutil.which(candidate)
+                if player:
+                    subprocess.Popen(
+                        [player, abs_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return True
+    except Exception as exc:
+        log.debug("FETCH sound playback skipped (non-fatal): %s", exc)
+    return False
+
+
+# Register our explicit AppUserModelID on Windows before creating Tk windows so the taskbar shows FRIDA's icon.
+# References: run_app(), create_shortcut.ps1, standalone/FRIDA/Install.ps1.
 def configure_windows_app_identity() -> None:
-    """So the taskbar uses this app's identity/icon instead of pythonw.exe."""
+    """So the taskbar uses FRIDA's identity/icon instead of pythonw.exe."""
     if os.name != "nt":
         return
     try:
@@ -110,14 +162,24 @@ def configure_windows_app_identity() -> None:
         log.warning("Could not set AppUserModelID: %s", exc)
 
 
-# Apply the bundled .ico file to a Tk root or Toplevel window without crashing if the platform rejects iconbitmap.
-# References: icon_path(), AppController, PreviewWindow, DownloadProgressWindow.
+# Apply both FRIDA.png (`iconphoto`) and multi-size FRIDA.ico (`iconbitmap`) to Tk windows for crisp taskbar/titlebar icons.
+# References: icon_path(), icon_png_path(), AppController, PreviewWindow, DownloadProgressWindow.
 def apply_window_icon(window: tk.Misc) -> None:
-    path = icon_path()
-    if not path.is_file():
-        log.warning("Supplied icon missing: %s - continuing without substitution", path)
+    png = icon_png_path()
+    if png.is_file():
+        try:
+            photo = tk.PhotoImage(file=str(png.resolve()))
+            # Retain a reference on the window so Python GC does not release the Tk image.
+            setattr(window, "_frida_icon_photo", photo)
+            window.iconphoto(True, photo)
+        except tk.TclError:
+            log.debug("Could not apply PNG iconphoto from %s", png)
+
+    ico = icon_path()
+    if not ico.is_file():
+        log.warning("Supplied icon missing: %s - continuing without substitution", ico)
         return
-    abs_path = str(path.resolve())
+    abs_path = str(ico.resolve())
     try:
         window.iconbitmap(default=abs_path)
     except tk.TclError:
@@ -153,9 +215,15 @@ class AppController:
 
     # --- main window ----------------------------------------------------------
 
-    # Construct the main launcher layout: project/reviewer selectors, date/destination, and action buttons.
+    # Construct the main launcher layout: FRIDA header, project/reviewer selectors, date/destination, and actions.
     def _build_main(self) -> None:
         pad = {"padx": 8, "pady": 4}
+        header = ttk.Frame(self.root)
+        header.pack(fill=tk.X, padx=8, pady=(8, 2))
+        ttk.Label(header, text=APP_NAME, font=("Segoe UI", 12, "bold")).pack(side=tk.LEFT)
+        subtitle = APP_FULL_NAME[len(APP_NAME) :].strip()
+        ttk.Label(header, text=subtitle, foreground="#555").pack(side=tk.LEFT, padx=(6, 0))
+
         top = ttk.Frame(self.root)
         top.pack(fill=tk.X, **pad)
 
@@ -1696,7 +1764,7 @@ class PreviewWindow(tk.Toplevel):
         bottom = ttk.Frame(self)
         bottom.pack(fill=tk.X, padx=8, pady=8)
         ttk.Button(bottom, text="Cancel", command=self.destroy).pack(side=tk.RIGHT)
-        self.dl_btn = ttk.Button(bottom, text="Download selected", command=self._download)
+        self.dl_btn = ttk.Button(bottom, text="FETCH", command=self._download)
         self.dl_btn.pack(side=tk.RIGHT, padx=4)
 
         self._sort_col = "age"
@@ -2079,18 +2147,13 @@ class PreviewWindow(tk.Toplevel):
                 return
         messagebox.showerror(APP_NAME, f"Refresh failed:\n{exc}")
 
-    # Confirm selected files, construct DownloadPlan, open DownloadProgressWindow, and execute transfers off-thread.
+    # Immediately play the FETCH cue, construct DownloadPlan, open DownloadProgressWindow, and execute transfers off-thread.
     def _download(self) -> None:
         chosen = [f for f in self._rows if self.selected.get(f.source_id)]
         if not chosen:
             return
-        # Confirm
-        if not messagebox.askyesno(
-            APP_NAME,
-            f"Download {len(chosen)} selected file(s) into:\n{self.result.destination}\n\n"
-            "Only .mb / .spp payloads will be written to the review folder.",
-        ):
-            return
+        # Start immediately with no confirmation prompt and play the non-blocking FETCH sound.
+        play_fetch_sound()
 
         mgr = DownloadManager(self.controller.settings, self.controller.app_data_dir)
         self.controller._download_mgr = mgr

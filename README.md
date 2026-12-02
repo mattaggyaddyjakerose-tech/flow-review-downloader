@@ -1,26 +1,27 @@
-# Flow Review Downloader
+# FRIDA — Flow Review Item Download Assistant
 
-Windows desktop utility for external art reviewers. It opens Autodesk Flow Production Tracking Create (when installed), discovers the work assigned to you for a selected review day, lets you confirm which Maya Binary (`.mb`) and Substance 3D Painter (`.spp`) files to retrieve, and downloads only the checked payloads into a dated review folder.
+**FRIDA** (**Flow Review Item Download Assistant**) is a Windows desktop utility for art reviewers. It connects directly (read-only) to Autodesk Flow Production Tracking, discovers the review items assigned to you, previews the eligible Maya Binary (`.mb`) and Substance 3D Painter (`.spp`) files (including auto-peeked `.zip` contents), and fetches checked payloads into a flat dated review folder with one click.
 
 ## Standalone install (no GitHub)
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FlowReviewDownloader/` to the PC (or unzip `FlowReviewDownloader-standalone.zip`).
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v17.zip`).
 2. Double-click **`Install.bat`**.
-3. Launch from the Desktop / Start Menu shortcut **Flow Review Downloader**.
+3. Launch from the Desktop / Start Menu shortcut **FRIDA**.
 
-The installer places the program under `%LOCALAPPDATA%\Programs\FlowReviewDownloader`, creates shortcuts with the supplied icon, and starts in **Demo mode** so you can try it immediately. Uninstall with `Uninstall.bat`.
+The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA`, creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. Fresh installs start in **Demo mode** so you can try FRIDA immediately. Uninstall with `Uninstall.bat`.
 
-**Demo mode works immediately with no Flow account.** Live mode requires studio-approved ShotGrid / Flow API credentials and a verified review-queue field mapping.
+**Demo mode works immediately with no Flow account.** Live mode connects to your Autodesk Flow site via Autodesk ID browser sign-in (or an optional studio Script API key).
 
-## What it does / does not do
+## What FRIDA does / does not do
 
 - Retrieves only assets in **Weapons, Environment, Items, Vehicles**
 - Writes only **`.mb` / `.spp`** into the review folder (ZIPs are temporary transport only)
-- Never downloads payloads until you confirm the preview selection
+- Never downloads payloads until you press **`FETCH`** in the Preview window
 - Operates **read-only** against Flow (no status changes, notes, approvals, or Perforce submits)
-- Does not open Maya or Painter automatically
+- Does not launch Flow Create, Maya, or Painter automatically
+- Safely promotes staged downloads across drives (e.g., staging on `C:\` to review folders on `D:\` or network drives) without partial target files
 
 ## Review folder naming
 
@@ -33,16 +34,15 @@ Folders are named `Review_<DDMonYYYY>` using fixed English month abbreviations a
 
 No spaces, slashes, or dashes in the date token. Generated collision suffixes use underscores. Original artist filenames are preserved when safe.
 
-Settings, logs, manifests, and temporary archives live under `%LOCALAPPDATA%\FlowReviewDownloader\` — never inside the review folder.
+Settings, logs, manifests, and temporary staging files live under `%LOCALAPPDATA%\FRIDA\` — never inside the review folder. Existing configurations under `%LOCALAPPDATA%\FlowReviewDownloader\` and Windows Credential Manager entries under `FlowReviewDownloader` are transparently migrated on upgrade.
 
 ## Requirements
 
 - Windows 10/11 (primary target)
-- Python **3.11+** (setup can install 3.12 via winget with your consent)
-- Optional: Autodesk Flow Production Tracking Create installed locally
-- Live mode: Flow site URL, script user + API key (stored in OS credential store), reviewer HumanUser id, and confirmed queue field mapping
+- Python **3.11+** (3.12 / 3.13 / 3.14 supported; `setup.ps1` can install 3.12 via winget with your consent)
+- Live mode: Flow site URL and Autodesk ID sign-in (session token stored in OS credential store), or studio Script API key
 
-## Install (Windows)
+## Developer install (Windows)
 
 ```powershell
 cd <this-repo>
@@ -61,7 +61,7 @@ py -3.12 -m venv .venv
 .\create_shortcut.ps1
 ```
 
-Desktop shortcut: **Flow Review Downloader.lnk** → `launch.bat`, icon `assets\Review_Downloader.ico`.
+Desktop shortcut: **FRIDA.lnk** -> `launch.bat`, icon `assets\FRIDA.ico`.
 
 ## Run
 
@@ -81,23 +81,23 @@ Desktop shortcut: **Flow Review Downloader.lnk** → `launch.bat`, icon `assets\
 
 ### First-run settings
 
-1. Leave **Demo mode** enabled to explore the UI with sample Weapons / Environment / Items / Vehicles.
-2. Choose an **output root** (parent of `Review_<date>` folders).
+1. Leave **Demo mode** enabled to explore FRIDA with sample Weapons / Environment / Items / Vehicles.
+2. Choose an **output root** (parent of `Review_<date>` folders, on any local or mounted drive).
 3. For live use: uncheck **Demo mode**, enter your Flow site URL, click **Sign in with Autodesk ID…** to authenticate in your browser (session token is stored in Windows Credential Manager — no manual login, email, or Personal Access Token required), then click **Save** and pick your **Project**. Studio admins can optionally switch Authentication to **Script API Key (Admin)**.
 
 ### Daily workflow
 
-1. Confirm **Project** (remembered across restarts).
-2. Set review date (default today) and destination.
-3. **Start** — launches Create if possible, then opens a **preview** (no payload download yet).
-4. Uncheck anything you do not want; use **Inspect ZIP** only when you consent to transfer an unresolved archive for listing.
-5. **Download selected** — streams to staging, extracts only checked `.mb`/`.spp` members, writes into `Review_<date>`.
+1. Confirm **Project** and **Reviewer** (remembered across restarts).
+2. Set review date (default today) and destination root.
+3. **Start** — queries Flow directly (read-only) and opens the sortable **Preview** table (`Asset`, `Age`, `Category`, `Task / Version`, `Filename`, `Source`, `Size`, `Retrieve`).
+4. Sort, filter, or uncheck anything you do not want; use **Inspect ZIP…** only if a remote server does not support automatic HTTP Range ZIP peeking.
+5. **`FETCH`** — plays the non-blocking FRIDA fetch audio cue (`assets\FRIDA_FETCH.wav`) and starts downloading immediately with no confirmation popup, streaming to staging, extracting only checked `.mb`/`.spp` members, and atomically promoting files into `Review_<date>`.
 
 ## Configuration notes (live)
 
-Field names in `config.example.json` / Settings → Queue are **candidates**, not facts about your studio. Use **Diagnostics** (schema read) and confirm against a known Create example before relying on live scans. If the due-date field is unset, live mode **refuses** broad undated queries.
+Field names in `config.example.json` / Settings -> Queue are **candidates**, not facts about your studio. Use **Diagnostics** (schema read) and confirm against a known Flow Create example before relying on live scans.
 
-Character categories and unknown types are always excluded. `Prop`/`Props` are excluded unless you explicitly enable “Treat Prop/Props as Items” after studio confirmation.
+Character categories and unknown types are always excluded. `Prop`/`Props` are excluded unless you explicitly enable "Treat Prop/Props as Items" after studio confirmation.
 
 ## Tests
 
@@ -105,32 +105,23 @@ Character categories and unknown types are always excluded. `Prop`/`Props` are e
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Automated coverage includes date naming, category/extension filters, ZIP safety, mock queue boundaries, partial selection downloads, and already-present detection. Live Flow integration is not claimed tested without studio credentials.
-
-## Assumptions and unknowns
-
-| Topic | Status |
-|-------|--------|
-| Mock adapter + full download UX | Implemented |
-| `shotgun_api3` live client shell + schema diagnostics | Implemented |
-| Exact studio queue entity/fields/statuses | **Configurable — must be verified** |
-| Attachment / PublishedFile linkage on live Versions | **Site-specific — extend after schema review** |
-| Create launch paths | Common Autodesk paths + Settings override |
-| Autodesk ID browser sign-in | Implemented (Flow App Session Launcher + Edge/Chrome `/auth/renew` fallback) |
+Automated coverage includes date naming, cross-drive safe atomic file moves (`WinError 17` / `EXDEV`), category/extension filters, ZIP safety and remote HTTP Range peeking, Autodesk ID auth flows, FRIDA branding/icon/FETCH audio playback, legacy settings/keyring migration, mock queue boundaries, partial selection downloads, and already-present detection.
 
 ## Project layout
 
-See package modules under `flow_review_downloader/` (`models`, `filters`, `paths`, `archive_service`, `download_manager`, `flow_client`, `mock_flow_client`, `review_query`, `settings`, `ui`, `main`).
+- `flow_review_downloader/`: Application package (`models`, `filters`, `paths`, `archive_service`, `download_manager`, `flow_client`, `mock_flow_client`, `review_query`, `settings`, `autodesk_auth`, `ui`, `main`).
+- `assets/`: Multi-size Windows icon (`FRIDA.ico`), 256x256 PNG icon (`FRIDA.png`), and FETCH audio cue (`FRIDA_FETCH.wav` + source `FRIDA_FETCH.m4a`).
+- `standalone/FRIDA/`: Ready-to-zip Windows one-click installer package.
+- `FRD_devlog.txt`: Mandatory commenting standards, complete architectural recreation blueprint, and chronological version history.
 
 ## Troubleshooting
 
 | Symptom | What to try |
 |---------|-------------|
-| Shortcut / window has no icon | Ensure `assets\Review_Downloader.ico` exists; re-run `create_shortcut.ps1` |
-| `Virtual environment not found` | Run `setup.ps1` |
-| Create will not launch | Set executable path in Settings; API scan can continue |
-| Empty live preview | Run Diagnostics; confirm project, reviewer id, statuses, due-date field |
-| Auth errors | Re-enter script API key in Settings (never stored in `settings.json`) |
+| Shortcut / window has no icon | Ensure `assets\FRIDA.ico` and `assets\FRIDA.png` exist; re-run `create_shortcut.ps1` or `Install.bat` |
+| `Virtual environment not found` | Run `setup.ps1` (repo checkout) or `Install.bat` (standalone) |
+| Empty live preview | Run Diagnostics; confirm project, reviewer id, statuses, and "Include all pending reviews" |
+| Auth errors | Re-authenticate via **Sign in with Autodesk ID…** (or re-enter Script API key in Settings) |
 
 ## License / data
 

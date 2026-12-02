@@ -1,24 +1,25 @@
 @echo off
 REM ============================================================================
-REM Flow Review Downloader - Windows Standalone Installer Wrapper (v16)
+REM FRIDA (Flow Review Item Download Assistant) - Windows Standalone Installer (v17)
 REM Purpose:
 REM   Double-click entry point for Windows users. Refreshes Machine/User PATH
 REM   from the registry and runs Install.ps1 with ExecutionPolicy Bypass.
 REM Connections:
-REM   - Invokes standalone/FlowReviewDownloader/Install.ps1 in the same folder.
+REM   - Invokes standalone/FRIDA/Install.ps1 in the same folder.
 REM   - Optionally honors PythonPath.txt placed beside this file.
 REM ============================================================================
-title Flow Review Downloader - Install v16
+title FRIDA - Flow Review Item Download Assistant - Install v17
 cd /d "%~dp0"
 
-REM Display concise overview of Python 3.11+ requirements and optional PythonPath.txt override.
+REM Display FRIDA identity, Python 3.11+ requirements, and optional PythonPath.txt override.
 echo.
-echo  Flow Review Downloader
-echo  ----------------------
+echo  FRIDA - Flow Review Item Download Assistant
+echo  -------------------------------------------
 echo  Installing like a normal Windows program...
 echo.
 echo  Python 3.11+ is required (3.14 is OK).
 echo  If several Pythons are installed, Install picks the newest.
+echo  Existing Flow Review Downloader settings and credentials carry over.
 echo  Optional override: create PythonPath.txt next to this file
 echo  with one line = full path to the python.exe you want.
 echo.
@@ -41,8 +42,8 @@ if not "%ERR%"=="0" (
   exit /b %ERR%
 )
 
-echo  Install complete.
-echo  You can close this window and use the Desktop shortcut.
+echo  FRIDA install complete.
+echo  You can close this window and use the FRIDA Desktop shortcut.
 echo.
 pause
 exit /b 0

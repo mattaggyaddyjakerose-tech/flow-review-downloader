@@ -17,10 +17,13 @@ Connections:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+import shutil
 import sys
+import tempfile
 from datetime import date, datetime
 from pathlib import Path, PureWindowsPath
 from typing import Iterable, Optional
@@ -198,14 +201,53 @@ def ensure_within_destination(target: Path, destination_root: Path) -> Path:
     return resolved
 
 
-# Atomically move a staged file to its final path, refusing to clobber any existing file.
+# Atomically move a staged file to its final path (cross-drive safe on Windows/POSIX), refusing to clobber existing files.
 # References: download_manager.DownloadManager, archive_service.extract_selected_members().
 def atomic_replace(src: Path, dest: Path) -> None:
-    """Atomically move src into dest without overwriting an existing different file."""
+    """Atomically move src into dest without overwriting an existing file; safe across drives."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         raise FileExistsError(f"Refusing to overwrite existing file: {dest}")
-    os.replace(str(src), str(dest))
+    try:
+        os.replace(str(src), str(dest))
+        return
+    except OSError as exc:
+        # Windows raises WinError 17 (ERROR_NOT_SAME_DEVICE) and POSIX raises errno.EXDEV across drives.
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+            raise
+
+    # Cross-drive fallback: stream into a temp file on the destination drive, then atomically replace.
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.",
+        suffix=".partial",
+        dir=str(dest.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with src.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            dst_fh.flush()
+            try:
+                os.fsync(dst_fh.fileno())
+            except OSError:
+                pass
+        try:
+            shutil.copystat(str(src), tmp_name)
+        except OSError:
+            pass
+        if dest.exists():
+            raise FileExistsError(f"Refusing to overwrite existing file: {dest}")
+        os.replace(tmp_name, str(dest))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        src.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 # Query available free disk space in bytes (POSIX statvfs with Windows shutil.disk_usage fallback).

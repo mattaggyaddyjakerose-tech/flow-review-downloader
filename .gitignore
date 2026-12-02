@@ -1,4 +1,4 @@
-# Git ignore rules for Flow Review Downloader.
+# Git ignore rules for FRIDA (Flow Review Item Download Assistant).
 # Purpose: Keeps secrets, per-user settings, virtual environments, logs, staging
 #   files, downloaded review folders, and built release ZIPs out of source control.
 # Connections: Protects local config/secrets created by settings.py and download_manager.py.

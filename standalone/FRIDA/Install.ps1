@@ -1,22 +1,24 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click Windows installer for Flow Review Downloader (v16).
+  One-click Windows installer for FRIDA - Flow Review Item Download Assistant (v17).
 
 .DESCRIPTION
   Purpose:
-    Installs Flow Review Downloader into %LOCALAPPDATA%\Programs\FlowReviewDownloader
-    using an existing workstation Python 3.11+ interpreter (including 3.14), creates
-    a private .venv, installs pinned dependencies, writes a .pth bridge, creates
-    Desktop and Start Menu shortcuts with the bundled icon, and launches the app.
+    Installs FRIDA (Flow Review Item Download Assistant) into
+    %LOCALAPPDATA%\Programs\FRIDA using an existing workstation Python 3.11+
+    interpreter (including 3.14), creates a private .venv, installs pinned
+    dependencies, writes a .pth bridge, transparently migrates existing
+    FlowReviewDownloader settings/profile, creates FRIDA Desktop and Start
+    Menu shortcuts with assets\FRIDA.ico, and launches FRIDA.
 
   Connections:
-    - Invoked by standalone/FlowReviewDownloader/Install.bat.
-    - Copies payload from standalone/FlowReviewDownloader/app/ (flow_review_downloader/,
+    - Invoked by standalone/FRIDA/Install.bat.
+    - Copies payload from standalone/FRIDA/app/ (flow_review_downloader/,
       assets/, fixtures/, requirements.txt).
     - Reads optional PythonPath.txt (modeled on PythonPath.txt.example) or
       FLOW_REVIEW_PYTHON env var before auto-detecting workstation Python.
-    - Removed cleanly by standalone/FlowReviewDownloader/Uninstall.ps1.
+    - Removed cleanly by standalone/FRIDA/Uninstall.ps1.
 
   NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 compatibility.
 #>
@@ -30,8 +32,9 @@ param(
 $ErrorActionPreference = "Stop"
 $PackageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PayloadRoot = Join-Path $PackageRoot "app"
-$InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
-$IconPath = Join-Path $InstallRoot "assets\Review_Downloader.ico"
+$InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FRIDA"
+$LegacyInstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
+$IconPath = Join-Path $InstallRoot "assets\FRIDA.ico"
 $Launcher = Join-Path $InstallRoot "launch.bat"
 $PythonPathFile = Join-Path $PackageRoot "PythonPath.txt"
 
@@ -355,7 +358,7 @@ function Browse-ForPython {
         Add-Type -AssemblyName System.Windows.Forms | Out-Null
         $dlg = New-Object System.Windows.Forms.OpenFileDialog
         $dlg.Filter = "Python executable (python.exe)|python.exe|All files (*.*)|*.*"
-        $dlg.Title = "Select python.exe for Flow Review Downloader"
+        $dlg.Title = "Select python.exe for FRIDA"
         $dlg.CheckFileExists = $true
         $start = Join-Path $env:LOCALAPPDATA "Python"
         if (-not (Test-Path $start)) { $start = Join-Path $env:LOCALAPPDATA "Programs\Python" }
@@ -489,7 +492,7 @@ function Ensure-Python {
     return (Prompt-ForPython)
 }
 
-# Copy the bundled application tree (app/) into %LOCALAPPDATA%\Programs\FlowReviewDownloader while excluding caches.
+# Copy the bundled application tree (app/) into %LOCALAPPDATA%\Programs\FRIDA while excluding caches.
 function Copy-Payload {
     if (-not (Test-Path $PayloadRoot)) {
         throw "Package is incomplete - missing 'app' folder next to Install.bat."
@@ -528,7 +531,7 @@ function New-AppShortcut {
     if ($Arguments) { $sc.Arguments = $Arguments }
     $sc.WorkingDirectory = $WorkDir
     $sc.WindowStyle = 1
-    $sc.Description = "Autodesk Flow Daily Review Downloader"
+    $sc.Description = "FRIDA - Flow Review Item Download Assistant"
     if ($Icon -and (Test-Path $Icon)) {
         $sc.IconLocation = ($Icon + ",0")
     }
@@ -538,8 +541,8 @@ function New-AppShortcut {
 # --- Main install workflow ---------------------------------------------------
 # Print banner, validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 Write-Host ""
-Write-Host "  Flow Review Downloader - Install (v16)" -ForegroundColor White
-Write-Host "  =====================================" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v17)" -ForegroundColor White
+Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
 Write-Host ""
@@ -547,7 +550,7 @@ Write-Host ""
 if (-not (Test-Path (Join-Path $PayloadRoot "flow_review_downloader\main.py"))) {
     throw "Corrupt package: flow_review_downloader missing under app\"
 }
-if (-not (Test-Path (Join-Path $PayloadRoot "assets\Review_Downloader.ico"))) {
+if (-not (Test-Path (Join-Path $PayloadRoot "assets\FRIDA.ico"))) {
     Write-Warn "Icon file missing - shortcuts will use a default icon."
 }
 
@@ -572,11 +575,11 @@ rem Ensure trailing-slash ROOT is on PYTHONPATH so -m can import the app package
 set "PYTHONPATH=%ROOT%"
 set "VENV_PY=%ROOT%.venv\Scripts\python.exe"
 set "VENV_PYW=%ROOT%.venv\Scripts\pythonw.exe"
-set "LOGDIR=%LOCALAPPDATA%\FlowReviewDownloader\logs"
+set "LOGDIR=%LOCALAPPDATA%\FRIDA\logs"
 if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 
 if not exist "%VENV_PY%" (
-  echo Flow Review Downloader is not fully installed.
+  echo FRIDA is not fully installed.
   echo Run Install.bat from the package folder again.
   pause
   exit /b 1
@@ -661,9 +664,25 @@ if ($rt.ExitCode -ne 0 -or ($rt.StdOut -notmatch 'Runtime OK')) {
 }
 Write-Ok (($rt.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1).Trim())
 
-$appData = Join-Path $env:LOCALAPPDATA "FlowReviewDownloader"
+$appData = Join-Path $env:LOCALAPPDATA "FRIDA"
+$legacyAppData = Join-Path $env:LOCALAPPDATA "FlowReviewDownloader"
 New-Item -ItemType Directory -Force -Path $appData | Out-Null
 $settingsPath = Join-Path $appData "settings.json"
+$legacySettingsPath = Join-Path $legacyAppData "settings.json"
+
+# Migrate saved settings and browser auth profile from legacy FlowReviewDownloader installs.
+if ((-not (Test-Path $settingsPath)) -and (Test-Path $legacySettingsPath)) {
+    Copy-Item -Path $legacySettingsPath -Destination $settingsPath -Force
+    $legacyProfile = Join-Path $legacyAppData "auth_browser_profile"
+    $targetProfile = Join-Path $appData "auth_browser_profile"
+    if ((Test-Path $legacyProfile) -and (-not (Test-Path $targetProfile))) {
+        try {
+            Copy-Item -Path $legacyProfile -Destination $targetProfile -Recurse -Force
+        } catch {}
+    }
+    Write-Ok "Migrated existing settings from previous Flow Review Downloader install"
+}
+
 if (-not (Test-Path $settingsPath)) {
     $defaultOut = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "FlowReviews"
     New-Item -ItemType Directory -Force -Path $defaultOut | Out-Null
@@ -685,28 +704,44 @@ if (-not (Test-Path $settingsPath)) {
 # Remember selected interpreter for support/debug
 Set-Content -Path (Join-Path $InstallRoot "python_used.txt") -Value $python -Encoding ASCII
 
-$desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
-$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
+# Remove legacy Flow Review Downloader shortcuts and program directory when upgrading.
+$legacyDesktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
+$legacyStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
+foreach ($oldSc in @($legacyDesktop, $legacyStartMenu)) {
+    if (Test-Path $oldSc) {
+        Remove-Item -Force $oldSc -ErrorAction SilentlyContinue
+        Write-Info ("Removed legacy shortcut: " + $oldSc)
+    }
+}
+if ((Test-Path $LegacyInstallRoot) -and ($LegacyInstallRoot -ne $InstallRoot)) {
+    try {
+        Remove-Item -Recurse -Force $LegacyInstallRoot -ErrorAction SilentlyContinue
+        Write-Info ("Cleaned up legacy program folder: " + $LegacyInstallRoot)
+    } catch {}
+}
+
+$desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "FRIDA.lnk"
+$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FRIDA.lnk"
 $venvPythonw = Join-Path $venvDir "Scripts\pythonw.exe"
 $shortcutTarget = $venvPythonw
 if (-not (Test-Path -LiteralPath $shortcutTarget)) { $shortcutTarget = $venvPython }
-# Point the .lnk at pythonw -m ... with the app .ico so Windows can bind the taskbar
-# icon to this process (app also sets AppUserModelID at startup).
+# Point the .lnk at pythonw -m ... with FRIDA.ico so Windows binds the taskbar
+# icon to FRIDA (app also sets AppUserModelID at startup).
 New-AppShortcut -ShortcutPath $desktop -Target $shortcutTarget -Arguments "-m flow_review_downloader" -WorkDir $InstallRoot -Icon $IconPath
 New-AppShortcut -ShortcutPath $startMenu -Target $shortcutTarget -Arguments "-m flow_review_downloader" -WorkDir $InstallRoot -Icon $IconPath
-Write-Ok "Desktop shortcut created"
-Write-Ok "Start Menu shortcut created"
+Write-Ok "FRIDA Desktop shortcut created"
+Write-Ok "FRIDA Start Menu shortcut created"
 
 $stamp = Get-Date -Format o
 Set-Content -Path (Join-Path $InstallRoot "INSTALLED.txt") -Value ("Installed: " + $stamp + "`r`nPackage: " + $PackageRoot + "`r`nPython: " + $python) -Encoding ASCII
 
 Write-Host ""
-Write-Ok "Installation finished."
-Write-Host "  Launch from the Desktop shortcut: Flow Review Downloader"
+Write-Ok "FRIDA installation finished."
+Write-Host "  Launch from the Desktop shortcut: FRIDA"
 Write-Host ("  Program files: " + $InstallRoot)
 Write-Host ""
 
 if (-not $NoLaunch) {
-    Write-Info "Starting the app..."
+    Write-Info "Starting FRIDA..."
     Start-Process -FilePath $Launcher -WorkingDirectory $InstallRoot
 }

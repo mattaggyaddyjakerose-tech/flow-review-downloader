@@ -1,11 +1,11 @@
-"""Module entry point enabling `python -m flow_review_downloader`.
+"""Module entry point enabling `python -m flow_review_downloader` for FRIDA.
 
 Purpose:
     Forwards package execution directly to `main.main()`.
 
 Connections:
-    - Invoked by `launch.bat`, `standalone/FlowReviewDownloader/app/launch.bat`,
-      the Windows Desktop shortcut, and developer CLI commands.
+    - Invoked by `launch.bat`, `standalone/FRIDA/app/launch.bat`,
+      the Windows FRIDA Desktop shortcut, and developer CLI commands.
     - Delegates startup, CLI parsing, and Tkinter UI launch to `main.py`.
 """
 

@@ -1,4 +1,4 @@
-"""CLI and desktop application entry point for Flow Review Downloader.
+"""CLI and desktop application entry point for FRIDA (Flow Review Item Download Assistant).
 
 Purpose:
     Configures rotating file and console logging, parses CLI flags (`--demo`,
@@ -21,6 +21,8 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from . import APP_FULL_NAME
+
 
 # Initialize rotating log files under AppData/logs and stderr warning output.
 # References: settings.default_app_data_dir(), settings.logs_dir().
@@ -28,7 +30,7 @@ def _configure_logging(app_data_dir: Path | None = None) -> Path:
     from .settings import default_app_data_dir, logs_dir
 
     log_directory = logs_dir(app_data_dir or default_app_data_dir())
-    log_path = log_directory / "flow_review_downloader.log"
+    log_path = log_directory / "frida.log"
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -57,7 +59,7 @@ def _configure_logging(app_data_dir: Path | None = None) -> Path:
 # References: settings.load_settings(), flow_client.create_client(), ui.run_app().
 def main(argv: list[str] | None = None) -> int:
     # Define supported CLI switches for demo testing, schema diagnosis, and portable data dirs.
-    parser = argparse.ArgumentParser(description="Autodesk Flow Daily Review Downloader")
+    parser = argparse.ArgumentParser(description=APP_FULL_NAME)
     parser.add_argument(
         "--demo",
         action="store_true",
@@ -79,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     # Set up logging first so any early settings or auth issues are captured on disk.
     app_data = Path(args.app_data) if args.app_data else None
     log_path = _configure_logging(app_data)
-    logging.getLogger(__name__).info("Starting Flow Review Downloader; log=%s", log_path)
+    logging.getLogger(__name__).info("Starting %s; log=%s", APP_FULL_NAME, log_path)
 
     from .settings import load_settings, save_settings
     from .flow_client import create_client

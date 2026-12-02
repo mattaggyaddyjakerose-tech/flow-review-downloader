@@ -1,11 +1,13 @@
-"""Persistent application settings and OS-keyring secret management.
+"""Persistent application settings and OS-keyring secret management for FRIDA.
 
 Purpose:
     Defines `AppSettings` and `QueueMapping`, persists non-secret configuration
-    atomically to `%LOCALAPPDATA%/FlowReviewDownloader/settings.json` (or XDG
-    config on Linux/macOS), manages AppData subdirectories (`logs`, `manifests`,
-    `staging`, `auth_browser_profile`), and stores/loads/deletes sensitive
-    credentials (Flow session tokens, Script API keys) via the OS keyring.
+    atomically to `%LOCALAPPDATA%/FRIDA/settings.json` (or XDG config on
+    Linux/macOS), transparently migrates legacy `FlowReviewDownloader` settings
+    and keyring secrets on upgrade, manages AppData subdirectories (`logs`,
+    `manifests`, `staging`, `auth_browser_profile`), and stores/loads/deletes
+    sensitive credentials (Flow session tokens, Script API keys) via the OS
+    keyring.
 
 Connections:
     - Read at startup by `main.py` and edited by `ui.SettingsDialog`.
@@ -18,20 +20,24 @@ Connections:
 from __future__ import annotations
 
 import json
+import logging
 import os
+import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from . import APP_DATA_DIRNAME, APP_NAME
+from . import APP_DATA_DIRNAME, APP_NAME, LEGACY_APP_DATA_DIRNAME
 from .filters import DEFAULT_CATEGORY_ALIASES
 
+log = logging.getLogger(__name__)
 
-# Filenames and OS-keyring service identifier shared across secret helpers.
+# Filenames and OS-keyring service identifiers (current FRIDA + legacy fallback).
 SETTINGS_FILENAME = "settings.json"
-KEYRING_SERVICE = "FlowReviewDownloader"
+KEYRING_SERVICE = "FRIDA"
+LEGACY_KEYRING_SERVICE = "FlowReviewDownloader"
 
 
 # Configurable ShotGrid/Flow queue schema fields verified against Flow Create.
@@ -117,16 +123,51 @@ class AppSettings:
         return settings
 
 
-# Resolve the per-user AppData directory (%LOCALAPPDATA%/FlowReviewDownloader on Windows).
-def default_app_data_dir() -> Path:
+# Resolve the per-user AppData base parent directory (%LOCALAPPDATA% on Windows, XDG on POSIX).
+def _app_data_base_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / APP_DATA_DIRNAME
+        return Path(base)
     # Non-Windows (dev / CI): XDG-style
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg:
-        return Path(xdg) / APP_DATA_DIRNAME
-    return Path.home() / ".config" / APP_DATA_DIRNAME
+        return Path(xdg)
+    return Path.home() / ".config"
+
+
+# Resolve the per-user FRIDA AppData directory (%LOCALAPPDATA%/FRIDA on Windows).
+def default_app_data_dir() -> Path:
+    return _app_data_base_dir() / APP_DATA_DIRNAME
+
+
+# Resolve the legacy FlowReviewDownloader AppData directory for seamless upgrade migration.
+def legacy_app_data_dir() -> Path:
+    return _app_data_base_dir() / LEGACY_APP_DATA_DIRNAME
+
+
+# Non-destructively copy legacy FlowReviewDownloader settings/profile into FRIDA on first run.
+# References: load_settings(), legacy_app_data_dir().
+def _migrate_legacy_app_data(target_dir: Path, source_dir: Optional[Path] = None) -> bool:
+    legacy_dir = source_dir or legacy_app_data_dir()
+    target_settings = target_dir / SETTINGS_FILENAME
+    legacy_settings = legacy_dir / SETTINGS_FILENAME
+    if target_settings.exists() or not legacy_settings.is_file():
+        return False
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(legacy_settings, target_settings)
+        legacy_profile = legacy_dir / "auth_browser_profile"
+        target_profile = target_dir / "auth_browser_profile"
+        if legacy_profile.is_dir() and not target_profile.exists():
+            try:
+                shutil.copytree(legacy_profile, target_profile, dirs_exist_ok=True)
+            except Exception as exc:
+                log.debug("Could not copy legacy browser profile (non-fatal): %s", exc)
+        log.info("Migrated legacy settings from %s to %s", legacy_settings, target_settings)
+        return True
+    except Exception as exc:
+        log.warning("Legacy settings migration skipped: %s", exc)
+        return False
 
 
 # Return the full path to settings.json inside the active AppData directory.
@@ -134,9 +175,11 @@ def settings_path(app_data_dir: Optional[Path] = None) -> Path:
     return (app_data_dir or default_app_data_dir()) / SETTINGS_FILENAME
 
 
-# Load settings.json (returning defaults if absent) and normalize legacy demo/live flags.
-# References: main.main(), ui.AppController.
+# Load settings.json (migrating legacy FlowReviewDownloader config if needed) and normalize flags.
+# References: main.main(), ui.AppController, _migrate_legacy_app_data().
 def load_settings(app_data_dir: Optional[Path] = None) -> AppSettings:
+    if app_data_dir is None:
+        _migrate_legacy_app_data(default_app_data_dir())
     path = settings_path(app_data_dir)
     if not path.exists():
         return AppSettings()
@@ -240,7 +283,7 @@ def store_secret(key: str, value: str) -> None:
         raise
 
 
-# Retrieve a stored secret from the OS keyring (or restricted fallback file).
+# Retrieve a stored secret from the FRIDA OS keyring, transparently migrating legacy FlowReviewDownloader secrets.
 # References: flow_client.LiveFlowClient.connect(), has_session_token().
 def load_secret(key: str) -> Optional[str]:
     try:
@@ -249,29 +292,43 @@ def load_secret(key: str) -> Optional[str]:
         value = keyring.get_password(KEYRING_SERVICE, key)
         if value:
             return value
+        legacy_value = keyring.get_password(LEGACY_KEYRING_SERVICE, key)
+        if legacy_value:
+            # Mirror legacy credential into the FRIDA namespace so future lookups succeed directly.
+            try:
+                keyring.set_password(KEYRING_SERVICE, key, legacy_value)
+            except Exception:
+                pass
+            return legacy_value
     except Exception:
         pass
-    target = default_app_data_dir() / ".secret_store" / f"{key}.secret"
-    if target.exists():
-        return target.read_text(encoding="utf-8")
+    for base_dir in (default_app_data_dir(), legacy_app_data_dir()):
+        target = base_dir / ".secret_store" / f"{key}.secret"
+        if target.exists():
+            return target.read_text(encoding="utf-8")
     return None
 
 
-# Remove a secret from both the OS keyring and any restricted fallback file.
+# Remove a secret from both the FRIDA and legacy OS keyring namespaces plus fallback files.
 # References: clear_session_token().
 def delete_secret(key: str) -> None:
     try:
         import keyring
 
-        try:
-            keyring.delete_password(KEYRING_SERVICE, key)
-        except keyring.errors.PasswordDeleteError:
-            pass
+        for service in (KEYRING_SERVICE, LEGACY_KEYRING_SERVICE):
+            try:
+                keyring.delete_password(service, key)
+            except Exception:
+                pass
     except Exception:
         pass
-    target = default_app_data_dir() / ".secret_store" / f"{key}.secret"
-    if target.exists():
-        target.unlink()
+    for base_dir in (default_app_data_dir(), legacy_app_data_dir()):
+        target = base_dir / ".secret_store" / f"{key}.secret"
+        if target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                pass
 
 
 # Normalize a Flow site URL to scheme://netloc so secret lookup keys match regardless of trailing paths.

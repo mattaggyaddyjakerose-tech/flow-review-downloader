@@ -1,8 +1,8 @@
-# Pinned Python dependencies for Flow Review Downloader.
+# Pinned Python dependencies for FRIDA (Flow Review Item Download Assistant).
 # Purpose: Locks tested versions of the Autodesk Flow SDK, OS credential store,
 #   HTTP client, IANA timezone data (Windows), and unit test runner.
 # Connections: Installed by setup.ps1, scripts/cloud-agent-install.sh, and
-#   standalone/FlowReviewDownloader/Install.ps1 (copied to app/requirements.txt).
+#   standalone/FRIDA/Install.ps1 (copied to app/requirements.txt).
 
 # Official Autodesk Flow Production Tracking (ShotGrid) Python API client.
 shotgun_api3==3.10.5

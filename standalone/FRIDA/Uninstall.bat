@@ -1,13 +1,13 @@
 @echo off
 REM ============================================================================
-REM Flow Review Downloader - Windows Uninstaller Wrapper
+REM FRIDA (Flow Review Item Download Assistant) - Windows Uninstaller Wrapper
 REM Purpose:
 REM   Double-click wrapper that invokes Uninstall.ps1 with ExecutionPolicy Bypass
 REM   and pauses afterward so the user can review removal output.
 REM Connections:
-REM   - Calls standalone/FlowReviewDownloader/Uninstall.ps1 in the same folder.
+REM   - Calls standalone/FRIDA/Uninstall.ps1 in the same folder.
 REM ============================================================================
-title Flow Review Downloader - Uninstall
+title FRIDA - Flow Review Item Download Assistant - Uninstall
 cd /d "%~dp0"
 
 REM Run the PowerShell uninstaller and pause for user review.

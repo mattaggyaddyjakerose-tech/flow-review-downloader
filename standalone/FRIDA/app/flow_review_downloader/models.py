@@ -1,4 +1,4 @@
-"""Core domain data models for Flow Review Downloader.
+"""Core domain data models for FRIDA (Flow Review Item Download Assistant).
 
 Purpose:
     Defines the typed enums and dataclasses shared across Flow querying,

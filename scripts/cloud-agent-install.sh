@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Flow Review Downloader - Linux Cloud Agent Environment Bootstrap
+# FRIDA (Flow Review Item Download Assistant) - Linux Cloud Agent Environment Bootstrap
 # Purpose:
 #   Idempotently installs Python 3 + Tkinter system packages, builds .venv,
 #   installs pinned dependencies from requirements.txt, and smoke-tests imports.

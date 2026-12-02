@@ -1,0 +1,33 @@
+FRIDA - Flow Review Item Download Assistant (v17 / app 1.0.8)
+=============================================================
+
+FRIDA stands for Flow Review Item Download Assistant.
+It connects to Autodesk Flow Production Tracking, previews your daily review
+deliverables (.mb and .spp), and fetches selected files into dated
+Review_<DDMonYYYY> folders with one click.
+
+Install steps
+-------------
+1. Unzip / copy this whole FRIDA folder onto the PC.
+2. Double-click Install.bat (safe to re-run over an earlier FRIDA or
+   Flow Review Downloader install; existing settings and sign-in carry over).
+3. Launch FRIDA from the Desktop or Start Menu shortcut.
+
+Connecting to live Autodesk Flow (Autodesk ID Sign-In)
+------------------------------------------------------
+1. Open Settings and uncheck "Demo mode".
+2. Enter your Flow site URL (e.g. https://yourstudio.shotgrid.autodesk.com).
+3. Click "Sign in with Autodesk ID..." and approve the login in your browser.
+   No manual login, email, password, or Personal Access Token is required.
+4. Click Save.
+5. Your Autodesk Flow user is matched automatically (or click Reviewer...
+   to pick another reviewer), then click Project... to pick your Flow project.
+
+Fetching review files
+---------------------
+1. Click "Start Daily Review" to scan your pending review queue.
+2. Review and sort the Preview table, then click FETCH to start downloading
+   immediately (no confirmation popup; plays the FRIDA FETCH audio cue).
+
+(Studio admins who prefer a headless Script API key can switch the
+Authentication radio button in Settings to "Script API Key (Admin)".)

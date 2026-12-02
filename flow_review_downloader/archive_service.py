@@ -523,8 +523,9 @@ def extract_selected_members(
                         if progress:
                             progress(final_name, bytes_written, info.file_size)
                 # zipfile validates member CRC once the stream finishes reading.
-                os_replace = __import__("os").replace
-                os_replace(str(partial), str(dest))
+                from .paths import atomic_replace
+
+                atomic_replace(partial, dest)
                 written.append((index, dest))
             except Exception:
                 if partial.exists():
