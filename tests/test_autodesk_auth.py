@@ -16,17 +16,20 @@ from flow_review_downloader.autodesk_auth import (
     AutodeskAuthCancelled,
     AutodeskAuthError,
     _cdp_call,
+    _extract_flow_cookies,
     _extract_session_cookie,
     _ws_build_client_frame,
+    build_renew_url,
     decode_jwt_payload_unverified,
     normalize_site_url,
     poll_app_session_request,
     resolve_session_reviewer,
     resolve_user_id_from_session_token,
     start_app_session_request,
+    verify_session_token,
 )
 from flow_review_downloader.flow_client import FlowSessionExpiredError, LiveFlowClient
-from flow_review_downloader.settings import AppSettings
+from flow_review_downloader.settings import AppSettings, session_token_secret_name
 
 
 class _FakeResp:
@@ -54,14 +57,58 @@ class _FakeSession:
         self.calls.append(("PUT", url, kwargs))
         return self._puts.pop(0)
 
+    def delete(self, url, **kwargs):
+        self.calls.append(("DELETE", url, kwargs))
+        return _FakeResp(200, {})
+
 
 def test_normalize_site_url():
     assert normalize_site_url("studio.shotgrid.autodesk.com/") == "https://studio.shotgrid.autodesk.com"
     assert normalize_site_url("https://studio.shotgrid.autodesk.com///") == "https://studio.shotgrid.autodesk.com"
+    assert (
+        normalize_site_url("https://studio.shotgrid.autodesk.com/projects/123?tab=versions#top")
+        == "https://studio.shotgrid.autodesk.com"
+    )
+    assert (
+        session_token_secret_name("https://studio.shotgrid.autodesk.com/page/42")
+        == "session_token::https://studio.shotgrid.autodesk.com"
+    )
     with pytest.raises(AutodeskAuthError):
         normalize_site_url("   ")
     with pytest.raises(AutodeskAuthError):
         normalize_site_url("ftp://studio.shotgrid.autodesk.com")
+
+
+def test_build_renew_url_includes_toolkit_product_and_strips_path():
+    assert (
+        build_renew_url("https://studio.shotgrid.autodesk.com/projects")
+        == "https://studio.shotgrid.autodesk.com/auth/renew?product=toolkit"
+    )
+
+
+def test_app_session_launcher_constructs_url_when_omitted_or_relative():
+    site = "https://studio.shotgrid.autodesk.com"
+    sess_omitted = _FakeSession(
+        post_resps=[_FakeResp(200, {"sessionRequestId": "req-no-url"})]
+    )
+    pending = start_app_session_request(site, session=sess_omitted)
+    assert pending is not None
+    assert pending.approve_url == f"{site}/app_session_request/req-no-url"
+
+    sess_rel = _FakeSession(
+        post_resps=[
+            _FakeResp(
+                200,
+                {
+                    "sessionRequestId": "req-rel",
+                    "url": "/app_session_request/req-rel?sticky_id=req-rel",
+                },
+            )
+        ]
+    )
+    pending_rel = start_app_session_request(site, session=sess_rel)
+    assert pending_rel is not None
+    assert pending_rel.approve_url == f"{site}/app_session_request/req-rel?sticky_id=req-rel"
 
 
 def test_app_session_launcher_happy_path():
@@ -137,8 +184,10 @@ def test_app_session_launcher_cancel():
     )
     cancel = threading.Event()
     cancel.set()
+    sess = _FakeSession()
     with pytest.raises(AutodeskAuthCancelled):
-        poll_app_session_request(pending, cancel_event=cancel)
+        poll_app_session_request(pending, cancel_event=cancel, session=sess)
+    assert any(method == "DELETE" for method, _, _ in sess.calls)
 
 
 def _make_fake_jwt(claims: dict[str, Any]) -> str:
@@ -185,6 +234,54 @@ def test_extract_session_cookie():
         {"name": "_session_id", "value": "exact_tok", "domain": "studio.shotgrid.autodesk.com"},
     ]
     assert _extract_session_cookie(cookies, "studio.shotgrid.autodesk.com") == "exact_tok"
+
+
+def test_extract_flow_cookies_reads_session_login_and_csrf_uid():
+    cookies = [
+        {"name": "_session_id", "value": "tok_flow_1", "domain": "studio.shotgrid.autodesk.com"},
+        {
+            "name": "shotgun_current_user_login",
+            "value": "matt.rose%40studio.com",
+            "domain": "studio.shotgrid.autodesk.com",
+        },
+        {"name": "csrf_token_u253", "value": "abc", "domain": "studio.shotgrid.autodesk.com"},
+    ]
+    tok, login, uid = _extract_flow_cookies(cookies, "studio.shotgrid.autodesk.com")
+    assert tok == "tok_flow_1"
+    assert login == "matt.rose@studio.com"
+    assert uid == 253
+
+
+def test_verify_session_token_rest_ok_and_invalid():
+    jwt = _make_fake_jwt(
+        {"user": {"type": "HumanUser", "id": 301}, "auth_type": "session_token"}
+    )
+    sess_ok = _FakeSession(post_resps=[_FakeResp(200, {"access_token": jwt})])
+    ok, uid = verify_session_token("https://studio.shotgrid.autodesk.com", "tok_ok", session=sess_ok)
+    assert ok is True
+    assert uid == 301
+
+    sess_bad = _FakeSession(post_resps=[_FakeResp(400, {"errors": [{"detail": "invalid"}]})])
+    ok2, uid2 = verify_session_token(
+        "https://studio.shotgrid.autodesk.com", "tok_expired", session=sess_bad
+    )
+    assert ok2 is False
+    assert uid2 is None
+
+
+def test_resolve_session_reviewer_by_hint_user_id():
+    class FakeSG:
+        def find_one(self, entity, filters, fields):
+            assert entity == "HumanUser"
+            assert filters == [["id", "is", 253]]
+            return {"id": 253, "name": "Matt Rose", "login": "mrose"}
+
+    rev = resolve_session_reviewer(
+        "https://studio.shotgrid.autodesk.com", "tok_123", FakeSG(), hint_user_id=253
+    )
+    assert rev is not None
+    assert rev.id == 253
+    assert rev.name == "Matt Rose"
 
 
 def test_cdp_call_loopback_websocket_roundtrip():

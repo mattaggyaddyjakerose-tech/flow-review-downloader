@@ -1007,7 +1007,7 @@ class AutodeskSignInDialog(tk.Toplevel):
             )
             client = LiveFlowClient(verify_settings, secret_override=result.session_token)
             client._connect_transport()
-            matched = client.resolve_authenticated_user()
+            matched = client.resolve_authenticated_user(hint_user_id=result.user_id)
             if matched:
                 result.user_id = matched.id
                 result.user_name = matched.name
@@ -1386,9 +1386,12 @@ class SettingsDialog(tk.Toplevel):
         s = replace(self._settings)
         s.queue = replace(self._settings.queue)
         s.demo_mode = bool(self.demo_var.get())
-        site = self.site_var.get().strip().rstrip("/")
-        if site and not site.startswith(("http://", "https://")):
-            site = "https://" + site
+        site = self.site_var.get().strip()
+        if site:
+            try:
+                site = normalize_site_url(site)
+            except AutodeskAuthError:
+                site = site.rstrip("/")
         s.site_url = site
         method = (self.auth_var.get() or "session").strip().lower()
         if s.demo_mode:

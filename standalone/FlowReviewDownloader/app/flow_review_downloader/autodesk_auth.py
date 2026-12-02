@@ -42,14 +42,17 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote_plus, urljoin, urlparse
 
 import requests
 
-from . import APP_NAME
+from . import APP_NAME, __version__
 from .models import ReviewerInfo
 
 log = logging.getLogger(__name__)
+
+_RENEW_PRODUCT_IDENTIFIER = "toolkit"
+_USER_AGENT = f"FlowReviewDownloader/{__version__} Python/{platform.python_version()}"
 
 
 class AutodeskAuthError(Exception):
@@ -78,7 +81,12 @@ class AutodeskAuthResult:
 
 
 def normalize_site_url(site_url: str) -> str:
-    raw = (site_url or "").strip().rstrip("/")
+    """Normalize a Flow Production Tracking URL to its origin (scheme://host[:port]).
+
+    Flow sites always live at the origin root; stripping any accidentally pasted
+    project/page path prevents 404 errors on /internal_api and /auth endpoints.
+    """
+    raw = (site_url or "").strip()
     if not raw:
         raise AutodeskAuthError(
             "Enter your Flow site URL first (for example https://yourstudio.shotgrid.autodesk.com)."
@@ -91,7 +99,7 @@ def normalize_site_url(site_url: str) -> str:
             f"Invalid Flow site URL {site_url!r}. "
             "Use a full URL such as https://yourstudio.shotgrid.autodesk.com."
         )
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
 
 
 def _is_safe_approve_url(approve_url: str, site_url: str) -> bool:
@@ -132,31 +140,70 @@ def start_app_session_request(
                 "appName": app_name,
                 "machineId": machine_id or platform.node() or "workstation",
             },
-            headers={"Accept": "application/json"},
+            headers={
+                "Accept": "application/json",
+                "User-Agent": _USER_AGENT,
+            },
+            allow_redirects=False,
             timeout=timeout,
         )
     except requests.RequestException as exc:
         raise AutodeskAuthError(f"Could not reach {site}: {exc}") from exc
 
-    if resp.status_code in (403, 404, 405, 501):
-        return None
     if resp.status_code != 200:
+        log.info(
+            "App Session Launcher unavailable on %s (HTTP %s); falling back to browser login.",
+            site,
+            resp.status_code,
+        )
         return None
 
     try:
         payload = resp.json()
     except ValueError:
+        log.info(
+            "App Session Launcher on %s returned non-JSON; falling back to browser login.",
+            site,
+        )
+        return None
+
+    if not isinstance(payload, dict):
         return None
 
     sid = str(payload.get("sessionRequestId") or "").strip()
-    url = str(payload.get("url") or "").strip()
-    if not sid or not url:
+    if not sid:
         return None
-    if not _is_safe_approve_url(url, site):
+
+    raw_url = str(payload.get("url") or "").strip()
+    if raw_url:
+        approve_url = urljoin(f"{site}/", raw_url)
+    else:
+        approve_url = f"{site}/app_session_request/{sid}"
+
+    if not _is_safe_approve_url(approve_url, site):
         raise AutodeskAuthError(
-            f"Refusing to open unexpected authentication URL returned by server: {url}"
+            f"Refusing to open unexpected authentication URL returned by server: {approve_url}"
         )
-    return AppSessionPending(site_url=site, request_id=sid, approve_url=url)
+    return AppSessionPending(site_url=site, request_id=sid, approve_url=approve_url)
+
+
+def _cleanup_app_session_request(
+    pending: AppSessionPending,
+    client: Any,
+    timeout: float = 5.0,
+) -> None:
+    delete_fn = getattr(client, "delete", None)
+    if not callable(delete_fn):
+        return
+    try:
+        delete_fn(
+            f"{pending.site_url}/internal_api/app_session_request/{pending.request_id}",
+            headers={"User-Agent": _USER_AGENT},
+            allow_redirects=False,
+            timeout=timeout,
+        )
+    except Exception:
+        pass
 
 
 def poll_app_session_request(
@@ -171,46 +218,56 @@ def poll_app_session_request(
     endpoint = f"{pending.site_url}/internal_api/app_session_request/{pending.request_id}"
     client = session or requests
     deadline = time.monotonic() + max_wait_seconds
+    approved_result: Optional[AutodeskAuthResult] = None
 
-    while time.monotonic() < deadline:
-        if cancel_event is not None and cancel_event.is_set():
-            raise AutodeskAuthCancelled("Autodesk ID sign-in was cancelled.")
+    try:
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AutodeskAuthCancelled("Autodesk ID sign-in was cancelled.")
 
-        try:
-            resp = client.put(
-                endpoint,
-                headers={"Accept": "application/json"},
-                timeout=request_timeout,
-            )
-        except requests.RequestException as exc:
-            log.warning("Transient error polling Flow session approval: %s", exc)
-            _sleep_interruptible(poll_interval, cancel_event)
-            continue
-
-        if resp.status_code == 404:
-            raise AutodeskAuthError(
-                "The sign-in request was denied or timed out in the browser. "
-                "Click 'Sign in with Autodesk ID' to try again."
-            )
-
-        if resp.status_code == 200:
             try:
-                data = resp.json()
-            except ValueError:
-                data = {}
-            if data.get("approved") and data.get("sessionToken"):
-                return AutodeskAuthResult(
-                    site_url=pending.site_url,
-                    session_token=str(data["sessionToken"]),
-                    user_login=str(data.get("userLogin") or "").strip(),
-                    method_used="app_session_launcher",
+                resp = client.put(
+                    endpoint,
+                    headers={
+                        "Accept": "application/json",
+                        "User-Agent": _USER_AGENT,
+                    },
+                    allow_redirects=False,
+                    timeout=request_timeout,
+                )
+            except requests.RequestException as exc:
+                log.warning("Transient error polling Flow session approval: %s", exc)
+                _sleep_interruptible(poll_interval, cancel_event)
+                continue
+
+            if resp.status_code == 404:
+                raise AutodeskAuthError(
+                    "The sign-in request was denied or timed out in the browser. "
+                    "Click 'Sign in with Autodesk ID' to try again."
                 )
 
-        _sleep_interruptible(poll_interval, cancel_event)
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = {}
+                if isinstance(data, dict) and data.get("approved") and data.get("sessionToken"):
+                    approved_result = AutodeskAuthResult(
+                        site_url=pending.site_url,
+                        session_token=str(data["sessionToken"]),
+                        user_login=str(data.get("userLogin") or "").strip(),
+                        method_used="app_session_launcher",
+                    )
+                    return approved_result
 
-    raise AutodeskAuthError(
-        "Timed out waiting for Autodesk ID approval in your browser. Please try again."
-    )
+            _sleep_interruptible(poll_interval, cancel_event)
+
+        raise AutodeskAuthError(
+            "Timed out waiting for Autodesk ID approval in your browser. Please try again."
+        )
+    finally:
+        if approved_result is None:
+            _cleanup_app_session_request(pending, client)
 
 
 def _sleep_interruptible(seconds: float, cancel_event: Optional[threading.Event]) -> None:
@@ -395,6 +452,18 @@ def _cdp_call(
         raise AutodeskAuthError(f"Timed out waiting for CDP response to {method}")
 
 
+def _cookie_matches_host(domain_raw: str, target_host: str) -> tuple[bool, bool]:
+    """Return (matches, is_exact) for a cookie domain against site_host."""
+    domain = str(domain_raw or "").lstrip(".").lower()
+    if not domain:
+        return True, False
+    if domain == target_host:
+        return True, True
+    if target_host.endswith("." + domain) or domain.endswith("." + target_host):
+        return True, False
+    return False, False
+
+
 def _extract_session_cookie(cookies: list[dict[str, Any]], site_host: str) -> Optional[str]:
     target_host = site_host.lower()
     best: Optional[str] = None
@@ -404,12 +473,105 @@ def _extract_session_cookie(cookies: list[dict[str, Any]], site_host: str) -> Op
         val = str(c.get("value") or "").strip()
         if not val:
             continue
-        domain = str(c.get("domain") or "").lstrip(".").lower()
-        if domain == target_host:
+        matches, exact = _cookie_matches_host(c.get("domain") or "", target_host)
+        if exact:
             return val
-        if not domain or target_host.endswith("." + domain) or domain.endswith("." + target_host):
+        if matches:
             best = val
     return best
+
+
+def _extract_flow_cookies(
+    cookies: list[dict[str, Any]], site_host: str
+) -> tuple[Optional[str], str, Optional[int]]:
+    """Extract (_session_id, user_login, user_id) from Flow browser cookies."""
+    target_host = site_host.lower()
+    session_token = _extract_session_cookie(cookies, target_host)
+    user_login = ""
+    user_id: Optional[int] = None
+
+    for c in cookies:
+        matches, _ = _cookie_matches_host(c.get("domain") or "", target_host)
+        if not matches:
+            continue
+        name = str(c.get("name") or "")
+        val = str(c.get("value") or "").strip()
+        if not name:
+            continue
+        if name == "shotgun_current_user_login" and val:
+            user_login = unquote_plus(val)
+        elif not user_login and name.startswith("shotgun_sso_session_userid_u") and val:
+            user_login = unquote_plus(val)
+        elif name.startswith("csrf_token_u"):
+            suffix = name[len("csrf_token_u") :]
+            if suffix.isdigit():
+                user_id = int(suffix)
+
+    return session_token, user_login, user_id
+
+
+def build_renew_url(site_url: str, product: str = _RENEW_PRODUCT_IDENTIFIER) -> str:
+    """Build Flow Production Tracking's Unified Login Flow renew URL.
+
+    Flow's /auth/renew endpoint requires ?product=toolkit (matching Autodesk tk-core);
+    omitting product causes Flow v8.x to show a 404 Page not found error after login.
+    """
+    site = normalize_site_url(site_url)
+    return f"{site}/auth/renew?product={product}"
+
+
+def verify_session_token(
+    site_url: str,
+    session_token: str,
+    timeout: float = 8.0,
+    session: Optional[requests.Session] = None,
+) -> tuple[bool, Optional[int]]:
+    """Verify whether a Flow _session_id cookie is accepted as an authenticated session.
+
+    Returns (is_valid, human_user_id_or_none).
+    """
+    if not site_url or not session_token:
+        return False, None
+    site = normalize_site_url(site_url)
+    client = session or requests
+    try:
+        resp = client.post(
+            f"{site}/api/v1/auth/access_token",
+            data={"grant_type": "session_token", "session_token": session_token},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": _USER_AGENT,
+            },
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            access_token = str(resp.json().get("access_token") or "")
+            claims = decode_jwt_payload_unverified(access_token)
+            user_claim = claims.get("user")
+            uid: Optional[int] = None
+            if isinstance(user_claim, dict) and user_claim.get("type") == "HumanUser":
+                raw_id = user_claim.get("id")
+                if isinstance(raw_id, int):
+                    uid = raw_id
+                elif isinstance(raw_id, str) and raw_id.isdigit():
+                    uid = int(raw_id)
+            return True, uid
+        if resp.status_code in (400, 401):
+            return False, None
+    except Exception as exc:
+        log.debug("REST session verification failed, trying shotgun_api3 fallback: %s", exc)
+
+    # Fallback when REST access_token is unavailable or disabled on the site.
+    try:
+        import shotgun_api3
+
+        sg = shotgun_api3.Shotgun(site, session_token=session_token)
+        sg.find("Project", [], ["id"], limit=1)
+        return True, None
+    except Exception:
+        return False, None
 
 
 def sign_in_via_browser_window(
@@ -419,7 +581,7 @@ def sign_in_via_browser_window(
     on_status: Optional[Callable[[str], None]] = None,
     max_wait_seconds: float = 300.0,
 ) -> AutodeskAuthResult:
-    """Open Edge/Chrome to <site>/auth/renew and read _session_id at /auth/landing."""
+    """Open Edge/Chrome to <site>/auth/renew?product=toolkit and capture _session_id."""
     site = normalize_site_url(site_url)
     site_host = (urlparse(site).hostname or "").lower()
     browser = find_chromium_browser()
@@ -430,7 +592,7 @@ def sign_in_via_browser_window(
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     port = _pick_free_loopback_port()
-    renew_url = f"{site}/auth/renew"
+    renew_url = build_renew_url(site)
     cmd = [
         browser,
         f"--app={renew_url}",
@@ -438,10 +600,12 @@ def sign_in_via_browser_window(
         f"--remote-debugging-port={port}",
         "--remote-debugging-address=127.0.0.1",
         "--remote-allow-origins=*",
-        "--window-size=540,760",
+        "--window-size=600,780",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-extensions",
     ]
+    log.info("Launching browser login window for %s/auth/renew?product=toolkit", site)
     if on_status:
         on_status("Opening Autodesk ID login window…")
 
@@ -480,6 +644,10 @@ def sign_in_via_browser_window(
 
         deadline = time.monotonic() + max_wait_seconds
         saw_page = False
+        last_logged_loc = ""
+        rejected_tokens: set[str] = set()
+        last_fallback_probe = 0.0
+
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 raise AutodeskAuthCancelled("Autodesk ID sign-in was cancelled.")
@@ -509,17 +677,51 @@ def sign_in_via_browser_window(
             for page in pages:
                 page_url = str(page.get("url") or "")
                 parsed = urlparse(page_url)
-                if (parsed.hostname or "").lower() == site_host and parsed.path.startswith(
-                    "/auth/landing"
-                ):
-                    ws_url = str(page.get("webSocketDebuggerUrl") or "")
-                    token = _read_session_cookie_via_cdp(cdp_base, ws_url, site, site_host)
+                host = (parsed.hostname or "").lower()
+                path = parsed.path or "/"
+                loc = f"{host}{path}"
+                if loc and loc != last_logged_loc:
+                    log.info("Autodesk ID login window navigated to %s", loc)
+                    last_logged_loc = loc
+
+                if host != site_host:
+                    continue
+
+                ws_url = str(page.get("webSocketDebuggerUrl") or "")
+
+                # Primary completion signal (matches Autodesk tk-core): /auth/landing
+                if path.startswith("/auth/landing"):
+                    token, user_login, user_id = _read_flow_cookies_via_cdp(
+                        cdp_base, ws_url, site, site_host, page_url=page_url
+                    )
                     if token:
                         return AutodeskAuthResult(
                             site_url=site,
                             session_token=token,
+                            user_login=user_login,
+                            user_id=user_id,
                             method_used="browser_webview",
                         )
+
+                # Safety net: if Flow redirected to home/projects/etc. instead of /auth/landing,
+                # verify whether the browser now holds an authenticated _session_id cookie.
+                now = time.monotonic()
+                if now - last_fallback_probe >= 1.5:
+                    last_fallback_probe = now
+                    token, user_login, user_id = _read_flow_cookies_via_cdp(
+                        cdp_base, ws_url, site, site_host, page_url=page_url
+                    )
+                    if token and token not in rejected_tokens:
+                        valid, verified_uid = verify_session_token(site, token)
+                        if valid:
+                            return AutodeskAuthResult(
+                                site_url=site,
+                                session_token=token,
+                                user_login=user_login,
+                                user_id=user_id or verified_uid,
+                                method_used="browser_webview",
+                            )
+                        rejected_tokens.add(token)
 
             _sleep_interruptible(0.4, cancel_event)
 
@@ -536,31 +738,50 @@ def sign_in_via_browser_window(
             pass
 
 
-def _read_session_cookie_via_cdp(
-    cdp_base: str, page_ws_url: str, site: str, site_host: str
-) -> Optional[str]:
-    # Prefer page Network.getCookies, fallback to browser Storage.getCookies.
+def _read_flow_cookies_via_cdp(
+    cdp_base: str,
+    page_ws_url: str,
+    site: str,
+    site_host: str,
+    page_url: str = "",
+) -> tuple[Optional[str], str, Optional[int]]:
+    """Read Flow session and identity cookies via Chrome DevTools Protocol."""
+    urls = [site, f"{site}/", f"{site}/auth/landing", f"{site}/auth/renew"]
+    if page_url and page_url not in urls:
+        urls.append(page_url)
+
     if page_ws_url:
         try:
-            res = _cdp_call(
-                page_ws_url,
-                "Network.getCookies",
-                {"urls": [site, f"{site}/auth/landing"]},
-            )
-            token = _extract_session_cookie(res.get("cookies") or [], site_host)
-            if token:
-                return token
+            res = _cdp_call(page_ws_url, "Network.getCookies", {"urls": urls})
+            extracted = _extract_flow_cookies(res.get("cookies") or [], site_host)
+            if extracted[0]:
+                return extracted
         except Exception as exc:
             log.debug("Network.getCookies failed, trying Storage.getCookies: %s", exc)
+        try:
+            res = _cdp_call(page_ws_url, "Storage.getCookies", {})
+            extracted = _extract_flow_cookies(res.get("cookies") or [], site_host)
+            if extracted[0]:
+                return extracted
+        except Exception as exc:
+            log.debug("Page Storage.getCookies failed, trying browser target: %s", exc)
+
     try:
         ver = requests.get(f"{cdp_base}/json/version", timeout=2.0).json()
         browser_ws = str(ver.get("webSocketDebuggerUrl") or "")
         if browser_ws:
             res = _cdp_call(browser_ws, "Storage.getCookies", {})
-            return _extract_session_cookie(res.get("cookies") or [], site_host)
+            return _extract_flow_cookies(res.get("cookies") or [], site_host)
     except Exception as exc:
-        log.debug("Storage.getCookies failed: %s", exc)
-    return None
+        log.debug("Browser Storage.getCookies failed: %s", exc)
+    return None, "", None
+
+
+def _read_session_cookie_via_cdp(
+    cdp_base: str, page_ws_url: str, site: str, site_host: str
+) -> Optional[str]:
+    token, _, _ = _read_flow_cookies_via_cdp(cdp_base, page_ws_url, site, site_host)
+    return token
 
 
 # --- Identity resolution from session_token ----------------------------------
@@ -623,8 +844,23 @@ def resolve_session_reviewer(
     session_token: str,
     sg: Any,
     hint_login: str = "",
+    hint_user_id: Optional[int] = None,
 ) -> Optional[ReviewerInfo]:
     """Look up the signed-in HumanUser for a session_token."""
+    if hint_user_id is not None and sg is not None:
+        try:
+            row = sg.find_one(
+                "HumanUser",
+                [["id", "is", hint_user_id]],
+                ["id", "name", "login"],
+            )
+            if row:
+                return ReviewerInfo(
+                    id=row["id"], name=row.get("name") or "", login=row.get("login")
+                )
+        except Exception as exc:
+            log.debug("HumanUser lookup by hint_user_id failed: %s", exc)
+
     login = (hint_login or "").strip()
     if login and sg is not None:
         try:

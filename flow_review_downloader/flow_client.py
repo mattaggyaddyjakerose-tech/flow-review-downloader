@@ -128,7 +128,7 @@ class LiveFlowClient(FlowClient):
                 "shotgun_api3 is not installed. Run Install.bat or pip install -r requirements.txt"
             ) from exc
 
-        site = (self.settings.site_url or "").strip().rstrip("/")
+        site = (self.settings.site_url or "").strip()
         if not site:
             raise FlowAuthError(
                 "Flow site URL is not configured. Open Settings and enter your Flow URL "
@@ -136,6 +136,11 @@ class LiveFlowClient(FlowClient):
             )
         if not site.startswith(("http://", "https://")):
             site = "https://" + site
+        parsed_site = urlparse(site)
+        if parsed_site.scheme in ("http", "https") and parsed_site.netloc:
+            site = f"{parsed_site.scheme}://{parsed_site.netloc}".rstrip("/")
+        else:
+            site = site.rstrip("/")
 
         method = (self.settings.auth_method or "session").strip().lower()
         if method == "mock":
@@ -216,7 +221,9 @@ class LiveFlowClient(FlowClient):
     def _require(self):
         return self._connect_transport()
 
-    def resolve_authenticated_user(self) -> Optional[ReviewerInfo]:
+    def resolve_authenticated_user(
+        self, hint_user_id: Optional[int] = None
+    ) -> Optional[ReviewerInfo]:
         """Resolve the HumanUser owning the current Autodesk ID session, if any."""
         sg = self._connect_transport()
         method = (self.settings.auth_method or "session").strip().lower()
@@ -228,6 +235,7 @@ class LiveFlowClient(FlowClient):
                 self._active_session_token,
                 sg=sg,
                 hint_login=self.settings.user_login,
+                hint_user_id=hint_user_id,
             )
         return None
 

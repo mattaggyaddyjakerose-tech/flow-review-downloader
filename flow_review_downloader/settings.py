@@ -12,6 +12,7 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from . import APP_DATA_DIRNAME, APP_NAME
 from .filters import DEFAULT_CATEGORY_ALIASES
@@ -235,31 +236,39 @@ def delete_secret(key: str) -> None:
         target.unlink()
 
 
+def _canonical_site_key(site_url: str) -> str:
+    raw = (site_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    return raw
+
+
 def script_api_key_secret_name(site_url: str, script_name: str) -> str:
-    return f"script_api_key::{site_url.strip().rstrip('/')}::{script_name}"
+    return f"script_api_key::{_canonical_site_key(site_url)}::{script_name}"
 
 
 def user_password_secret_name(site_url: str, user_login: str) -> str:
-    return f"user_password::{site_url.strip().rstrip('/')}::{user_login}"
+    return f"user_password::{_canonical_site_key(site_url)}::{user_login}"
 
 
 def session_token_secret_name(site_url: str) -> str:
-    return f"session_token::{site_url.strip().rstrip('/')}"
+    return f"session_token::{_canonical_site_key(site_url)}"
 
 
 def has_session_token(site_url: str) -> bool:
-    site = (site_url or "").strip().rstrip("/")
+    site = _canonical_site_key(site_url)
     if not site:
         return False
-    if "://" not in site:
-        site = "https://" + site
     return bool(load_secret(session_token_secret_name(site)))
 
 
 def clear_session_token(site_url: str) -> None:
-    site = (site_url or "").strip().rstrip("/")
+    site = _canonical_site_key(site_url)
     if not site:
         return
-    if "://" not in site:
-        site = "https://" + site
     delete_secret(session_token_secret_name(site))
