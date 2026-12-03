@@ -148,6 +148,79 @@ def probe_flow_connection(settings: AppSettings, secret: str = "") -> FlowDirect
     )
 
 
+# Names that start checked when the site list has not been customized yet.
+def _default_checked_names(available: list[str], saved: list[str]) -> set[str]:
+    saved_keys = {
+        " ".join(str(item).strip().lower().replace("_", " ").replace("-", " ").split())
+        for item in saved
+        if str(item).strip()
+    }
+    return {
+        name
+        for name in available
+        if " ".join(name.strip().lower().replace("_", " ").replace("-", " ").split()) in saved_keys
+    }
+
+
+# Scrollable check grid of Flow category names, with Select all and Deselect all.
+class CategoryCheckGrid(ttk.Frame):
+    def __init__(self, master, height: int = 150) -> None:
+        super().__init__(master)
+        buttons = ttk.Frame(self)
+        buttons.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(buttons, text="Select all", command=self.select_all).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="Deselect all", command=self.deselect_all).pack(side=tk.LEFT, padx=(6, 0))
+        wrap = ttk.Frame(self)
+        wrap.pack(fill=tk.BOTH, expand=True)
+        self.canvas = tk.Canvas(wrap, height=height, highlightthickness=0, borderwidth=0)
+        scroll = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.inner = ttk.Frame(self.canvas)
+        self._window = self.canvas.create_window((0, 0), window=self.inner, anchor=tk.NW)
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.vars: dict[str, tk.BooleanVar] = {}
+
+    # Keep the scrollbar in sync with the checkbox rows.
+    def _on_inner_configure(self, _event=None) -> None:
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    # Stretch the checkbox frame to the canvas width.
+    def _on_canvas_configure(self, event) -> None:
+        self.canvas.itemconfigure(self._window, width=event.width)
+
+    # Replace the rows. `selected` is matched case-insensitively against `names`.
+    def set_categories(self, names: list[str], selected: list[str]) -> None:
+        for child in self.inner.winfo_children():
+            child.destroy()
+        self.vars = {}
+        checked = _default_checked_names(list(names), list(selected))
+        for index, name in enumerate(names):
+            var = tk.BooleanVar(value=name in checked)
+            self.vars[name] = var
+            ttk.Checkbutton(self.inner, text=name, variable=var).grid(
+                row=index // 2, column=index % 2, sticky=tk.W, padx=4, pady=1
+            )
+        self.inner.update_idletasks()
+        self._on_inner_configure()
+
+    # Checked names in grid order, with Flow's spelling.
+    def selected(self) -> list[str]:
+        return [name for name, var in self.vars.items() if var.get()]
+
+    # Check every category currently shown.
+    def select_all(self) -> None:
+        for var in self.vars.values():
+            var.set(True)
+
+    # Clear every category currently shown.
+    def deselect_all(self) -> None:
+        for var in self.vars.values():
+            var.set(False)
+
+
 # Return a user-facing error for one step, or "" when that step can advance.
 def validate_first_run_step(step: int, choices: FirstRunChoices) -> str:
     if step <= 0:
@@ -363,24 +436,20 @@ class FirstRunWizard(tk.Toplevel):
         self._sync_flow_controls()
         return frame
 
-    # Step 2: the four asset categories Preview is allowed to list.
+    # Step 2: every asset category from the connected Flow site, under its own name.
     def _build_category_step(self) -> ttk.Frame:
         frame = ttk.Frame(self.body)
         ttk.Label(
             frame,
             text=(
                 "Choose the project categories FRIDA should list and fetch. "
-                "These are Flow asset categories (sg_asset_type): Weapons, Environment, "
-                "Items, and Vehicles. Characters stay excluded."
+                "The list is this Flow site's asset categories (sg_asset_type), "
+                "using the site's names. Unchecked categories stay out of Preview."
             ),
             wraplength=560,
         ).pack(anchor=tk.W, pady=(0, 8))
-        saved = set(normalize_enabled_categories(self._base.enabled_categories))
-        self._cat_vars: dict[str, tk.BooleanVar] = {}
-        for name in CANONICAL_CATEGORY_ORDER:
-            var = tk.BooleanVar(value=name in saved)
-            self._cat_vars[name] = var
-            ttk.Checkbutton(frame, text=name, variable=var).pack(anchor=tk.W, pady=2)
+        self._category_grid = CategoryCheckGrid(frame, height=150)
+        self._category_grid.pack(fill=tk.BOTH, expand=True)
         self.props_var = tk.BooleanVar(value=bool(self._base.treat_props_as_items))
         ttk.Checkbutton(
             frame,
@@ -388,6 +457,41 @@ class FirstRunWizard(tk.Toplevel):
             variable=self.props_var,
         ).pack(anchor=tk.W, pady=(8, 0))
         return frame
+
+    # The checkbox variables, so setup code and tests can read the grid directly.
+    @property
+    def _cat_vars(self) -> dict[str, tk.BooleanVar]:
+        return self._category_grid.vars
+
+    # Load categories from Demo mode or the connected site, keeping current checks.
+    def _refresh_category_grid(self) -> None:
+        names = self._fetch_category_names()
+        if self._category_grid.vars:
+            selected = self._category_grid.selected()
+        else:
+            selected = normalize_enabled_categories(self._base.enabled_categories)
+        self._category_grid.set_categories(names, selected)
+
+    # Ask the active client for category names. Failures keep the four defaults.
+    def _fetch_category_names(self) -> list[str]:
+        from .mock_flow_client import MockFlowClient
+
+        choices = self.collect_choices()
+        try:
+            if choices.demo_mode:
+                client = MockFlowClient(
+                    build_first_run_settings(self._base, choices),
+                    fixture_root=Path(tempfile.gettempdir()) / "frida-first-run-fixtures",
+                )
+            else:
+                client = LiveFlowClient(
+                    build_first_run_settings(self._base, choices),
+                    secret_override=choices.script_key or None,
+                )
+            names = client.list_asset_categories()
+        except Exception:
+            names = []
+        return names or list(CANONICAL_CATEGORY_ORDER)
 
     # Step 3: allowed payload suffixes. .mb and .spp start checked.
     def _build_extension_step(self) -> ttk.Frame:
@@ -492,6 +596,8 @@ class FirstRunWizard(tk.Toplevel):
         for frame in self.step_frames:
             frame.pack_forget()
         self.step_frames[index].pack(fill=tk.BOTH, expand=True)
+        if index == 1:
+            self._refresh_category_grid()
         self.step_var.set(f"Step {index + 1} of {len(self.STEPS)}  -  {self.STEPS[index]}")
         self.back_btn.configure(state=tk.NORMAL if index else tk.DISABLED)
         if index == len(self.STEPS) - 1:
@@ -507,7 +613,7 @@ class FirstRunWizard(tk.Toplevel):
     def collect_choices(self) -> FirstRunChoices:
         self._sync_project_from_combo()
         self._sync_reviewer_from_combo()
-        categories = [name for name in CANONICAL_CATEGORY_ORDER if self._cat_vars[name].get()]
+        categories = self._category_grid.selected()
         extensions = [ext for ext in COMMON_SEARCH_EXTENSIONS if self._ext_vars[ext].get()]
         for ext in normalize_allowed_extensions([self.custom_ext_var.get()]):
             if ext not in extensions:
@@ -667,6 +773,7 @@ class FirstRunWizard(tk.Toplevel):
             return
         self._projects = list(directory.projects)
         self._reviewers = list(directory.reviewers)
+        self._refresh_category_grid()
         if directory.reviewer is not None and self._reviewer_id is None:
             self._reviewer_id = directory.reviewer.id
             self._signed_in_name = directory.reviewer.name or self._signed_in_name

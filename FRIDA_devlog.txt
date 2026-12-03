@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v20 (v20 = FRIDA App 1.0.10).
-  Automated test suite: 86 passing unit and local-HTTP integration tests.
+  Releases: v11 through v21 (v21 = FRIDA App 1.0.11).
+  Automated test suite: 97 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v20)
+  3) Chronological Version History (v1 through v21)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.10"`.
+                           and `__version__ = "1.0.11"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -832,29 +832,55 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   and allowed extensions for standalone files and ZIP members.
 ================================================================================
 
-[after v20, not released - GUI install and first-run wizard]
-- Version stays 1.0.10. This note is the working change, not a published release.
-- Install.bat starts powershell with -STA and -WindowStyle Hidden, then exits.
-  It does not print "Installing like a normal Windows program" and it does
-  not pause. The only window is the FRIDA dialog.
-- The dialog shows assets\FRIDA.png and the question "Install FRIDA".
-  YES continues. NO closes without installing.
-- The next page offers the default folder (%LOCALAPPDATA%\Programs\FRIDA),
-  Browse..., Back, Cancel, and Install.
-- A ProgressBar then reports Checking Python, Copying application files,
-  Setting up virtual environment, Installing dependencies, Creating Start
-  Menu and Desktop shortcuts, and Registering the uninstaller.
-- The installer no longer writes a finished Demo settings.json. A missing
+[v21 (App 1.0.11) - GUI installer, first-run wizard, dynamic Flow categories]
+- Version: `__version__ = "1.0.11"`.
+- Install.bat and Uninstall.bat start wscript.exe //B //Nologo on
+  app\scripts\run_hidden.vbs, then exit. The VBS script runs the command with
+  WScript.Shell.Run window style 0, so powershell.exe never draws a console.
+  The same wrapper is copied into the install folder. The Start Menu
+  "Uninstall FRIDA" shortcut and the Add/Remove Programs UninstallString both
+  point at wscript.exe plus that VBS file, not at powershell.exe.
+- Install.ps1 and Uninstall.ps1 start child programs with CreateNoWindow.
+  Python probes, robocopy, venv, and pip are hidden. The installed copy of
+  Uninstall.ps1 relaunches from %TEMP% through the VBS wrapper. WinForms
+  install and uninstall dialogs stay visible.
+- The install dialog shows assets\FRIDA.png and the question "Install FRIDA".
+  YES continues. NO closes without installing. The next page offers the
+  default folder (%LOCALAPPDATA%\Programs\FRIDA), Browse..., Back, Cancel,
+  and Install. A ProgressBar reports Checking Python, Copying application
+  files, Setting up virtual environment, Installing dependencies, Creating
+  Start Menu and Desktop shortcuts, and Registering the uninstaller.
+- The installer does not write a finished Demo settings.json. A missing
   settings file launches FRIDA with --first-run. A migrated settings file
   launches normally.
 - The first-run wizard (first_run.py) has four steps: Flow Web Path
   (Autodesk ID or script key, Test Connection, or Demo mode), Project
-  Categories (enabled_categories: Weapons, Environment, Items, Vehicles),
-  File Types (allowed_extensions, .mb and .spp checked), and Project and
-  User plus a destination folder. Finish sets first_run_complete and opens
-  Preview. Settings has "Setup wizard..." to open it again.
+  Categories, File Types (allowed_extensions, .mb and .spp checked), and
+  Project and User plus a destination folder. Finish sets first_run_complete
+  and opens Preview. Settings has "Setup wizard..." to open it again.
+- Project Categories are not a fixed list of four names. LiveFlowClient
+  reads Asset.sg_asset_type via schema_field_read, keeps
+  properties.valid_values.value, and merges distinct non-empty values from
+  Assets plus a project field whose name is a category or asset type.
+  sg_type is not treated as an asset category. An empty or offline lookup
+  falls back to Weapons, Environment, Items, and Vehicles.
+  MockFlowClient (Demo mode) returns those four plus Character and Prop.
+  list_asset_categories() and list_categories() both return that list.
+- Step 2 and Settings show every name in a scrollable check grid with
+  Select all and Deselect all. Settings has "Refresh categories". The exact
+  checked strings are saved in enabled_categories.
+- filters.resolve_category() allows any checked name, including Character
+  or a studio-specific type, and routes it under that Flow spelling.
+  An unchecked name is excluded with "Category not selected: ...".
+  Older callers that pass no enabled list still use the four-name allowlist
+  and still exclude Character.
 - An older settings file with a project, reviewer, and destination does not
-  enter the wizard. --first-run forces it.
-- Unchecked categories are excluded by filters.resolve_category() with
-  reason "Category not selected" and are dropped from the preview listing.
+  enter the wizard. --first-run forces it. A settings file that omits
+  enabled_categories still loads the original four names.
+- Standalone package: top-level FRIDA/ with exactly app/, _ReadMeFirst.txt,
+  FRIDA_devlog.txt, Install.bat, and Uninstall.bat. run_hidden.vbs lives
+  under app/scripts/. No __pycache__, .pyc, setup.ini, or PythonPath.txt.
+  .bat, .ps1, .vbs, .sh, .ini, .txt, and .example files stay 7-bit ASCII.
+  This devlog is byte-for-byte identical at the repo root and in
+  standalone/FRIDA/.
 ================================================================================

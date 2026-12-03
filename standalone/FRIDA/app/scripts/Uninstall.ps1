@@ -284,10 +284,21 @@ try {
     if ($InstallRoot) { $installPrefix = $InstallRoot.TrimEnd('\') + '\' }
     if ($selfPath -and $installPrefix -and $selfPath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         $tempCopy = Join-Path $env:TEMP "FRIDA-Uninstall.ps1"
+        $tempVbs = Join-Path $env:TEMP "FRIDA-run_hidden.vbs"
         Copy-Item -LiteralPath $selfPath -Destination $tempCopy -Force
-        Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList @(
-            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $tempCopy
-        )
+        $vbsSource = Join-Path $ScriptDir "run_hidden.vbs"
+        if (Test-Path -LiteralPath $vbsSource) {
+            Copy-Item -LiteralPath $vbsSource -Destination $tempVbs -Force
+        }
+        $wscript = Join-Path $env:SystemRoot "System32\wscript.exe"
+        $powerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $wscript
+        $psi.Arguments = "//B //Nologo """ + $tempVbs + """ """ + $powerShell + """ -NoProfile -ExecutionPolicy Bypass -STA -File """ + $tempCopy + """"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        [void][System.Diagnostics.Process]::Start($psi)
         exit 0
     }
 
@@ -307,6 +318,10 @@ try {
     $uninstallLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall FRIDA.lnk"
     $legacyDesktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
     $legacyStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
+    $uninstallReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA"
+    if (Test-Path -LiteralPath $uninstallReg) {
+        Remove-Item -LiteralPath $uninstallReg -Recurse -Force -ErrorAction SilentlyContinue
+    }
     foreach ($shortcut in @($desktop, $startMenu, $uninstallLink, $legacyDesktop, $legacyStartMenu)) {
         if (Test-Path -LiteralPath $shortcut) {
             Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue

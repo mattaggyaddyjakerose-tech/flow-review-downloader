@@ -66,6 +66,7 @@ from .download_manager import (
     default_retrieve_selection,
     plan_destination_names,
 )
+from .first_run import CategoryCheckGrid
 from .flow_client import (
     FlowAuthError,
     FlowError,
@@ -87,7 +88,6 @@ from .models import (
 from .paths import format_review_date, resolve_review_destination
 from .review_query import ReviewQueryService
 from .settings import (
-    CANONICAL_CATEGORY_ORDER,
     COMMON_SEARCH_EXTENSIONS,
     AppSettings,
     auth_browser_profile_dir,
@@ -2334,30 +2334,50 @@ class AppController:
         self.downloads = EmbeddedDownloadsPanel(lower, on_file_event=self._on_file_landed)
         self.downloads.pack(fill=tk.BOTH, expand=True)
 
-    # Checkboxes for the asset categories Preview is allowed to list.
+    # Checkboxes for the Flow asset categories Preview is allowed to list.
     def _build_category_picker(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="PROJECT CATEGORIES")
         box.pack(fill=tk.X, padx=6, pady=(6, 2))
-        grid = ttk.Frame(box)
-        grid.pack(fill=tk.X, padx=8, pady=6)
-        self._cat_vars: dict[str, tk.BooleanVar] = {}
-        saved = set(normalize_enabled_categories(self.settings.enabled_categories))
-        for index, name in enumerate(CANONICAL_CATEGORY_ORDER):
-            var = tk.BooleanVar(value=name in saved)
-            self._cat_vars[name] = var
-            ttk.Checkbutton(grid, text=name, variable=var).grid(
-                row=0, column=index, sticky=tk.W, padx=4
-            )
+        bar = ttk.Frame(box)
+        bar.pack(fill=tk.X, padx=8, pady=(6, 0))
+        ttk.Button(bar, text="Refresh categories", command=self._refresh_category_grid).pack(side=tk.LEFT)
+        self._category_grid = CategoryCheckGrid(box, height=120)
+        self._category_grid.pack(fill=tk.X, padx=8, pady=(4, 6))
+        saved = normalize_enabled_categories(self.settings.enabled_categories)
+        self._category_grid.set_categories(saved, saved)
 
-    # Checked project categories, in canonical order.
+    # The grid's checkbox variables. Settings reload and tests read them here.
+    @property
+    def _cat_vars(self) -> dict[str, tk.BooleanVar]:
+        return self._category_grid.vars
+
+    # Checked project categories, in the order the Flow site listed them.
     def collect_enabled_categories(self) -> list[str]:
-        return [name for name in CANONICAL_CATEGORY_ORDER if self._cat_vars[name].get()]
+        return self._category_grid.selected()
 
-    # Paint the category checkboxes from settings. Unknown names are ignored.
+    # Keep the current rows and paint checks from settings. New names are added.
     def apply_category_choices(self, settings: AppSettings) -> None:
-        enabled = set(normalize_enabled_categories(settings.enabled_categories))
-        for name, var in self._cat_vars.items():
-            var.set(name in enabled)
+        enabled = normalize_enabled_categories(settings.enabled_categories)
+        names = list(self._category_grid.vars)
+        for name in enabled:
+            if name not in names:
+                names.append(name)
+        if not names:
+            names = list(enabled)
+        self._category_grid.set_categories(names, enabled)
+
+    # Replace the grid with the connected site's categories, keeping current checks.
+    def _refresh_category_grid(self) -> None:
+        selected = self._category_grid.selected()
+        try:
+            names = list(self.client.list_asset_categories())
+        except Exception:
+            names = []
+        if not names:
+            names = list(self._category_grid.vars) or normalize_enabled_categories(
+                self.settings.enabled_categories
+            )
+        self._category_grid.set_categories(names, selected)
 
     # Checkboxes and a custom field for the extensions Preview and ZIP inspection keep.
     def _build_extension_picker(self, parent: ttk.Frame) -> None:

@@ -44,7 +44,7 @@ from flow_review_downloader.ui import (
 
 REPO = Path(__file__).resolve().parent.parent
 PACKAGE = REPO / "standalone" / "FRIDA"
-TEXT_SUFFIXES = {".ps1", ".bat", ".sh", ".ini", ".txt", ".example"}
+TEXT_SUFFIXES = {".ps1", ".bat", ".sh", ".vbs", ".ini", ".txt", ".example"}
 
 
 def _source(asset: str, filename: str, source_id: str, kind: SourceKind = SourceKind.DIRECT) -> SourceFile:
@@ -811,6 +811,7 @@ def test_standalone_folder_layout():
     scripts = PACKAGE / "app" / "scripts"
     assert (scripts / "Install.ps1").is_file()
     assert (scripts / "Uninstall.ps1").is_file()
+    assert (scripts / "run_hidden.vbs").is_file()
     assert (PACKAGE / "app" / "setup.ini.example").is_file()
     assert not (PACKAGE / "PythonPath.txt.example").exists()
     assert not (PACKAGE / "START_HERE.txt").exists()
@@ -823,7 +824,8 @@ def test_standalone_folder_layout():
     install_bat = (PACKAGE / "Install.bat").read_text(encoding="ascii")
     assert r"app\scripts\Install.ps1" in install_bat
     uninstall_bat = (PACKAGE / "Uninstall.bat").read_text(encoding="ascii")
-    assert "WindowStyle Hidden" in uninstall_bat
+    assert "wscript.exe //B //Nologo" in uninstall_bat
+    assert "run_hidden.vbs" in uninstall_bat
     assert "pause" not in uninstall_bat.lower()
     uninstall_ps1 = (scripts / "Uninstall.ps1").read_text(encoding="ascii")
     assert "FRIDA is running. Are you sure you want to uninstall?" in uninstall_ps1

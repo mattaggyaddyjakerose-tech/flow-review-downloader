@@ -14,7 +14,7 @@ This folder is the deliverable you copy to a Windows PC.
 
 No GitHub account, no Cursor, no command line.
 
-The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` (or the folder you pick), automatically migrates any existing settings from earlier `FlowReviewDownloader` installs into `%LOCALAPPDATA%\FRIDA`, removes legacy `Flow Review Downloader.lnk` shortcuts, and creates **FRIDA** Desktop and Start Menu shortcuts with `assets\FRIDA.ico`. It also adds an **Uninstall FRIDA** Start Menu shortcut.
+The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` (or the folder you pick), automatically migrates any existing settings from earlier `FlowReviewDownloader` installs into `%LOCALAPPDATA%\FRIDA`, removes legacy `Flow Review Downloader.lnk` shortcuts, and creates **FRIDA** Desktop and Start Menu shortcuts with `assets\FRIDA.ico`. It also adds an **Uninstall FRIDA** Start Menu shortcut and an Apps & features uninstall entry. Both uninstall launches go through a hidden script so PowerShell does not flash a window.
 
 `Uninstall.bat` does not leave a console window open. If FRIDA is running it asks before closing the app. Settings and logs under `%LOCALAPPDATA%\FRIDA` stay put.
 

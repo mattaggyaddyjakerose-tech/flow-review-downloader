@@ -2,9 +2,13 @@
 
 Purpose:
     Enforces the reviewer's strict allowlist:
-    - Allowed canonical asset categories: Weapons, Environment, Items, Vehicles.
-    - Character-family categories are always excluded.
-    - Ambiguous categories (such as Props unless explicitly enabled) are excluded.
+    - With no enabled_categories list, the historical allowlist is Weapons,
+      Environment, Items, and Vehicles. Character-family names stay excluded.
+    - When enabled_categories is set, every checked Flow name is allowed under
+      that exact spelling, including Character or a studio-specific type.
+      Unchecked names are excluded as "Category not selected".
+    - Ambiguous categories (such as Props unless explicitly enabled or checked)
+      are excluded.
     - Allowed payload extensions come from Settings (`allowed_extensions`).
       The default is `.mb` and `.spp`. A reviewer can add other extensions;
       those choices are not rejected by an older media denylist.
@@ -84,63 +88,88 @@ class FilterConfig:
     enabled_categories: Optional[tuple[str, ...]] = None
 
 
-# Drop a canonical category the reviewer turned off in setup. None means all four stay on.
-def _apply_enabled_categories(
-    canonical: str, config: FilterConfig
-) -> tuple[Optional[str], Optional[str]]:
-    enabled = config.enabled_categories
-    if enabled is None:
-        return canonical, None
-    allowed = {_normalize_label(item) for item in enabled if str(item).strip()}
-    if _normalize_label(canonical) not in allowed:
-        return None, f"Category not selected: {canonical}"
-    return canonical, None
-
-
 # Lowercase and collapse underscores/dashes/whitespace for consistent category lookup.
 def _normalize_label(value: str) -> str:
     return " ".join(value.strip().lower().replace("_", " ").replace("-", " ").split())
 
 
-# Map a raw Flow sg_asset_type value to a canonical allowed category or an exclusion reason.
+# The checked Flow spelling for this label, if the reviewer turned that name on.
+def _selected_display_name(label: str, enabled: tuple[str, ...]) -> Optional[str]:
+    for item in enabled:
+        text = " ".join(str(item).strip().split())
+        if text and _normalize_label(text) == label:
+            return text
+    return None
+
+
+# Alias map used by both the legacy allowlist and an explicit Flow selection.
+def _alias_map(config: FilterConfig) -> dict[str, str]:
+    aliases = dict(config.category_aliases)
+    if config.treat_props_as_items:
+        aliases.setdefault("prop", "Items")
+        aliases.setdefault("props", "Items")
+    return aliases
+
+
+# Historical rules: four canonical categories, character hard-exclude, prop warning.
+def _resolve_legacy_category(
+    raw_category: str, label: str, config: FilterConfig
+) -> tuple[Optional[str], Optional[str]]:
+    if label in CHARACTER_LABELS:
+        return None, f"Character category excluded: {raw_category}"
+
+    aliases = _alias_map(config)
+    for canonical in CANONICAL_ALLOWED:
+        if label == _normalize_label(canonical):
+            return canonical, None
+
+    mapped = aliases.get(label)
+    if mapped in CANONICAL_ALLOWED:
+        return mapped, None
+
+    if label in {"prop", "props"} and not config.treat_props_as_items:
+        return None, (
+            f"Ambiguous category '{raw_category}': Props are not auto-mapped to Items "
+            "unless treat_props_as_items is enabled"
+        )
+    return None, f"Unknown or unmapped category: {raw_category}"
+
+
+# Checked Flow names pass through with the site's spelling. Everything else is unselected.
+def _resolve_selected_category(
+    raw_category: str, label: str, config: FilterConfig
+) -> tuple[Optional[str], Optional[str]]:
+    enabled = tuple(config.enabled_categories or ())
+    exact = _selected_display_name(label, enabled)
+    if exact is not None:
+        return exact, None
+    mapped = _alias_map(config).get(label)
+    if mapped:
+        display = _selected_display_name(_normalize_label(mapped), enabled)
+        if display is not None:
+            return display, None
+    return None, f"Category not selected: {raw_category}"
+
+
+# Map a raw Flow sg_asset_type value to an allowed category or an exclusion reason.
 # References: review_query.ReviewQueryService, filter_source_files().
 def resolve_category(
     raw_category: Optional[str], config: Optional[FilterConfig] = None
 ) -> tuple[Optional[str], Optional[str]]:
-    """Return (canonical_category, exclusion_reason).
+    """Return (category_name, exclusion_reason).
 
-    canonical_category is None when the asset must be excluded.
+    category_name is None when the asset must be excluded. With enabled_categories
+    set, the returned name is the checked Flow spelling, not a renamed bucket.
     """
     config = config or FilterConfig()
     if raw_category is None or not str(raw_category).strip():
         return None, "Missing asset category metadata"
 
     label = _normalize_label(str(raw_category))
-    if label in CHARACTER_LABELS:
-        return None, f"Character category excluded: {raw_category}"
-
-    aliases = dict(config.category_aliases)
-    if config.treat_props_as_items:
-        aliases.setdefault("prop", "Items")
-        aliases.setdefault("props", "Items")
-
-    # Exact canonical match (case-insensitive).
-    for canonical in CANONICAL_ALLOWED:
-        if label == _normalize_label(canonical):
-            return _apply_enabled_categories(canonical, config)
-
-    mapped = aliases.get(label)
-    if mapped in CANONICAL_ALLOWED:
-        return _apply_enabled_categories(mapped, config)
-
-    # Flag Props explicitly so the user knows which Settings toggle controls it.
-    if label in {"prop", "props"} and not config.treat_props_as_items:
-        return None, (
-            f"Ambiguous category '{raw_category}': Props are not auto-mapped to Items "
-            "unless treat_props_as_items is enabled"
-        )
-
-    return None, f"Unknown or unmapped category: {raw_category}"
+    raw = " ".join(str(raw_category).strip().split())
+    if config.enabled_categories is None:
+        return _resolve_legacy_category(raw, label, config)
+    return _resolve_selected_category(raw, label, config)
 
 
 # Extract only the final lowercase extension (rejects compound traps like example.mb.exe).

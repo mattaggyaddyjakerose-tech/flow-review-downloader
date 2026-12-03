@@ -6,7 +6,7 @@
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v20.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v21.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
 2. Double-click **`Install.bat`**. A window asks **Install FRIDA**. **YES** continues, **NO** closes without installing. Choose the install folder (the usual folder is already filled in) and watch the progress bar. No console window stays open. If auto-detect cannot find Python, the installer asks you to pick `python.exe`, or you can copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe` first.
 3. FRIDA launches when install finishes. A new install opens the first-run wizard (Flow site or Demo mode, project categories, file types, project, user, and destination). An install that already has settings skips that wizard. Later, launch from the Desktop / Start Menu shortcut **FRIDA**.
 
@@ -16,7 +16,7 @@ The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` unless yo
 
 ## What FRIDA does / does not do
 
-- Retrieves only assets in **Weapons, Environment, Items, Vehicles**
+- Retrieves the Flow asset categories you check, using that site's names (for example Weapons, Environment, Items, Vehicles, or a studio type such as Character)
 - Writes only **`.mb` / `.spp`** into the review folder (ZIPs are temporary transport only)
 - Never downloads payloads until you press **`FETCH!`** in the Preview pane
 - Operates **read-only** against Flow (no status changes, notes, approvals, or Perforce submits)

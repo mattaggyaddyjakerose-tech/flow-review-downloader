@@ -1,20 +1,24 @@
 @echo off
 REM ============================================================================
-REM FRIDA (Flow Review Item Download Assistant) - Windows Standalone Installer (v20)
+REM FRIDA (Flow Review Item Download Assistant) - Windows Standalone Installer (v21)
 REM Purpose:
-REM   Double-click entry point. No console window stays open. A hidden
-REM   PowerShell process shows the FRIDA install dialog (YES / NO, folder,
-REM   progress). Refuses to run until the ZIP is fully extracted.
+REM   Double-click entry point. No console window stays open. wscript.exe
+REM   runs app\scripts\run_hidden.vbs, which starts PowerShell with window
+REM   style 0 before powershell.exe can draw a window. The FRIDA install
+REM   dialog (YES / NO, folder, progress) is the only window. Refuses to run
+REM   until the ZIP is fully extracted.
 REM Connections:
-REM   - Invokes standalone/FRIDA/app/scripts/Install.ps1 with -STA so the
-REM     folder picker and progress dialog can open.
+REM   - Invokes standalone/FRIDA/app/scripts/run_hidden.vbs, which launches
+REM     app\scripts\Install.ps1 with -STA so the folder picker can open.
 REM   - Optional Python override lives in app\setup.ini (see app\setup.ini.example).
 REM ============================================================================
 cd /d "%~dp0"
 
-REM Unextracted ZIP: tell the user with a dialog, not a console prompt.
-if not exist "%~dp0app\scripts\Install.ps1" (
-  start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('FRIDA is not extracted yet. Right-click the ZIP, open Properties, check Unblock, click OK, then Extract All before running Install.','FRIDA',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null"
+REM Unextracted ZIP: a GUI message, not a console and not powershell.exe.
+if not exist "%~dp0app\scripts\run_hidden.vbs" (
+  set "ERRVBS=%TEMP%\frida-not-extracted.vbs"
+  >"%ERRVBS%" echo MsgBox "FRIDA is not extracted yet. Right-click the ZIP, open Properties, check Unblock, click OK, then Extract All before running Install.", 16, "FRIDA"
+  start "" wscript.exe //Nologo "%ERRVBS%"
   exit /b 1
 )
 
@@ -23,7 +27,7 @@ for /f "skip=2 tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Cont
 for /f "skip=2 tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USER_PATH=%%B"
 if defined MACHINE_PATH set "PATH=%MACHINE_PATH%;%USER_PATH%;%PATH%"
 
-REM Start a new hidden process (not /b) so this console can exit immediately.
-REM -STA is required for the folder browser dialog.
-start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "%~dp0app\scripts\Install.ps1"
+REM wscript.exe is a Windows program, so this does not open a PowerShell window.
+REM -STA is required for the folder browser dialog. The .bat exits immediately.
+start "" wscript.exe //B //Nologo "%~dp0app\scripts\run_hidden.vbs" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0app\scripts\Install.ps1"
 exit /b 0

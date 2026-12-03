@@ -30,7 +30,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from . import APP_DATA_DIRNAME, APP_NAME, LEGACY_APP_DATA_DIRNAME
-from .filters import CANONICAL_ALLOWED, DEFAULT_CATEGORY_ALIASES
+from .filters import DEFAULT_CATEGORY_ALIASES
 
 # Display order for the four asset categories a reviewer can opt into.
 CANONICAL_CATEGORY_ORDER = ("Weapons", "Environment", "Items", "Vehicles")
@@ -109,7 +109,7 @@ class AppSettings:
     # Payload suffixes included in Preview. Missing keys keep the .mb/.spp default.
     allowed_extensions: list[str] = field(default_factory=lambda: [".mb", ".spp"])
     # Asset categories included in Preview. Missing keys keep all four canonical ones.
-    # Characters stay excluded in filters.py even if a caller lists them here.
+    # A saved list may also contain Character or any other name the Flow site uses.
     enabled_categories: list[str] = field(
         default_factory=lambda: list(CANONICAL_CATEGORY_ORDER)
     )
@@ -187,20 +187,25 @@ def normalize_extension_token(token: str) -> str:
     return "." + body
 
 
-# Keep only canonical asset categories, in Weapons / Environment / Items / Vehicles order.
+# Keep Flow's spelling. A missing list still means the original four categories.
 def normalize_enabled_categories(values) -> list[str]:
     if values is None:
         return list(CANONICAL_CATEGORY_ORDER)
     items = values if isinstance(values, (list, tuple)) else [values]
-    found: set[str] = set()
+    found: list[str] = []
+    seen: set[str] = set()
     for item in items:
         if item is None:
             continue
-        label = " ".join(str(item).strip().lower().replace("_", " ").replace("-", " ").split())
-        for canonical in CANONICAL_CATEGORY_ORDER:
-            if label == canonical.lower() and canonical in CANONICAL_ALLOWED:
-                found.add(canonical)
-    return [name for name in CANONICAL_CATEGORY_ORDER if name in found]
+        text = " ".join(str(item).strip().split())
+        if not text:
+            continue
+        key = " ".join(text.lower().replace("_", " ").replace("-", " ").split())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        found.append(text)
+    return found
 
 
 # True when a saved file already has a destination, a project, and a reviewer.

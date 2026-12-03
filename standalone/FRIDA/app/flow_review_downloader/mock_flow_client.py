@@ -35,6 +35,18 @@ from .models import (
 from .settings import AppSettings
 
 
+# Demo category names. The four review defaults start checked; Character and Prop
+# are offered so a reviewer can turn them on. This is the Demo mode client.
+DEMO_ASSET_CATEGORIES = (
+    "Weapons",
+    "Environment",
+    "Items",
+    "Vehicles",
+    "Character",
+    "Prop",
+)
+
+
 # Offline FlowClient implementation backed by deterministic local fixture files.
 # References: flow_client.FlowClient, review_query.ReviewQueryService.
 class MockFlowClient(FlowClient):
@@ -74,6 +86,10 @@ class MockFlowClient(FlowClient):
                     self._reviewer = r
                     break
         return self._reviewer
+
+    # Demo asset categories. list_categories() uses this same list.
+    def list_asset_categories(self) -> list[str]:
+        return list(DEMO_ASSET_CATEGORIES)
 
     # Return the list of demo projects.
     def list_projects(self) -> list[ProjectInfo]:

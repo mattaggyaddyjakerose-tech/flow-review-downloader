@@ -225,7 +225,8 @@ def _button_texts(widget: tk.Misc) -> list[str]:
 # Install.bat is a hidden GUI launch. The PowerShell script still has the old safeguards.
 def test_install_bat_opens_a_hidden_gui_installer():
     install_bat = (PACKAGE / "Install.bat").read_text(encoding="ascii")
-    assert "WindowStyle Hidden" in install_bat
+    assert "wscript.exe //B //Nologo" in install_bat
+    assert "run_hidden.vbs" in install_bat
     assert "-STA" in install_bat
     assert r"app\scripts\Install.ps1" in install_bat
     assert "Installing like a normal Windows program" not in install_bat
@@ -281,3 +282,195 @@ def test_standalone_app_matches_root_and_stays_clean():
         if path.name in {"setup.ini", "PythonPath.txt"}:
             junk.append(str(path))
     assert junk == []
+
+
+# Checked Flow names pass through with the site's spelling. Unchecked names do not.
+def test_resolve_category_honors_arbitrary_flow_names():
+    from flow_review_downloader.filters import FilterConfig, resolve_category
+
+    selected = FilterConfig(enabled_categories=("Character", "Hero Prop", "Weapons"))
+    assert resolve_category("Character", selected) == ("Character", None)
+    assert resolve_category("Hero Prop", selected) == ("Hero Prop", None)
+    assert resolve_category("weapon", selected) == ("Weapons", None)
+    blocked, reason = resolve_category("Vehicle", selected)
+    assert blocked is None
+    assert reason == "Category not selected: Vehicle"
+    legacy, legacy_reason = resolve_category("Character")
+    assert legacy is None
+    assert (legacy_reason or "").startswith("Character category excluded")
+    props = FilterConfig(enabled_categories=("Prop",), treat_props_as_items=True)
+    assert resolve_category("Prop", props) == ("Prop", None)
+
+
+# schema valid_values, distinct Asset values, and a real project category field.
+def test_live_category_discovery_merges_schema_and_distinct_values():
+    from flow_review_downloader.flow_client import LiveFlowClient, merge_asset_categories
+    from flow_review_downloader.mock_flow_client import DEMO_ASSET_CATEGORIES, MockFlowClient
+
+    schema = {
+        "sg_asset_type": {
+            "properties": {"valid_values": {"value": ["Character", "Environment", ""]}}
+        }
+    }
+    summary = {
+        "groups": [
+            {"group_value": "Character"},
+            {"group_value": "environment"},
+            {"group_value": "Vehicle"},
+            {"group_value": ""},
+            {"group_value": None},
+        ]
+    }
+    project_schema = {
+        "sg_type": {"properties": {"valid_values": {"value": ["Feature"]}}},
+        "sg_asset_category": {"properties": {"valid_values": {"value": ["Matte Painting"]}}},
+    }
+    assert merge_asset_categories(schema, summary, None, project_schema) == [
+        "Character",
+        "Environment",
+        "Vehicle",
+        "Matte Painting",
+    ]
+    assert merge_asset_categories(
+        {"sg_asset_type": {"properties": {"valid_values": {"value": []}}}},
+        None,
+        [{"sg_asset_type": "Character"}, {"sg_asset_type": ""}, {"sg_asset_type": "Hero Prop"}],
+    ) == ["Character", "Hero Prop"]
+    assert merge_asset_categories({}, {"groups": []}, []) == [
+        "Weapons",
+        "Environment",
+        "Items",
+        "Vehicles",
+    ]
+
+    class FakeSg:
+        def schema_field_read(self, entity, field=None):
+            if entity == "Asset" and field == "sg_asset_type":
+                return {"sg_asset_type": {"properties": {"valid_values": {"value": []}}}}
+            if entity == "Project":
+                return {}
+            return {}
+
+        def summarize(self, *_args, **_kwargs):
+            raise RuntimeError("summarize unavailable")
+
+        def find(self, *_args, **_kwargs):
+            return [{"sg_asset_type": "FX"}, {"sg_asset_type": None}]
+
+    live = LiveFlowClient(AppSettings(site_url="https://studio.shotgrid.autodesk.com", demo_mode=False))
+    live._connect_transport = lambda: FakeSg()
+    assert live.list_asset_categories() == ["FX"]
+    assert live.list_categories() == ["FX"]
+
+    def offline():
+        raise RuntimeError("offline")
+
+    live._connect_transport = offline
+    assert live.list_asset_categories() == ["Weapons", "Environment", "Items", "Vehicles"]
+
+    demo = MockFlowClient(AppSettings(demo_mode=True))
+    assert demo.list_asset_categories() == list(DEMO_ASSET_CATEGORIES)
+    assert demo.list_categories() == demo.list_asset_categories()
+
+
+# Step 2 shows the connected site's names, including ones that start unchecked.
+def test_wizard_grid_renders_exact_flow_category_names(tmp_path: Path):
+    from flow_review_downloader.first_run import FirstRunWizard
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        wizard = FirstRunWizard(root, AppSettings(), tmp_path)
+        wizard.demo_var.set(True)
+        wizard.go_next()
+        root.update()
+        assert wizard.step == 1
+        assert list(wizard._cat_vars) == [
+            "Weapons",
+            "Environment",
+            "Items",
+            "Vehicles",
+            "Character",
+            "Prop",
+        ]
+        assert wizard._cat_vars["Character"].get() is False
+        assert wizard._cat_vars["Prop"].get() is False
+        assert "Select all" in _button_texts(wizard)
+        assert "Deselect all" in _button_texts(wizard)
+        wizard._category_grid.select_all()
+        assert wizard._cat_vars["Character"].get() is True
+        wizard._category_grid.deselect_all()
+        assert wizard.collect_choices().enabled_categories == []
+        wizard._cat_vars["Character"].set(True)
+        assert wizard.collect_choices().enabled_categories == ["Character"]
+    finally:
+        root.destroy()
+
+
+# Settings can refresh the grid from the connected client after first run.
+def test_settings_refresh_shows_demo_categories(tmp_path: Path):
+    from flow_review_downloader.settings import save_settings
+    from flow_review_downloader.ui import AppController
+
+    settings = AppSettings(demo_mode=True, enabled_categories=["Character", "Hero Prop"])
+    save_settings(settings, tmp_path)
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        loaded = load_settings(tmp_path)
+        assert loaded.enabled_categories == ["Character", "Hero Prop"]
+        app._show_view("preview")
+        app._show_view("settings")
+        app._refresh_category_grid()
+        root.update()
+        assert "Character" in app._cat_vars
+        assert app._cat_vars["Character"].get() is True
+        assert "Weapons" in app._cat_vars
+        assert app._cat_vars["Weapons"].get() is False
+        assert "Refresh categories" in _button_texts(root)
+    finally:
+        root.destroy()
+
+
+# Install and uninstall never start powershell.exe from a console launch path.
+def test_hidden_vbs_launcher_hides_install_and_uninstall():
+    vbs = (PACKAGE / "app" / "scripts" / "run_hidden.vbs").read_text(encoding="ascii")
+    assert 'CreateObject("WScript.Shell")' in vbs
+    assert ".Run command, 0, False" in vbs
+    assert all(byte < 128 for byte in vbs.encode("ascii"))
+
+    def executable_lines(text: str) -> list[str]:
+        kept = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.lower().startswith("rem"):
+                continue
+            kept.append(stripped)
+        return kept
+
+    for name in ("Install.bat", "Uninstall.bat"):
+        text = (PACKAGE / name).read_text(encoding="ascii")
+        assert "wscript.exe //B //Nologo" in text
+        assert "run_hidden.vbs" in text
+        assert text.rstrip().endswith("exit /b 0")
+        for line in executable_lines(text):
+            assert "powershell.exe" not in line.lower() or "run_hidden.vbs" in line
+
+    install_ps1 = (PACKAGE / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
+    assert "UninstallString" in install_ps1
+    assert "wscript.exe" in install_ps1
+    assert "run_hidden.vbs" in install_ps1
+    assert "CreateNoWindow = $true" in install_ps1
+    assert 'start "" wscript.exe //B //Nologo "%~dp0run_hidden.vbs"' in install_ps1
+    assert 'start "" powershell.exe' not in install_ps1
+    assert "Start-Process" not in install_ps1
+
+    uninstall_ps1 = (PACKAGE / "app" / "scripts" / "Uninstall.ps1").read_text(encoding="ascii")
+    assert "CreateNoWindow = $true" in uninstall_ps1
+    assert "wscript.exe" in uninstall_ps1
+    assert "run_hidden.vbs" in uninstall_ps1
+    assert "Start-Process" not in uninstall_ps1
+    assert "taskkill" not in uninstall_ps1.lower()
+    assert "cmd /c" not in uninstall_ps1.lower()
+    assert "CurrentVersion\\Uninstall\\FRIDA" in uninstall_ps1

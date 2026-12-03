@@ -2,21 +2,24 @@
 REM ============================================================================
 REM FRIDA (Flow Review Item Download Assistant) - Windows Uninstaller Wrapper
 REM Purpose:
-REM   Double-click wrapper with no lingering console. It launches
-REM   app\scripts\Uninstall.ps1 in a hidden PowerShell process so the only
-REM   windows the user sees are native FRIDA dialogs. The .bat then exits.
+REM   Double-click wrapper with no lingering console and no PowerShell flash.
+REM   wscript.exe runs app\scripts\run_hidden.vbs, which starts the uninstaller
+REM   with window style 0. The only windows are native FRIDA dialogs.
 REM Connections:
-REM   - Calls standalone/FRIDA/app/scripts/Uninstall.ps1.
-REM   - Shows a hidden-window error dialog if the ZIP was not extracted.
+REM   - Calls standalone/FRIDA/app/scripts/run_hidden.vbs, which launches
+REM     app\scripts\Uninstall.ps1.
+REM   - Shows a script dialog if the ZIP was not extracted.
 REM ============================================================================
 cd /d "%~dp0"
 
-REM Unextracted ZIP: the PowerShell uninstaller is not on disk yet.
-if not exist "%~dp0app\scripts\Uninstall.ps1" (
-  start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('FRIDA is not extracted yet. Right-click the ZIP, open Properties, check Unblock, click OK, then Extract All before running Uninstall.','FRIDA',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null"
+REM Unextracted ZIP: the hidden launcher is not on disk yet.
+if not exist "%~dp0app\scripts\run_hidden.vbs" (
+  set "ERRVBS=%TEMP%\frida-not-extracted.vbs"
+  >"%ERRVBS%" echo MsgBox "FRIDA is not extracted yet. Right-click the ZIP, open Properties, check Unblock, click OK, then Extract All before running Uninstall.", 16, "FRIDA"
+  start "" wscript.exe //Nologo "%ERRVBS%"
   exit /b 1
 )
 
-REM Start a new hidden process (not /b) so closing this console does not kill the uninstaller.
-start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0app\scripts\Uninstall.ps1"
+REM Start wscript and exit. Do not launch powershell.exe from this console.
+start "" wscript.exe //B //Nologo "%~dp0app\scripts\run_hidden.vbs" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0app\scripts\Uninstall.ps1"
 exit /b 0

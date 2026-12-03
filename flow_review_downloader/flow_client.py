@@ -39,6 +39,7 @@ from urllib.parse import urlparse
 
 from .models import ProjectInfo, ReviewerInfo, SchemaDiagnostic, SourceFile
 from .settings import (
+    CANONICAL_CATEGORY_ORDER,
     AppSettings,
     load_secret,
     script_api_key_secret_name,
@@ -67,6 +68,112 @@ class FlowSessionExpiredError(FlowAuthError):
 # Signals that Flow transport is authenticated, but no HumanUser reviewer is chosen yet.
 class FlowReviewerRequiredError(FlowAuthError):
     """Transport is authenticated to Flow, but no HumanUser reviewer is selected yet."""
+
+
+# Collapse case and separators so "Hero Prop" and "hero_prop" compare as one category.
+def _category_key(value: str) -> str:
+    return " ".join(str(value).strip().lower().replace("_", " ").replace("-", " ").split())
+
+
+# Keep the first spelling we see and drop blanks and case-insensitive duplicates.
+def _merge_category_names(*groups: Any) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        if not group:
+            continue
+        for item in group:
+            if item is None:
+                continue
+            text = " ".join(str(item).strip().split())
+            if not text:
+                continue
+            key = _category_key(text)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            found.append(text)
+    return found
+
+
+# Read properties.valid_values.value from one schema_field_read field record.
+def _valid_values_from_field(spec: Any) -> list[str]:
+    if not isinstance(spec, dict):
+        return []
+    props = spec.get("properties") if isinstance(spec.get("properties"), dict) else {}
+    valid = props.get("valid_values") if isinstance(props, dict) else None
+    if isinstance(valid, dict):
+        values = valid.get("value")
+    else:
+        values = valid
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [str(item) for item in values if item is not None and str(item).strip()]
+
+
+# schema_field_read("Asset", "sg_asset_type") keeps the field name as the top key.
+def categories_from_schema_payload(payload: Any, field_name: str = "sg_asset_type") -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    spec = payload.get(field_name)
+    if not isinstance(spec, dict):
+        spec = payload if "properties" in payload else None
+    return _valid_values_from_field(spec)
+
+
+# Distinct sg_asset_type values from summarize() groups or from Asset find() rows.
+def categories_from_asset_values(summary: Any = None, asset_rows: Any = None) -> list[str]:
+    found: list[str] = []
+    groups = summary.get("groups") if isinstance(summary, dict) else None
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            value = group.get("group_value")
+            if value is None or value == "":
+                value = group.get("group_name")
+            if value is not None:
+                found.append(str(value))
+    if isinstance(asset_rows, list):
+        for row in asset_rows:
+            if not isinstance(row, dict):
+                continue
+            value = row.get("sg_asset_type")
+            if value is not None:
+                found.append(str(value))
+    return _merge_category_names(found)
+
+
+# Project-level list fields whose names are asset categories. sg_type is a project
+# type (Feature, Commercial, ...) and is not an asset category, so it stays out.
+def categories_from_project_schema(project_schema: Any) -> list[str]:
+    if not isinstance(project_schema, dict):
+        return []
+    found: list[str] = []
+    for field_name, spec in project_schema.items():
+        lowered = str(field_name).lower()
+        if "categor" not in lowered and "asset_type" not in lowered:
+            continue
+        found.extend(_valid_values_from_field(spec))
+    return _merge_category_names(found)
+
+
+# Combine the site's schema list, values actually stored on Assets, and any
+# project-level asset-category field. Empty input falls back to the four defaults.
+def merge_asset_categories(
+    schema_payload: Any = None,
+    summary: Any = None,
+    asset_rows: Any = None,
+    project_schema: Any = None,
+) -> list[str]:
+    names = _merge_category_names(
+        categories_from_schema_payload(schema_payload),
+        categories_from_asset_values(summary, asset_rows),
+        categories_from_project_schema(project_schema),
+    )
+    return names or list(CANONICAL_CATEGORY_ORDER)
 
 
 # Abstract read-only interface implemented by LiveFlowClient and MockFlowClient.
@@ -98,6 +205,15 @@ class FlowClient(ABC):
     @abstractmethod
     def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
         """Return HumanUser reviewers (optionally filtered by name/login)."""
+
+    # Asset category names for the setup grid. Subclasses query Flow or return demo names.
+    def list_asset_categories(self) -> list[str]:
+        """Return Flow asset category names. The default is the four built-in names."""
+        return list(CANONICAL_CATEGORY_ORDER)
+
+    # Same list as list_asset_categories(). Both names are part of the client contract.
+    def list_categories(self) -> list[str]:
+        return self.list_asset_categories()
 
     # Verify site connectivity and auth without requiring a pre-selected reviewer.
     @abstractmethod
@@ -416,6 +532,44 @@ class LiveFlowClient(FlowClient):
             return True, msg, auto_rev
         except Exception as exc:
             return False, str(exc), None
+
+    # Asset.sg_asset_type valid_values, plus distinct stored values, plus a project
+    # category field when the site has one. Connection or schema failures use the defaults.
+    def list_asset_categories(self) -> list[str]:
+        try:
+            sg = self._connect_transport()
+        except Exception:
+            log.debug("Asset category lookup skipped; Flow is not connected", exc_info=True)
+            return list(CANONICAL_CATEGORY_ORDER)
+        schema_payload: Any = {}
+        summary: Any = None
+        rows: Any = None
+        project_schema: Any = None
+        try:
+            schema_payload = sg.schema_field_read("Asset", "sg_asset_type") or {}
+        except Exception:
+            log.debug("schema_field_read(Asset, sg_asset_type) failed", exc_info=True)
+            schema_payload = {}
+        try:
+            summary = sg.summarize(
+                "Asset",
+                [],
+                [{"field": "id", "type": "count"}],
+                grouping=[{"field": "sg_asset_type", "type": "exact", "direction": "asc"}],
+            )
+        except Exception:
+            log.debug("Asset category summarize failed; trying find()", exc_info=True)
+            try:
+                rows = sg.find("Asset", [], ["sg_asset_type"])
+            except Exception:
+                log.debug("Asset category find() failed", exc_info=True)
+                rows = None
+        try:
+            project_schema = sg.schema_field_read("Project") or {}
+        except Exception:
+            log.debug("Project schema read failed while listing categories", exc_info=True)
+            project_schema = None
+        return merge_asset_categories(schema_payload, summary, rows, project_schema)
 
     # Fetch all non-template Flow Projects sorted alphabetically by name.
     def list_projects(self) -> list[ProjectInfo]:

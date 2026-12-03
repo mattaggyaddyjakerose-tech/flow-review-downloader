@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v20).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v21).
 
 .DESCRIPTION
   Purpose:
@@ -64,7 +64,89 @@ function Refresh-ProcessPath {
     $env:Path = $machine + ";" + $user
 }
 
-# Execute a short Python probe via a temporary .py file and Start-Process to avoid
+# Quote one process argument for ProcessStartInfo.Arguments.
+function Format-ProcessArgument {
+    param([string]$Text)
+    if ($null -eq $Text) { return '""' }
+    if ($Text.IndexOfAny([char[]]@(' ', '"', "`t")) -ge 0) {
+        return '"' + ($Text.Replace('"', '\"')) + '"'
+    }
+    return $Text
+}
+
+# Run a console program with CreateNoWindow so install steps never flash a console.
+# References: Invoke-PythonCapture, Copy-Payload, Ensure-Python, Invoke-FridaInstall.
+function Invoke-HiddenCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$WorkingDirectory = ""
+    )
+    $result = [ordered]@{
+        ExitCode = -1
+        StdOut   = ""
+        StdErr   = ""
+    }
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        $quoted = @()
+        foreach ($arg in $ArgumentList) {
+            $quoted += (Format-ProcessArgument ([string]$arg))
+        }
+        $psi.Arguments = ($quoted -join " ")
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        if ($WorkingDirectory -and (Test-Path -LiteralPath $WorkingDirectory)) {
+            $psi.WorkingDirectory = $WorkingDirectory
+        }
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $result.ExitCode = $proc.ExitCode
+        $result.StdOut = [string]$outTask.Result
+        $result.StdErr = [string]$errTask.Result
+        $global:LASTEXITCODE = $proc.ExitCode
+    } catch {
+        $result.StdErr = $_.Exception.Message
+    } finally {
+        if ($proc) { $proc.Dispose() }
+    }
+    return [pscustomobject]$result
+}
+
+# Start a program with no console window and do not wait. Used for the final FRIDA launch
+# and for any helper that must not draw a console.
+function Start-HiddenProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string]$Arguments = "",
+        [string]$WorkingDirectory = "",
+        [hashtable]$Environment = $null
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+    if ($Environment) {
+        foreach ($key in $Environment.Keys) {
+            $psi.EnvironmentVariables[$key] = [string]$Environment[$key]
+        }
+    }
+    [void][System.Diagnostics.Process]::Start($psi)
+}
+
+# Execute a short Python probe via a temporary .py file and a hidden process to avoid
 # PowerShell 5.1 -c quoting bugs and $ErrorActionPreference=Stop stderr traps.
 function Invoke-PythonCapture {
     param(
@@ -79,8 +161,6 @@ function Invoke-PythonCapture {
         StdErr   = ""
         Error    = ""
     }
-    $outFile = $null
-    $errFile = $null
     $codeFile = $null
     try {
         if (-not (Test-Path -LiteralPath $Exe)) {
@@ -88,8 +168,6 @@ function Invoke-PythonCapture {
             return [pscustomobject]$result
         }
         $tag = [Guid]::NewGuid().ToString("N")
-        $outFile = Join-Path $env:TEMP ("frd_py_out_" + $tag + ".txt")
-        $errFile = Join-Path $env:TEMP ("frd_py_err_" + $tag + ".txt")
         $codeFile = Join-Path $env:TEMP ("frd_py_code_" + $tag + ".py")
         # Run a temp .py file so PowerShell never mangles -c quoting
         # (that bug caused: SyntaxError: '(' was never closed).
@@ -99,27 +177,14 @@ function Invoke-PythonCapture {
         if (-not $workDir -or -not (Test-Path -LiteralPath $workDir)) {
             $workDir = $env:TEMP
         }
-        $p = Start-Process -FilePath $Exe `
-            -ArgumentList @($codeFile) `
-            -WorkingDirectory $workDir `
-            -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $outFile `
-            -RedirectStandardError $errFile
-        if ($null -eq $p) {
-            $result.Error = "Start-Process returned no process"
-            return [pscustomobject]$result
-        }
-        $result.ExitCode = $p.ExitCode
-        if (Test-Path -LiteralPath $outFile) {
-            $result.StdOut = [string](Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue)
-        }
-        if (Test-Path -LiteralPath $errFile) {
-            $result.StdErr = [string](Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
-        }
+        $captured = Invoke-HiddenCommand -FilePath $Exe -ArgumentList @($codeFile) -WorkingDirectory $workDir
+        $result.ExitCode = $captured.ExitCode
+        $result.StdOut = $captured.StdOut
+        $result.StdErr = $captured.StdErr
     } catch {
         $result.Error = $_.Exception.Message
     } finally {
-        foreach ($f in @($outFile, $errFile, $codeFile)) {
+        foreach ($f in @($codeFile)) {
             if ($f -and (Test-Path -LiteralPath $f)) {
                 Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
             }
@@ -269,8 +334,9 @@ function Get-PythonCandidates {
     if ($pyCmd -and $pyCmd.Source -notmatch 'WindowsApps') {
         foreach ($v in @("-3.14", "-3.13", "-3.12", "-3.11", "-3")) {
             try {
-                $p = & py $v -c 'import sys; print(sys.executable)' 2>$null
-                if ($p) { [void]$candidates.Add(($p | Select-Object -First 1).ToString().Trim()) }
+                $probe = Invoke-HiddenCommand -FilePath $pyCmd.Source -ArgumentList @($v, "-c", "import sys; print(sys.executable)")
+                $line = (($probe.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1))
+                if ($line) { [void]$candidates.Add($line.ToString().Trim()) }
             } catch {}
         }
     }
@@ -285,7 +351,9 @@ function Get-PythonCandidates {
 
     foreach ($name in @("py", "python", "python3")) {
         try {
-            foreach ($line in @(& where.exe $name 2>$null)) {
+            $whereExe = Join-Path $env:SystemRoot "System32\where.exe"
+            $found = Invoke-HiddenCommand -FilePath $whereExe -ArgumentList @($name)
+            foreach ($line in @($found.StdOut -split "`r?`n")) {
                 if ($line -and $line -notmatch 'WindowsApps') {
                     [void]$candidates.Add($line.Trim())
                 }
@@ -546,10 +614,16 @@ function Copy-Payload {
     Write-Info ("Installing app files to " + $InstallRoot)
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
-    if (Get-Command robocopy -ErrorAction SilentlyContinue) {
-        & robocopy $PayloadRoot $InstallRoot /E /XD .venv __pycache__ runtime scripts /XF *.pyc setup.ini setup.ini.example PythonPath.txt /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
-        if ($LASTEXITCODE -ge 8) {
-            throw ("File copy failed (robocopy exit " + $LASTEXITCODE + ")")
+    # Hidden robocopy. Same exclusions as before: /XD .venv __pycache__ runtime scripts
+    $robocopy = Join-Path $env:SystemRoot "System32\robocopy.exe"
+    if (Test-Path -LiteralPath $robocopy) {
+        $copy = Invoke-HiddenCommand -FilePath $robocopy -ArgumentList @(
+            $PayloadRoot, $InstallRoot, "/E", "/XD", ".venv", "__pycache__", "runtime", "scripts",
+            "/XF", "*.pyc", "setup.ini", "setup.ini.example", "PythonPath.txt",
+            "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np"
+        )
+        if ($copy.ExitCode -ge 8) {
+            throw ("File copy failed (robocopy exit " + $copy.ExitCode + ")")
         }
     } else {
         Get-ChildItem -Path $PayloadRoot | Where-Object {
@@ -599,7 +673,7 @@ function Report-InstallProgress {
 # Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 function Invoke-FridaInstall {
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v20)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v21)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -677,16 +751,18 @@ if ($rebuildVenv -and (Test-Path $venvDir)) {
     Remove-Item -Recurse -Force $venvDir -ErrorAction SilentlyContinue
 }
 if (-not (Test-Path $venvPython)) {
-    & $python -m venv $venvDir
+    Invoke-HiddenCommand -FilePath $python -ArgumentList @("-m", "venv", $venvDir) | Out-Null
 }
 if (-not (Test-Path $venvPython)) {
     throw "Failed to create .venv from the selected Python."
 }
 
 Report-InstallProgress 60 "Installing dependencies"
-& $venvPython -m pip install --upgrade pip | Out-Null
-& $venvPython -m pip install -r (Join-Path $InstallRoot "requirements.txt")
-if ($LASTEXITCODE -ne 0) {
+Invoke-HiddenCommand -FilePath $venvPython -ArgumentList @("-m", "pip", "install", "--upgrade", "pip") | Out-Null
+$pipInstall = Invoke-HiddenCommand -FilePath $venvPython -ArgumentList @(
+    "-m", "pip", "install", "-r", (Join-Path $InstallRoot "requirements.txt")
+)
+if ($pipInstall.ExitCode -ne 0) {
     throw "pip install failed. Check your network connection and run Install.bat again."
 }
 
@@ -782,18 +858,36 @@ Write-Ok "FRIDA Start Menu shortcut created"
 
 Report-InstallProgress 94 "Registering the uninstaller"
 Copy-Item -LiteralPath (Join-Path $ScriptDir "Uninstall.ps1") -Destination (Join-Path $InstallRoot "Uninstall.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $ScriptDir "run_hidden.vbs") -Destination (Join-Path $InstallRoot "run_hidden.vbs") -Force
 $installedUninstallBat = @'
 @echo off
-REM Launch the installed FRIDA uninstaller with no console window.
-start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Uninstall.ps1"
+REM Launch the installed FRIDA uninstaller through the hidden VBS wrapper.
+start "" wscript.exe //B //Nologo "%~dp0run_hidden.vbs" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0Uninstall.ps1"
 exit /b 0
 '@
 Set-Content -Path (Join-Path $InstallRoot "Uninstall.bat") -Value $installedUninstallBat -Encoding ASCII
 Set-Content -Path (Join-Path $appData "install_path.txt") -Value $InstallRoot -Encoding ASCII
 $uninstallLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall FRIDA.lnk"
+$wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
 $powerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-$uninstallArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ + (Join-Path $InstallRoot "Uninstall.ps1") + """"
-New-AppShortcut -ShortcutPath $uninstallLink -Target $powerShellExe -Arguments $uninstallArgs -WorkDir $InstallRoot -Icon $IconPath
+$hiddenVbs = Join-Path $InstallRoot "run_hidden.vbs"
+$installedUninstallPs1 = Join-Path $InstallRoot "Uninstall.ps1"
+$uninstallArgs = "//B //Nologo """ + $hiddenVbs + """ """ + $powerShellExe + """ -NoProfile -ExecutionPolicy Bypass -STA -File """ + $installedUninstallPs1 + """"
+New-AppShortcut -ShortcutPath $uninstallLink -Target $wscriptExe -Arguments $uninstallArgs -WorkDir $InstallRoot -Icon $IconPath
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA"
+New-Item -Path $uninstallKey -Force | Out-Null
+$uninstallString = """" + $wscriptExe + """ " + $uninstallArgs
+New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "FRIDA" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.11" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "FRIDA" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallRoot -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "QuietUninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "NoModify" -Value 1 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "NoRepair" -Value 1 -PropertyType DWord -Force | Out-Null
+if ($IconPath -and (Test-Path -LiteralPath $IconPath)) {
+    New-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value $IconPath -PropertyType String -Force | Out-Null
+}
 
 $stamp = Get-Date -Format o
 Set-Content -Path (Join-Path $InstallRoot "INSTALLED.txt") -Value ("Installed: " + $stamp + "`r`nPackage: " + $PackageRoot + "`r`nPython: " + $python) -Encoding ASCII
@@ -811,7 +905,11 @@ if (-not $NoLaunch) {
     if (-not (Test-Path -LiteralPath $settingsPath)) {
         $launchArgs = @("--first-run")
     }
-    Start-Process -FilePath $Launcher -ArgumentList $launchArgs -WorkingDirectory $InstallRoot
+    $launchArguments = "-m flow_review_downloader"
+    if ($launchArgs.Count -gt 0) {
+        $launchArguments = $launchArguments + " " + ($launchArgs -join " ")
+    }
+    Start-HiddenProcess -FilePath $shortcutTarget -Arguments $launchArguments -WorkingDirectory $InstallRoot -Environment @{ PYTHONPATH = $InstallRoot }
 }
 }
 
