@@ -19,7 +19,7 @@ import tkinter as tk
 from datetime import date
 from pathlib import Path
 
-from flow_review_downloader.filters import FilterConfig, filter_source_files
+from flow_review_downloader.filters import FilterConfig, filter_source_files, resolve_category
 from flow_review_downloader.mock_flow_client import MockFlowClient
 from flow_review_downloader.models import AssetRef, SourceFile, SourceKind, VersionRef
 from flow_review_downloader.review_query import ReviewQueryService
@@ -73,7 +73,8 @@ def test_first_run_is_skipped_for_configured_settings(tmp_path: Path):
     (tmp_path / "settings.json").write_text(json.dumps(legacy), encoding="utf-8")
     loaded = load_settings(tmp_path)
     assert loaded.first_run_complete is False
-    assert loaded.enabled_categories == ["Weapons", "Environment", "Items", "Vehicles"]
+    assert loaded.categories_configured is False
+    assert loaded.enabled_categories == []
     assert loaded.allowed_extensions == [".mb", ".spp"]
     assert should_run_first_run(loaded) is False
 
@@ -106,6 +107,67 @@ def test_disabled_category_is_excluded_from_preview(tmp_path: Path):
     assert any(record.reason.startswith("Category not selected:") for record in result.exclusions)
 
 
+# A v20 settings file has no enabled_categories key. Preview must still list
+# arbitrary Flow sg_asset_type values instead of dropping them.
+def test_v20_settings_keep_arbitrary_categories_in_preview(tmp_path: Path):
+    legacy = {
+        "site_url": "https://pubgm.shotgrid.autodesk.com",
+        "project_id": 122,
+        "project_name": "Project Valor",
+        "reviewer_id": 42,
+        "reviewer_name": "Matt Goldman",
+        "output_root": r"D:\_REVIEW",
+        "demo_mode": False,
+        "auth_method": "session",
+    }
+    (tmp_path / "settings.json").write_text(json.dumps(legacy), encoding="utf-8")
+    loaded = load_settings(tmp_path)
+    assert loaded.categories_configured is False
+    assert "enabled_categories" not in json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+
+    kept, excluded = filter_source_files(
+        [
+            _src("gun.mb", "Weapon", "1"),
+            _src("hero.mb", "Hero Prop", "2"),
+            _src("matte.mb", "Matte Painting", "3"),
+            _src("blank.mb", "", "4"),
+        ],
+        FilterConfig(enabled_categories=() if not loaded.categories_configured else tuple(loaded.enabled_categories)),
+    )
+    assert [item.filename for item in kept] == ["gun.mb", "hero.mb", "matte.mb"]
+    assert excluded[0].reason == "Missing asset category metadata"
+
+    settings = AppSettings(
+        demo_mode=True,
+        output_root=str(tmp_path / "out"),
+        categories_configured=loaded.categories_configured,
+        enabled_categories=list(loaded.enabled_categories),
+        include_overdue=False,
+    )
+    client = MockFlowClient(settings, fixture_root=tmp_path / "fixtures")
+    result = ReviewQueryService(client, settings).run(
+        client.get_project(1001),
+        client.connect(),
+        date.today(),
+        Path(settings.output_root),
+    )
+    categories = {item.asset.category for item in result.files}
+    assert "Character" in categories
+    assert "Weapons" in categories
+    assert "Environment" in categories
+
+
+# Singular, plural, and alias spellings of a checked Flow name stay in Preview.
+def test_checked_category_matches_flow_spelling_variants():
+    selected = FilterConfig(enabled_categories=("Weapons", "Environment"))
+    assert resolve_category("Weapon", selected) == ("Weapons", None)
+    assert resolve_category("weapons", selected) == ("Weapons", None)
+    assert resolve_category("env", selected) == ("Environment", None)
+    blocked, reason = resolve_category("Matte Painting", selected)
+    assert blocked is None
+    assert reason == "Category not selected: Matte Painting"
+
+
 # The wizard walks Flow, categories, file types, and project/user, then saves.
 def test_wizard_demo_path_persists_choices_and_finishes(tmp_path: Path):
     from flow_review_downloader.first_run import FirstRunWizard
@@ -117,6 +179,9 @@ def test_wizard_demo_path_persists_choices_and_finishes(tmp_path: Path):
         root.update()
         assert wizard.step == 0
         assert wizard.demo_var.get() is False
+        assert wizard.session_status_var.get() == "Not signed in yet"
+        assert wizard.signin_btn.cget("text") == "Sign in with Autodesk ID..."
+        assert wizard.signout_btn.cget("text") == "Sign out"
         assert "Flow Web Path" in wizard.step_var.get()
         wizard.go_next()
         assert wizard.step == 0
@@ -136,6 +201,8 @@ def test_wizard_demo_path_persists_choices_and_finishes(tmp_path: Path):
             "Environment",
             "Items",
             "Vehicles",
+            "Character",
+            "Prop",
         ]
         wizard._cat_vars["Vehicles"].set(False)
         wizard.go_back()
@@ -166,7 +233,7 @@ def test_wizard_demo_path_persists_choices_and_finishes(tmp_path: Path):
         assert loaded.project_name == "Demo Game"
         assert loaded.reviewer_id == 42
         assert loaded.reviewer_name == "Alex Reviewer"
-        assert loaded.enabled_categories == ["Weapons", "Environment", "Items"]
+        assert loaded.enabled_categories == ["Weapons", "Environment", "Items", "Character", "Prop"]
         assert loaded.allowed_extensions == [".mb", ".spp", ".png"]
         assert loaded.output_root == str(destination)
         assert destination.is_dir()
@@ -257,6 +324,11 @@ def test_install_vbs_opens_a_hidden_gui_installer():
         "$PayloadRoot",
     ):
         assert snippet in install_ps1
+    launch = install_ps1.split("Starting FRIDA", 1)[1].split("Show-FridaInstaller", 1)[0]
+    assert '-m flow_review_downloader --first-run' in launch
+    assert "Test-Path" not in launch
+    assert '-Arguments "-m flow_review_downloader"' in install_ps1
+    assert '-Arguments "-m flow_review_downloader --first-run"' not in install_ps1
     workflow = install_ps1.split("function Invoke-FridaInstall", 1)[1].split("function Prompt-ForPythonGui", 1)[0]
     assert "project_name" not in workflow
     assert "Demo Game" not in workflow
@@ -338,12 +410,7 @@ def test_live_category_discovery_merges_schema_and_distinct_values():
         None,
         [{"sg_asset_type": "Character"}, {"sg_asset_type": ""}, {"sg_asset_type": "Hero Prop"}],
     ) == ["Character", "Hero Prop"]
-    assert merge_asset_categories({}, {"groups": []}, []) == [
-        "Weapons",
-        "Environment",
-        "Items",
-        "Vehicles",
-    ]
+    assert merge_asset_categories({}, {"groups": []}, []) == []
 
     class FakeSg:
         def schema_field_read(self, entity, field=None):
@@ -368,7 +435,43 @@ def test_live_category_discovery_merges_schema_and_distinct_values():
         raise RuntimeError("offline")
 
     live._connect_transport = offline
-    assert live.list_asset_categories() == ["Weapons", "Environment", "Items", "Vehicles"]
+    assert live.list_asset_categories() == []
+    assert "Could not load categories" in live.lookup_asset_categories().detail
+
+    class ProjectSg:
+        def __init__(self):
+            self.summary_filters = None
+            self.schema_projects = []
+
+        def schema_field_read(self, entity, field=None, project=None):
+            self.schema_projects.append(project)
+            if project:
+                return {
+                    "data": {
+                        "sg_asset_type": {
+                            "properties": {"valid_values": {"value": ["Weapon"]}}
+                        }
+                    }
+                }
+            return {"sg_asset_type": {"properties": {"valid_values": {"value": []}}}}
+
+        def summarize(self, entity, filters, summary_fields, grouping=None):
+            self.summary_filters = filters
+            return {
+                "groups": [
+                    {"group_value": "Matte Painting"},
+                    {"group_value": {"name": "FX"}},
+                    {"group_value": ""},
+                ]
+            }
+
+    project_sg = ProjectSg()
+    live.settings.project_id = 122
+    live._connect_transport = lambda: project_sg
+    assert live.list_asset_categories() == ["Weapon", "Matte Painting", "FX"]
+    assert project_sg.summary_filters == [["project", "is", {"type": "Project", "id": 122}]]
+    assert {"type": "Project", "id": 122} in project_sg.schema_projects
+    assert "project 122" in live.lookup_asset_categories().detail
 
     demo = MockFlowClient(AppSettings(demo_mode=True))
     assert demo.list_asset_categories() == list(DEMO_ASSET_CATEGORIES)
@@ -395,8 +498,8 @@ def test_wizard_grid_renders_exact_flow_category_names(tmp_path: Path):
             "Character",
             "Prop",
         ]
-        assert wizard._cat_vars["Character"].get() is False
-        assert wizard._cat_vars["Prop"].get() is False
+        assert wizard._cat_vars["Character"].get() is True
+        assert wizard._cat_vars["Prop"].get() is True
         assert "Select all" in _button_texts(wizard)
         assert "Deselect all" in _button_texts(wizard)
         wizard._category_grid.select_all()

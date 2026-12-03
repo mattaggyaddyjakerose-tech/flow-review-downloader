@@ -91,6 +91,16 @@ class MockFlowClient(FlowClient):
     def list_asset_categories(self) -> list[str]:
         return list(DEMO_ASSET_CATEGORIES)
 
+    def lookup_asset_categories(self):
+        from .flow_client import CategoryLookup
+
+        names = self.list_asset_categories()
+        return CategoryLookup(
+            names=names,
+            source="demo",
+            detail="Demo categories. These names are not from a live Flow site.",
+        )
+
     # Return the list of demo projects.
     def list_projects(self) -> list[ProjectInfo]:
         return list(self._projects)

@@ -93,13 +93,46 @@ def _normalize_label(value: str) -> str:
     return " ".join(value.strip().lower().replace("_", " ").replace("-", " ").split())
 
 
-# The checked Flow spelling for this label, if the reviewer turned that name on.
-def _selected_display_name(label: str, enabled: tuple[str, ...]) -> Optional[str]:
-    for item in enabled:
-        text = " ".join(str(item).strip().split())
-        if text and _normalize_label(text) == label:
-            return text
-    return None
+# Flow sometimes returns sg_asset_type as a string and sometimes as a small dict.
+def category_label(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        for key in ("name", "value", "code"):
+            item = value.get(key)
+            if item is not None and not isinstance(item, dict) and str(item).strip():
+                return " ".join(str(item).strip().split())
+        return ""
+    return " ".join(str(value).strip().split())
+
+
+# "weapons" and "weapon" are the same category. Short words stay whole.
+def _singular_label(label: str) -> str:
+    if len(label) > 4 and label.endswith("es"):
+        return label[:-2]
+    if len(label) > 3 and label.endswith("s"):
+        return label[:-1]
+    return label
+
+
+# Alias targets (weapon -> Weapons) plus the label itself, for comparison.
+def _category_bucket(label: str, aliases: dict[str, str]) -> str:
+    mapped = aliases.get(label) or aliases.get(_singular_label(label))
+    if mapped:
+        return _normalize_label(str(mapped))
+    return label
+
+
+# True when two Flow spellings are the same category, including singular/plural and aliases.
+def categories_match(left: str, right: str, aliases: Optional[dict[str, str]] = None) -> bool:
+    first = _normalize_label(category_label(left))
+    second = _normalize_label(category_label(right))
+    if not first or not second:
+        return False
+    if first == second or _singular_label(first) == _singular_label(second):
+        return True
+    table = aliases or {}
+    return _category_bucket(first, table) == _category_bucket(second, table)
 
 
 # Alias map used by both the legacy allowlist and an explicit Flow selection.
@@ -135,19 +168,18 @@ def _resolve_legacy_category(
     return None, f"Unknown or unmapped category: {raw_category}"
 
 
-# Checked Flow names pass through with the site's spelling. Everything else is unselected.
+# Checked Flow names pass through with the site's spelling. An empty selection does not wipe Preview.
 def _resolve_selected_category(
     raw_category: str, label: str, config: FilterConfig
 ) -> tuple[Optional[str], Optional[str]]:
     enabled = tuple(config.enabled_categories or ())
-    exact = _selected_display_name(label, enabled)
-    if exact is not None:
-        return exact, None
-    mapped = _alias_map(config).get(label)
-    if mapped:
-        display = _selected_display_name(_normalize_label(mapped), enabled)
-        if display is not None:
-            return display, None
+    if not enabled:
+        return raw_category, None
+    aliases = _alias_map(config)
+    for item in enabled:
+        text = category_label(item)
+        if text and categories_match(label, text, aliases):
+            return text, None
     return None, f"Category not selected: {raw_category}"
 
 

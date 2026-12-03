@@ -29,7 +29,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from .archive_service import ArchiveLimits, eligible_payload_members
-from .filters import FilterConfig, describe_allowed_extensions, filter_source_files
+from .filters import FilterConfig, category_label, describe_allowed_extensions, filter_source_files
 from .flow_client import FlowClient, FlowError
 from .mock_flow_client import MockFlowClient, build_mock_source_files
 from .models import (
@@ -150,7 +150,9 @@ class ReviewQueryService:
             category_aliases=dict(self.settings.category_aliases),
             treat_props_as_items=self.settings.treat_props_as_items,
             allowed_extensions=allowed,
-            enabled_categories=tuple(self.settings.enabled_categories),
+            enabled_categories=tuple(self.settings.enabled_categories)
+            if self.settings.categories_configured
+            else (),
         )
         kept, exclusions = filter_source_files(deduped, filter_cfg)
         exclusions.extend(extra_exclusions)
@@ -344,11 +346,10 @@ class ReviewQueryService:
                 or row.get("code")
                 or f"version_{row.get('id')}"
             )
-            asset_category = str(
+            asset_category = category_label(
                 row.get("_asset_category")
                 or (entity.get("sg_asset_type") if isinstance(entity, dict) else None)
                 or row.get("sg_asset_type")
-                or ""
             )
             asset = AssetRef(
                 id=int(entity.get("id") or row.get("id") or 0),

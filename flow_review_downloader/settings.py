@@ -108,11 +108,15 @@ class AppSettings:
     custom_avatar_path: str = ""
     # Payload suffixes included in Preview. Missing keys keep the .mb/.spp default.
     allowed_extensions: list[str] = field(default_factory=lambda: [".mb", ".spp"])
-    # Asset categories included in Preview. Missing keys keep all four canonical ones.
-    # A saved list may also contain Character or any other name the Flow site uses.
+    # Asset categories included in Preview. A missing key on an older settings
+    # file means the reviewer has not chosen a Flow list yet, so Preview is not
+    # limited to the four historical names.
     enabled_categories: list[str] = field(
         default_factory=lambda: list(CANONICAL_CATEGORY_ORDER)
     )
+    # False for a v20 settings file that never stored enabled_categories.
+    # True once the wizard or Settings saves an explicit check-grid selection.
+    categories_configured: bool = True
     # True after the first-run wizard finishes. Older settings files omit the key.
     first_run_complete: bool = False
 
@@ -141,8 +145,15 @@ class AppSettings:
             settings.allowed_extensions = [".mb", ".spp"]
         if "enabled_categories" in filtered:
             settings.enabled_categories = normalize_enabled_categories(filtered["enabled_categories"])
+        if "categories_configured" in filtered:
+            settings.categories_configured = bool(filtered["categories_configured"])
+        elif "enabled_categories" not in filtered:
+            # v20 and older never saved a category selection. Do not invent the
+            # four built-in names and then hide every other Flow type.
+            settings.categories_configured = False
+            settings.enabled_categories = []
         else:
-            settings.enabled_categories = list(CANONICAL_CATEGORY_ORDER)
+            settings.categories_configured = True
         if "first_run_complete" in filtered:
             settings.first_run_complete = bool(filtered["first_run_complete"])
         else:
@@ -187,7 +198,7 @@ def normalize_extension_token(token: str) -> str:
     return "." + body
 
 
-# Keep Flow's spelling. A missing list still means the original four categories.
+# Keep Flow's spelling. None means the historical four names. An empty list stays empty.
 def normalize_enabled_categories(values) -> list[str]:
     if values is None:
         return list(CANONICAL_CATEGORY_ORDER)
@@ -206,6 +217,18 @@ def normalize_enabled_categories(values) -> list[str]:
         seen.add(key)
         found.append(text)
     return found
+
+
+# True when Preview should not be limited to a saved Flow selection yet.
+# A v20 file, or the untouched four-name default, still means "check everything
+# the site reports" the first time the grid is filled.
+def categories_follow_historical_default(settings: AppSettings) -> bool:
+    if not settings.categories_configured:
+        return True
+    if settings.first_run_complete:
+        return False
+    saved = normalize_enabled_categories(settings.enabled_categories)
+    return saved == list(CANONICAL_CATEGORY_ORDER)
 
 
 # True when a saved file already has a destination, a project, and a reviewer.

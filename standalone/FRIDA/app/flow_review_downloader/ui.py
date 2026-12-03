@@ -98,6 +98,7 @@ from .settings import (
     logs_dir,
     normalize_allowed_extensions,
     normalize_enabled_categories,
+    categories_follow_historical_default,
     save_settings,
     script_api_key_secret_name,
     session_token_secret_name,
@@ -2016,6 +2017,7 @@ class SettingsForm(ttk.Frame):
         s.skip_unresolved_zips = bool(self.skip_zip_var.get())
         s.treat_props_as_items = bool(self.props_var.get())
         s.enabled_categories = self.controller.collect_enabled_categories()
+        s.categories_configured = bool(s.enabled_categories) or self.controller.settings.categories_configured
         s.queue.pending_statuses = [p.strip() for p in self.status_codes_var.get().split(",") if p.strip()]
         s.queue.reviewer_field = self.rev_field_var.get().strip()
         s.queue.due_date_field = self.due_field_var.get().strip()
@@ -2032,7 +2034,7 @@ class SettingsForm(ttk.Frame):
         if not s.output_root:
             messagebox.showwarning(APP_NAME, "Output root is required.", parent=parent)
             return None
-        if not s.enabled_categories:
+        if self.controller.settings.categories_configured and not s.enabled_categories:
             messagebox.showwarning(
                 APP_NAME,
                 "Choose at least one project category on the Exclusions tab.",
@@ -2341,10 +2343,22 @@ class AppController:
         bar = ttk.Frame(box)
         bar.pack(fill=tk.X, padx=8, pady=(6, 0))
         ttk.Button(bar, text="Refresh categories", command=self._refresh_category_grid).pack(side=tk.LEFT)
+        self._category_status = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self._category_status, wraplength=420).pack(side=tk.LEFT, padx=(8, 0))
         self._category_grid = CategoryCheckGrid(box, height=120)
         self._category_grid.pack(fill=tk.X, padx=8, pady=(4, 6))
-        saved = normalize_enabled_categories(self.settings.enabled_categories)
-        self._category_grid.set_categories(saved, saved)
+        if self.settings.categories_configured:
+            saved = normalize_enabled_categories(self.settings.enabled_categories)
+            self._category_grid.set_categories(saved, saved)
+            self._category_status.set(
+                "Saved project categories. Refresh to load this Flow site's sg_asset_type list."
+            )
+        else:
+            self._category_grid.set_categories([], [])
+            self._category_status.set(
+                "No category filter is saved, so Preview lists every Flow category. "
+                "Refresh to load this site's sg_asset_type values."
+            )
 
     # The grid's checkbox variables. Settings reload and tests read them here.
     @property
@@ -2368,16 +2382,31 @@ class AppController:
 
     # Replace the grid with the connected site's categories, keeping current checks.
     def _refresh_category_grid(self) -> None:
+        previous = list(self._category_grid.vars)
         selected = self._category_grid.selected()
+        detail = ""
+        names: list[str] = []
         try:
-            names = list(self.client.list_asset_categories())
-        except Exception:
+            lookup = self.client.lookup_asset_categories()
+            names = list(lookup.names)
+            detail = lookup.detail
+        except Exception as exc:
+            detail = f"Could not load categories from Flow: {exc}"
             names = []
         if not names:
-            names = list(self._category_grid.vars) or normalize_enabled_categories(
-                self.settings.enabled_categories
+            self._category_status.set(
+                detail or "Flow did not return any sg_asset_type values. Preview is not limited to a fallback list."
             )
+            return
+        follow_default = categories_follow_historical_default(self.settings)
+        if not previous and follow_default:
+            selected = list(names)
+        elif follow_default:
+            for name in names:
+                if name not in previous and name not in selected:
+                    selected.append(name)
         self._category_grid.set_categories(names, selected)
+        self._category_status.set(detail or f"Loaded {len(names)} categories from Flow (Asset.sg_asset_type).")
 
     # Checkboxes and a custom field for the extensions Preview and ZIP inspection keep.
     def _build_extension_picker(self, parent: ttk.Frame) -> None:
@@ -2803,6 +2832,8 @@ class AppController:
         self.settings.project_name = picker.selected.name
         save_settings(self.settings, self.app_data_dir)
         self.project_var.set(f"{picker.selected.name} (id {picker.selected.id})")
+        if hasattr(self, "_category_grid"):
+            self._refresh_category_grid()
         self.preview = None
         self.status_var.set("Project updated")
         if self.current_view == "preview" and self.reviewer and self.settings.output_root:

@@ -31,12 +31,14 @@ import socket
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 import urllib.request
 from urllib.parse import urlparse
 
+from .filters import category_label
 from .models import ProjectInfo, ReviewerInfo, SchemaDiagnostic, SourceFile
 from .settings import (
     CANONICAL_CATEGORY_ORDER,
@@ -46,6 +48,14 @@ from .settings import (
     session_token_secret_name,
     user_password_secret_name,
 )
+
+# What a category lookup found, and a sentence the wizard or Settings can show.
+@dataclass
+class CategoryLookup:
+    names: list[str]
+    source: str
+    detail: str
+
 
 log = logging.getLogger(__name__)
 
@@ -106,20 +116,37 @@ def _valid_values_from_field(spec: Any) -> list[str]:
         values = valid.get("value")
     else:
         values = valid
+    return _flatten_category_values(values)
+
+
+# A schema value may be a string, a display map, or {"name": "..."} / {"value": "..."}.
+def _flatten_category_values(values: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(values, dict):
+        for key, item in values.items():
+            text = category_label(item) or category_label(key)
+            if text:
+                found.append(text)
+        return found
     if isinstance(values, str):
-        values = [values]
-    if not isinstance(values, (list, tuple)):
-        return []
-    return [str(item) for item in values if item is not None and str(item).strip()]
+        text = category_label(values)
+        return [text] if text else []
+    if isinstance(values, (list, tuple)):
+        for item in values:
+            text = category_label(item)
+            if text:
+                found.append(text)
+    return found
 
 
-# schema_field_read("Asset", "sg_asset_type") keeps the field name as the top key.
+# schema_field_read("Asset", "sg_asset_type") and the REST {"data": {...}} wrapper.
 def categories_from_schema_payload(payload: Any, field_name: str = "sg_asset_type") -> list[str]:
     if not isinstance(payload, dict):
         return []
-    spec = payload.get(field_name)
+    body = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    spec = body.get(field_name) if isinstance(body, dict) else None
     if not isinstance(spec, dict):
-        spec = payload if "properties" in payload else None
+        spec = body if isinstance(body, dict) and "properties" in body else None
     return _valid_values_from_field(spec)
 
 
@@ -134,15 +161,17 @@ def categories_from_asset_values(summary: Any = None, asset_rows: Any = None) ->
             value = group.get("group_value")
             if value is None or value == "":
                 value = group.get("group_name")
-            if value is not None:
-                found.append(str(value))
+            text = category_label(value)
+            if text:
+                found.append(text)
     if isinstance(asset_rows, list):
         for row in asset_rows:
             if not isinstance(row, dict):
                 continue
             value = row.get("sg_asset_type")
-            if value is not None:
-                found.append(str(value))
+            text = category_label(value)
+            if text:
+                found.append(text)
     return _merge_category_names(found)
 
 
@@ -160,20 +189,20 @@ def categories_from_project_schema(project_schema: Any) -> list[str]:
     return _merge_category_names(found)
 
 
-# Combine the site's schema list, values actually stored on Assets, and any
-# project-level asset-category field. Empty input falls back to the four defaults.
+# Combine the site's schema list and values actually stored on Assets.
+# An empty result stays empty so the UI can say the lookup failed instead of
+# pretending the four built-in names came from Flow.
 def merge_asset_categories(
     schema_payload: Any = None,
     summary: Any = None,
     asset_rows: Any = None,
     project_schema: Any = None,
 ) -> list[str]:
-    names = _merge_category_names(
+    return _merge_category_names(
         categories_from_schema_payload(schema_payload),
         categories_from_asset_values(summary, asset_rows),
         categories_from_project_schema(project_schema),
     )
-    return names or list(CANONICAL_CATEGORY_ORDER)
 
 
 # Abstract read-only interface implemented by LiveFlowClient and MockFlowClient.
@@ -210,6 +239,15 @@ class FlowClient(ABC):
     def list_asset_categories(self) -> list[str]:
         """Return Flow asset category names. The default is the four built-in names."""
         return list(CANONICAL_CATEGORY_ORDER)
+
+    # Status plus names. The UI shows `detail` instead of a silent fallback list.
+    def lookup_asset_categories(self) -> CategoryLookup:
+        names = self.list_asset_categories()
+        return CategoryLookup(
+            names=list(names),
+            source="client",
+            detail=f"{len(names)} asset categories.",
+        )
 
     # Same list as list_asset_categories(). Both names are part of the client contract.
     def list_categories(self) -> list[str]:
@@ -533,43 +571,76 @@ class LiveFlowClient(FlowClient):
         except Exception as exc:
             return False, str(exc), None
 
-    # Asset.sg_asset_type valid_values, plus distinct stored values, plus a project
-    # category field when the site has one. Connection or schema failures use the defaults.
-    def list_asset_categories(self) -> list[str]:
+    # Asset.sg_asset_type from the schema (site list and, when a project is selected,
+    # that project's override) plus the distinct values stored on that project's Assets.
+    # A failed or empty lookup does not invent the four built-in names.
+    def lookup_asset_categories(self) -> CategoryLookup:
         try:
             sg = self._connect_transport()
-        except Exception:
+        except Exception as exc:
             log.debug("Asset category lookup skipped; Flow is not connected", exc_info=True)
-            return list(CANONICAL_CATEGORY_ORDER)
-        schema_payload: Any = {}
+            return CategoryLookup(
+                names=[],
+                source="unavailable",
+                detail=f"Could not load categories from Flow: {exc}",
+            )
+        project_entity = None
+        project_filters: list[Any] = []
+        if self.settings.project_id:
+            project_entity = {"type": "Project", "id": int(self.settings.project_id)}
+            project_filters = [["project", "is", project_entity]]
+        schema_parts: list[Any] = []
         summary: Any = None
         rows: Any = None
-        project_schema: Any = None
-        try:
-            schema_payload = sg.schema_field_read("Asset", "sg_asset_type") or {}
-        except Exception:
-            log.debug("schema_field_read(Asset, sg_asset_type) failed", exc_info=True)
-            schema_payload = {}
+        errors: list[str] = []
+        for project in (project_entity, None) if project_entity else (None,):
+            try:
+                if project is None:
+                    schema_parts.append(sg.schema_field_read("Asset", "sg_asset_type") or {})
+                else:
+                    schema_parts.append(sg.schema_field_read("Asset", "sg_asset_type", project) or {})
+            except TypeError:
+                try:
+                    schema_parts.append(sg.schema_field_read("Asset", "sg_asset_type") or {})
+                except Exception as exc:
+                    errors.append(str(exc))
+            except Exception as exc:
+                log.debug("schema_field_read(Asset, sg_asset_type) failed", exc_info=True)
+                errors.append(str(exc))
         try:
             summary = sg.summarize(
                 "Asset",
-                [],
+                project_filters,
                 [{"field": "id", "type": "count"}],
                 grouping=[{"field": "sg_asset_type", "type": "exact", "direction": "asc"}],
             )
-        except Exception:
+        except Exception as exc:
             log.debug("Asset category summarize failed; trying find()", exc_info=True)
+            errors.append(str(exc))
             try:
-                rows = sg.find("Asset", [], ["sg_asset_type"])
-            except Exception:
+                rows = sg.find("Asset", project_filters, ["sg_asset_type"])
+            except Exception as find_exc:
                 log.debug("Asset category find() failed", exc_info=True)
+                errors.append(str(find_exc))
                 rows = None
-        try:
-            project_schema = sg.schema_field_read("Project") or {}
-        except Exception:
-            log.debug("Project schema read failed while listing categories", exc_info=True)
-            project_schema = None
-        return merge_asset_categories(schema_payload, summary, rows, project_schema)
+        names: list[str] = []
+        for part in schema_parts:
+            names.extend(categories_from_schema_payload(part))
+        names = _merge_category_names(names, categories_from_asset_values(summary, rows))
+        project_bit = f" for project {self.settings.project_id}" if self.settings.project_id else ""
+        if names:
+            detail = (
+                f"Loaded {len(names)} categories from Flow Asset.sg_asset_type{project_bit}."
+            )
+            return CategoryLookup(names=names, source="flow", detail=detail)
+        if errors:
+            detail = "Could not load categories from Flow: " + errors[0]
+        else:
+            detail = f"Flow returned no sg_asset_type values{project_bit}."
+        return CategoryLookup(names=[], source="unavailable", detail=detail)
+
+    def list_asset_categories(self) -> list[str]:
+        return self.lookup_asset_categories().names
 
     # Fetch all non-template Flow Projects sorted alphabetically by name.
     def list_projects(self) -> list[ProjectInfo]:
@@ -1174,7 +1245,7 @@ class LiveFlowClient(FlowClient):
             if isinstance(ent, dict) and ent.get("type") == "Asset" and ent.get("id"):
                 asset_rec = assets_by_id.get(int(ent["id"]))
                 if asset_rec:
-                    v["_asset_category"] = str(asset_rec.get("sg_asset_type") or "")
+                    v["_asset_category"] = category_label(asset_rec.get("sg_asset_type"))
                     v["_asset_code"] = str(asset_rec.get("code") or ent.get("name") or "")
 
             tref = v.get("sg_task")

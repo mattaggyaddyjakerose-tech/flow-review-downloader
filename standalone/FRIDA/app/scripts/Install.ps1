@@ -946,14 +946,7 @@ Write-Host ""
 Report-InstallProgress 100 "Installation complete"
 if (-not $NoLaunch) {
     Write-Info "Starting FRIDA..."
-    $launchArgs = @()
-    if (-not (Test-Path -LiteralPath $settingsPath)) {
-        $launchArgs = @("--first-run")
-    }
-    $launchArguments = "-m flow_review_downloader"
-    if ($launchArgs.Count -gt 0) {
-        $launchArguments = $launchArguments + " " + ($launchArgs -join " ")
-    }
+    $launchArguments = "-m flow_review_downloader --first-run"
     Start-HiddenProcess -FilePath $shortcutTarget -Arguments $launchArguments -WorkingDirectory $InstallRoot -Environment @{ PYTHONPATH = $InstallRoot }
 }
 }

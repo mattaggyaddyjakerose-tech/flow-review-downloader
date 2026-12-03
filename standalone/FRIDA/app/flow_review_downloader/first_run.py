@@ -27,17 +27,21 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import Callable, Optional
 
+from .filters import DEFAULT_CATEGORY_ALIASES, categories_match
 from .flow_client import LiveFlowClient
 from .models import ProjectInfo, ReviewerInfo
 from .settings import (
     CANONICAL_CATEGORY_ORDER,
     COMMON_SEARCH_EXTENSIONS,
     AppSettings,
+    clear_session_token,
+    has_session_token,
     normalize_allowed_extensions,
     normalize_enabled_categories,
     save_settings,
     script_api_key_secret_name,
     settings_look_configured,
+    categories_follow_historical_default,
     store_secret,
 )
 
@@ -106,6 +110,7 @@ def build_first_run_settings(base: AppSettings, choices: FirstRunChoices) -> App
     if choices.signed_in_user_name:
         settings.signed_in_user_name = choices.signed_in_user_name
     settings.enabled_categories = normalize_enabled_categories(choices.enabled_categories)
+    settings.categories_configured = True
     settings.treat_props_as_items = bool(choices.treat_props_as_items)
     settings.allowed_extensions = normalize_allowed_extensions(choices.allowed_extensions) or [".mb", ".spp"]
     settings.project_id = choices.project_id
@@ -150,15 +155,14 @@ def probe_flow_connection(settings: AppSettings, secret: str = "") -> FlowDirect
 
 # Names that start checked when the site list has not been customized yet.
 def _default_checked_names(available: list[str], saved: list[str]) -> set[str]:
-    saved_keys = {
-        " ".join(str(item).strip().lower().replace("_", " ").replace("-", " ").split())
-        for item in saved
-        if str(item).strip()
-    }
     return {
         name
         for name in available
-        if " ".join(name.strip().lower().replace("_", " ").replace("-", " ").split()) in saved_keys
+        if any(
+            categories_match(name, str(item), DEFAULT_CATEGORY_ALIASES)
+            for item in saved
+            if str(item).strip()
+        )
     }
 
 
@@ -403,12 +407,24 @@ class FirstRunWizard(tk.Toplevel):
 
         self.session_frame = ttk.Frame(frame)
         self.session_frame.pack(fill=tk.X, pady=(4, 0))
+        self.session_status_var = tk.StringVar(value="")
+        ttk.Label(self.session_frame, textvariable=self.session_status_var, wraplength=520).pack(
+            anchor=tk.W, pady=(0, 4)
+        )
+        session_buttons = ttk.Frame(self.session_frame)
+        session_buttons.pack(anchor=tk.W)
         self.signin_btn = ttk.Button(
-            self.session_frame,
+            session_buttons,
             text="Sign in with Autodesk ID...",
             command=self._on_sign_in,
         )
-        self.signin_btn.pack(anchor=tk.W)
+        self.signin_btn.pack(side=tk.LEFT)
+        self.signout_btn = ttk.Button(
+            session_buttons,
+            text="Sign out",
+            command=self._on_sign_out,
+        )
+        self.signout_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         self.script_frame = ttk.Frame(frame)
         self.script_frame.pack(fill=tk.X, pady=(4, 0))
@@ -448,6 +464,10 @@ class FirstRunWizard(tk.Toplevel):
             ),
             wraplength=560,
         ).pack(anchor=tk.W, pady=(0, 8))
+        self.category_status_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=self.category_status_var, wraplength=560).pack(
+            anchor=tk.W, pady=(0, 6)
+        )
         self._category_grid = CategoryCheckGrid(frame, height=150)
         self._category_grid.pack(fill=tk.BOTH, expand=True)
         self.props_var = tk.BooleanVar(value=bool(self._base.treat_props_as_items))
@@ -465,15 +485,25 @@ class FirstRunWizard(tk.Toplevel):
 
     # Load categories from Demo mode or the connected site, keeping current checks.
     def _refresh_category_grid(self) -> None:
-        names = self._fetch_category_names()
-        if self._category_grid.vars:
+        names, detail = self._fetch_category_listing()
+        if hasattr(self, "category_status_var"):
+            self.category_status_var.set(detail)
+        previous = list(self._category_grid.vars)
+        follow_default = categories_follow_historical_default(self._base)
+        if previous:
             selected = self._category_grid.selected()
+            if follow_default:
+                for name in names:
+                    if name not in previous and name not in selected:
+                        selected.append(name)
+        elif follow_default:
+            selected = list(names)
         else:
             selected = normalize_enabled_categories(self._base.enabled_categories)
         self._category_grid.set_categories(names, selected)
 
-    # Ask the active client for category names. Failures keep the four defaults.
-    def _fetch_category_names(self) -> list[str]:
+    # Ask the active client for category names and a status sentence.
+    def _fetch_category_listing(self) -> tuple[list[str], str]:
         from .mock_flow_client import MockFlowClient
 
         choices = self.collect_choices()
@@ -488,10 +518,10 @@ class FirstRunWizard(tk.Toplevel):
                     build_first_run_settings(self._base, choices),
                     secret_override=choices.script_key or None,
                 )
-            names = client.list_asset_categories()
-        except Exception:
-            names = []
-        return names or list(CANONICAL_CATEGORY_ORDER)
+            lookup = client.lookup_asset_categories()
+            return list(lookup.names), lookup.detail
+        except Exception as exc:
+            return [], f"Could not load categories from Flow: {exc}"
 
     # Step 3: allowed payload suffixes. .mb and .spp start checked.
     def _build_extension_step(self) -> ttk.Frame:
@@ -543,7 +573,7 @@ class FirstRunWizard(tk.Toplevel):
         self.project_var = tk.StringVar(value=self._base.project_name or "")
         self.project_combo = ttk.Combobox(project_row, textvariable=self.project_var)
         self.project_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.project_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_project_from_combo())
+        self.project_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_project_selected())
 
         user_row = ttk.Frame(frame)
         user_row.pack(fill=tk.X, pady=3)
@@ -578,16 +608,54 @@ class FirstRunWizard(tk.Toplevel):
         self.script_name_entry.configure(state=live)
         self.script_key_entry.configure(state=live)
         self.test_btn.configure(state=tk.NORMAL)
-        if demo or method != "session":
-            self.signin_btn.configure(state=tk.DISABLED)
-        else:
-            self.signin_btn.configure(state=tk.NORMAL)
+        self._refresh_session_status()
         if method == "script" and not demo:
             self.session_frame.pack_forget()
             self.script_frame.pack(fill=tk.X, pady=(4, 0))
         else:
             self.script_frame.pack_forget()
             self.session_frame.pack(fill=tk.X, pady=(4, 0))
+
+    # Show whether an Autodesk ID session is already stored for this Flow site.
+    def _refresh_session_status(self) -> None:
+        demo = bool(self.demo_var.get())
+        method = (self.auth_var.get() or "session").strip().lower()
+        if demo or method != "session":
+            self.session_status_var.set("Autodesk ID is used when Demo mode is off.")
+            self.signin_btn.configure(text="Sign in with Autodesk ID...", state=tk.DISABLED)
+            self.signout_btn.configure(state=tk.DISABLED)
+            return
+        site = self.site_var.get().strip()
+        signed_in = bool(site) and has_session_token(site)
+        if signed_in:
+            who = self._signed_in_name or self._base.signed_in_user_name or self._base.user_login
+            if who:
+                self.session_status_var.set(
+                    f"Signed in as {who} (session saved in OS credential storage)"
+                )
+            else:
+                self.session_status_var.set("Autodesk ID session saved in OS credential storage")
+            self.signin_btn.configure(text="Re-authenticate with Autodesk ID...", state=tk.NORMAL)
+            self.signout_btn.configure(state=tk.NORMAL)
+        else:
+            self.session_status_var.set("Not signed in yet")
+            self.signin_btn.configure(text="Sign in with Autodesk ID...", state=tk.NORMAL)
+            self.signout_btn.configure(state=tk.DISABLED)
+
+    # Drop the saved Autodesk ID session for the site in the URL field.
+    def _on_sign_out(self) -> None:
+        site = self.site_var.get().strip()
+        if site:
+            clear_session_token(site)
+        self._signed_in_name = ""
+        self._user_login = ""
+        self._sync_flow_controls()
+        self.connection_var.set("Signed out")
+
+    # A project choice reloads that project's sg_asset_type values into the check grid.
+    def _on_project_selected(self) -> None:
+        self._sync_project_from_combo()
+        self._refresh_category_grid()
 
     # Pack the requested step and swap Next for Finish on the last one.
     def show_step(self, index: int) -> None:
