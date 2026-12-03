@@ -1,9 +1,12 @@
-"""v18 tests: single-window layout, pending reviews, existing-file retrieve, and the standalone package.
+"""Window tests: single-window layout, pending reviews, existing-file retrieve, and the standalone package.
 
 Purpose:
-    Covers the FRIDA 1.0.9 behavior that is easy to prove without a live Flow site:
-    centering math, auto-preview readiness, the in-window Thinking overlay and
-    Settings/Preview switch, always listing earlier pending reviews, unchecking
+    Covers the FRIDA 1.0.10 behavior that is easy to prove without a live Flow site:
+    centering math, auto-preview readiness, the Searching overlay (headline,
+    FRIDA-brown spinner, translucent scrim or card-only fallback) and
+    Settings/Preview switch (centered mode badge, Settings on the Preview
+    header, Preview and Save & Preview on the Settings header, no blue
+    banner, no Settings button on the Preview search bar), always listing earlier pending reviews, unchecking
     files that already exist, overwriting a file the user checked again, the
     standalone folder layout, hidden uninstall launch, and 7-bit ASCII text.
 
@@ -24,11 +27,16 @@ from flow_review_downloader.download_manager import (
     plan_destination_names,
 )
 from flow_review_downloader.models import AssetRef, ProjectInfo, SourceFile, SourceKind, TransferStatus, VersionRef
-from flow_review_downloader.paths import atomic_replace
+from flow_review_downloader.paths import atomic_replace, review_folder_name
 from flow_review_downloader.settings import AppSettings
 from flow_review_downloader.ui import (
-    SPI_GETWORKAREA,
+    SEARCHING_HEADLINE,
+    SEARCHING_SCRIM_ALPHA,
+    SEARCHING_SPINNER_COLOR,
+    SEARCHING_SPINNER_TRACK,
     ThinkingOverlay,
+    SPI_GETWORKAREA,
+    alpha_value_matches,
     center_rect_in_work_area,
     is_auto_preview_ready,
     windows_primary_work_area,
@@ -104,19 +112,71 @@ def test_auto_preview_readiness_rules():
     assert is_auto_preview_ready(script, session_present=False) is True
 
 
-# The Thinking card covers its parent, keeps a spinner timer, and removes both on hide.
-def test_thinking_overlay_show_and_hide():
+# A reported alpha of 1.0 is not translucency. An exact 0.42 read-back is.
+def test_alpha_readback_must_match_the_requested_scrim():
+    assert alpha_value_matches(SEARCHING_SCRIM_ALPHA, SEARCHING_SCRIM_ALPHA) is True
+    assert alpha_value_matches(SEARCHING_SCRIM_ALPHA, 1.0) is False
+    assert alpha_value_matches(SEARCHING_SCRIM_ALPHA, "nope") is False
+    assert SEARCHING_SCRIM_ALPHA == 0.42
+    assert SEARCHING_SPINNER_COLOR == "#B17241"
+    assert SEARCHING_SPINNER_TRACK == "#E9DACB"
+    assert SEARCHING_HEADLINE == "Searching..."
+
+
+# Outlines of the spinner track and the spinning arc.
+def _spinner_outlines(overlay: ThinkingOverlay) -> list[str]:
+    assert overlay.canvas is not None
+    return [str(overlay.canvas.itemcget(item, "outline")) for item in overlay.canvas.find_withtag("spin")]
+
+
+# True when some child is place()'d across the whole main window (the old opaque cover).
+def _has_full_place_cover(root: tk.Misc) -> bool:
+    for child in root.winfo_children():
+        info_fn = getattr(child, "place_info", None)
+        if info_fn is None:
+            continue
+        try:
+            info = info_fn()
+        except tk.TclError:
+            continue
+        if info.get("relwidth") in ("1", "1.0") and info.get("relheight") in ("1", "1.0"):
+            return True
+    return False
+
+
+# The Searching card is centered on the main window's client rectangle.
+def _assert_card_centered(root: tk.Misc, overlay: ThinkingOverlay, tolerance: int = 8) -> None:
+    assert overlay.card is not None
+    card_cx = overlay.card.winfo_rootx() + overlay.card.winfo_width() / 2
+    card_cy = overlay.card.winfo_rooty() + overlay.card.winfo_height() / 2
+    root_cx = root.winfo_rootx() + root.winfo_width() / 2
+    root_cy = root.winfo_rooty() + root.winfo_height() / 2
+    assert abs(card_cx - root_cx) <= tolerance
+    assert abs(card_cy - root_cy) <= tolerance
+
+
+# Fallback path: no solid full-window cover, Searching... headline, FRIDA-brown wheel, clean hide.
+def test_searching_overlay_fallback_card_show_and_hide():
     root = tk.Tk()
     root.geometry("400x300+40+40")
     try:
-        overlay = ThinkingOverlay(root, on_cancel=lambda: None)
+        overlay = ThinkingOverlay(root, on_cancel=lambda: None, translucent=False)
+        before = set(root.winfo_children())
         overlay.show("Checking file sizes")
         root.update()
         assert overlay.winfo_ismapped()
-        assert overlay.status_var.get() == "Thinking..."
+        assert overlay.status_var.get() == "Searching..."
         assert overlay.detail_var.get() == "Checking file sizes"
         assert overlay._running is True
         assert overlay._after_id is not None
+        assert overlay.scrim is None
+        assert overlay.uses_translucent_scrim is False
+        assert overlay._grabbed is True
+        assert not _has_full_place_cover(root)
+        outlines = [color.lower() for color in _spinner_outlines(overlay)]
+        assert SEARCHING_SPINNER_COLOR.lower() in outlines
+        assert SEARCHING_SPINNER_TRACK.lower() in outlines
+        _assert_card_centered(root, overlay)
         overlay.set_status("Inspecting ZIP archives")
         assert overlay.detail_var.get() == "Inspecting ZIP archives"
         overlay.hide()
@@ -124,8 +184,185 @@ def test_thinking_overlay_show_and_hide():
         assert not overlay.winfo_ismapped()
         assert overlay._running is False
         assert overlay._after_id is None
+        assert overlay.card is None
+        assert overlay.scrim is None
+        assert set(root.winfo_children()) == before
     finally:
         root.destroy()
+
+
+# Translucent path: scrim tracks the client area, card stays opaque and centered, hide destroys both.
+def test_searching_overlay_scrim_syncs_and_tears_down():
+    root = tk.Tk()
+    root.geometry("500x340+20+24")
+    try:
+        overlay = ThinkingOverlay(root, on_cancel=lambda: None, translucent=True)
+        overlay.show("Querying the Flow review queue")
+        root.update()
+        assert overlay.uses_translucent_scrim is True
+        assert overlay.scrim is not None
+        assert overlay.scrim_alpha_requested == SEARCHING_SCRIM_ALPHA
+        assert overlay.scrim.winfo_width() == root.winfo_width()
+        assert overlay.scrim.winfo_height() == root.winfo_height()
+        assert overlay.scrim.winfo_rootx() == root.winfo_rootx()
+        assert overlay.scrim.winfo_rooty() == root.winfo_rooty()
+        assert overlay._grabbed is False
+        _assert_card_centered(root, overlay)
+        try:
+            card_alpha = float(overlay.card.attributes("-alpha"))  # type: ignore[union-attr]
+        except tk.TclError:
+            card_alpha = 1.0
+        assert card_alpha > 0.9
+
+        root.geometry("640x420+90+70")
+        root.update()
+        assert overlay.scrim is not None
+        assert overlay.scrim.winfo_width() == root.winfo_width()
+        assert overlay.scrim.winfo_height() == root.winfo_height()
+        assert overlay.scrim.winfo_rootx() == root.winfo_rootx()
+        assert overlay.scrim.winfo_rooty() == root.winfo_rooty()
+        _assert_card_centered(root, overlay)
+
+        root.withdraw()
+        root.update()
+        assert overlay._suspended is True
+        assert overlay.scrim is not None
+        assert not overlay.scrim.winfo_ismapped()
+        assert overlay.card is not None
+        assert not overlay.card.winfo_ismapped()
+
+        root.deiconify()
+        root.update()
+        assert overlay.winfo_ismapped() is True
+        assert overlay.scrim is not None
+        assert overlay.scrim.winfo_width() == root.winfo_width()
+        assert overlay.scrim.winfo_rootx() == root.winfo_rootx()
+
+        overlay.hide()
+        root.update()
+        assert overlay.scrim is None
+        assert overlay.card is None
+        assert overlay._running is False
+        assert overlay._after_id is None
+    finally:
+        root.destroy()
+
+
+# Closing the main window cancels the spinner and drops the overlay windows.
+def test_searching_overlay_cleans_up_when_the_main_window_closes():
+    root = tk.Tk()
+    root.geometry("360x240+15+15")
+    overlay = ThinkingOverlay(root, on_cancel=lambda: None, translucent=False)
+    overlay.show("Checking file sizes")
+    root.update()
+    assert overlay._after_id is not None
+    root.destroy()
+    assert overlay._running is False
+    assert overlay._after_id is None
+    assert overlay.card is None
+    assert overlay.scrim is None
+
+
+# Every button caption under a widget, including buttons on a notebook tab that is not selected.
+def _button_texts(widget: tk.Misc) -> list[str]:
+    texts: list[str] = []
+
+    # Visit every descendant. Mapping does not matter; the tab that owns the button does.
+    def walk(node: tk.Misc) -> None:
+        if node.winfo_class() in ("TButton", "Button"):
+            texts.append(str(node.cget("text")))
+        for child in node.winfo_children():
+            walk(child)
+
+    walk(widget)
+    return texts
+
+
+# Button captions currently mapped under a widget (hidden views and pack_forget do not count).
+def _mapped_button_texts(widget: tk.Misc) -> list[str]:
+    texts: list[str] = []
+
+    # Visit every descendant. A packed-away button is not mapped, so it is not counted.
+    def walk(node: tk.Misc) -> None:
+        if node.winfo_class() in ("TButton", "Button") and node.winfo_ismapped():
+            texts.append(str(node.cget("text")))
+        for child in node.winfo_children():
+            walk(child)
+
+    walk(widget)
+    return texts
+
+
+# The LIVE/DEMO badge stays mapped and sits on the header's horizontal center.
+def _assert_badge_centered(app) -> None:
+    app.root.update_idletasks()
+    assert app.mode_label.winfo_ismapped()
+    text = str(app.demo_var.get())
+    assert text.startswith("LIVE") or "DEMO" in text
+    badge_mid = app.mode_label.winfo_rootx() + app.mode_label.winfo_width() / 2
+    header_mid = app.header.winfo_rootx() + app.header.winfo_width() / 2
+    assert abs(badge_mid - header_mid) <= 8
+
+
+# Settings has no blue Back to Preview banner. That control is gone.
+def _assert_no_blue_banner(app) -> None:
+    assert not hasattr(app, "back_btn")
+    assert "Back to Preview" not in _mapped_button_texts(app.root)
+
+    # Any leftover full-width banner would still carry the old blue background.
+    def walk(node: tk.Misc) -> None:
+        try:
+            bg = str(node.cget("bg")).lower()
+        except tk.TclError:
+            bg = ""
+        assert bg != "#1f6feb"
+        for child in node.winfo_children():
+            walk(child)
+
+    walk(app.settings_view)
+
+
+# Settings header is Preview then Save & Preview, with the mode badge centered.
+def _assert_settings_header(app) -> None:
+    assert app.current_view == "settings"
+    assert app.settings_view.winfo_ismapped()
+    assert not app.preview_view.winfo_ismapped()
+    assert app.nav_preview.winfo_ismapped()
+    assert app.nav_save.winfo_ismapped()
+    assert not app.nav_settings.winfo_ismapped()
+    assert app.nav_save.winfo_rootx() > app.nav_preview.winfo_rootx()
+    assert str(app.nav_save.master) == str(app.header_nav)
+    mapped = _mapped_button_texts(app.root)
+    assert mapped.count("Save & Preview") == 1
+    assert mapped.count("Preview") == 1
+    assert "Settings" not in mapped
+    assert "Test Connection" not in _button_texts(app.settings_notebook.nametowidget(app.settings_notebook.tabs()[0]))
+    assert not hasattr(app.settings_form, "save_btn")
+    _assert_badge_centered(app)
+    _assert_no_blue_banner(app)
+
+
+# Preview shows a single header Settings button and no Preview or Save button.
+def _assert_preview_header(app) -> None:
+    assert app.current_view == "preview"
+    assert app.preview_view.winfo_ismapped()
+    assert not app.settings_view.winfo_ismapped()
+    assert app.nav_settings.winfo_ismapped()
+    assert not app.nav_preview.winfo_ismapped()
+    assert not app.nav_save.winfo_ismapped()
+    mapped = _mapped_button_texts(app.root)
+    assert mapped.count("Settings") == 1
+    assert "Preview" not in mapped
+    assert "Save & Preview" not in mapped
+    bar = [
+        str(child.cget("text"))
+        for child in app.preview_tools.winfo_children()
+        if child.winfo_class() in ("TButton", "Button")
+    ]
+    assert bar == ["Select all", "Deselect all", "Refresh"]
+    assert not hasattr(app, "preview_settings_btn")
+    _assert_badge_centered(app)
+    _assert_no_blue_banner(app)
 
 
 # First-run settings open Settings. Preview and the three section labels stay in the same window.
@@ -142,9 +379,16 @@ def test_view_switch_and_settings_sections(tmp_path: Path):
             pass
         assert app.current_view == "settings"
         labels = [app.settings_notebook.tab(tab, "text") for tab in app.settings_notebook.tabs()]
-        assert labels == ["Settings", "Exclusions & Diagnostics", "Diagnostics"]
+        assert labels == ["Settings", "Exclusions", "Diagnostics"]
         assert "(" not in labels[1]
-        assert app.back_btn.cget("text") == "Back to Preview"
+        checked = [ext for ext, var in app._ext_vars.items() if var.get()]
+        assert checked == [".mb", ".spp"]
+        assert app.custom_ext_var.get() == ""
+        app._ext_vars[".png"].set(True)
+        app._ext_vars[".mp4"].set(True)
+        app.custom_ext_var.set(".usd, .abc")
+        assert app.collect_allowed_extensions() == [".mb", ".spp", ".png", ".mp4", ".usd", ".abc"]
+        _assert_settings_header(app)
         app._show_view("preview")
         root.update()
         assert app.current_view == "preview"
@@ -156,6 +400,69 @@ def test_view_switch_and_settings_sections(tmp_path: Path):
         assert app.settings_view.winfo_ismapped()
         # The old separate scan dialog and the earlier-pending checkbox are gone.
         assert not hasattr(app, "overdue_var")
+    finally:
+        root.destroy()
+
+
+# Run a scan worker on the caller so Tk after() callbacks stay on the test thread.
+class _InlineThread:
+    # Capture the same arguments threading.Thread accepts for a scan worker.
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs or {}
+
+    # Run the worker now, on the caller, instead of starting a real thread.
+    def start(self) -> None:
+        if self._target is not None:
+            self._target(*self._args, **self._kwargs)
+
+
+# Turn a blocking dialog into an assertion so a failed save or scan cannot hang.
+def _fail_dialog(*args, **_kwargs):
+    raise AssertionError(f"unexpected dialog: {args}")
+
+
+# Header Settings is the only Settings button on Preview. Preview and Save & Preview both return.
+def test_preview_hides_noop_nav_and_settings_round_trip(tmp_path: Path, monkeypatch):
+    from flow_review_downloader.ui import AppController
+    import flow_review_downloader.ui as ui_mod
+
+    monkeypatch.setattr(ui_mod.messagebox, "showerror", _fail_dialog)
+    monkeypatch.setattr(ui_mod.messagebox, "showwarning", _fail_dialog)
+    monkeypatch.setattr(ui_mod.threading, "Thread", _InlineThread)
+
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        # Settings is showing: Preview and Save & Preview, no Settings button, badge centered.
+        _assert_settings_header(app)
+
+        app.nav_preview.invoke()
+        root.update()
+        _assert_preview_header(app)
+
+        app.nav_settings.invoke()
+        root.update()
+        _assert_settings_header(app)
+
+        # A complete demo setup lets Save & Preview leave Settings and open the table.
+        form = app.settings_form
+        form._settings.project_id = 1001
+        form._settings.project_name = "Demo Game"
+        form._settings.reviewer_id = 42
+        form._settings.reviewer_name = "Alex Reviewer"
+        form.out_var.set(str(tmp_path / "reviews"))
+        form.tz_var.set("UTC")
+        app.nav_save.invoke()
+        root.update()
+        _assert_preview_header(app)
+        _assert_badge_centered(app)
     finally:
         root.destroy()
 
@@ -184,10 +491,10 @@ def test_configured_demo_opens_preview_and_scans(tmp_path: Path):
         app = AppController(root, appdata)
         root.update()
         # Ready settings skip the Start gate: Preview is already showing and the
-        # Thinking overlay is up before the deferred startup callback runs.
+        # Searching card is up before the deferred startup callback runs.
         assert app.current_view == "preview"
         assert app.thinking.winfo_ismapped()
-        assert app.thinking.status_var.get() == "Thinking..."
+        assert app.thinking.status_var.get() == "Searching..."
         assert app.downloads.status_var.get().startswith("Ready.")
         try:
             root.after_cancel(app._startup_after)
@@ -197,9 +504,241 @@ def test_configured_demo_opens_preview_and_scans(tmp_path: Path):
         root.destroy()
 
 
+# Today sits left of the date, then Destination, then the Fetch_ path. No "Review date:" label.
+def test_destination_button_sits_left_of_the_fetch_path(tmp_path: Path):
+    from flow_review_downloader.ui import AppController
+
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        app._show_view("preview")
+        app.settings.output_root = str(tmp_path / "reviews")
+        app._refresh_dest_preview()
+        root.update()
+
+        meta_labels = []
+        for child in app.date_entry.master.winfo_children():
+            if child.winfo_class() not in ("TLabel", "Label"):
+                continue
+            meta_labels.append(str(child.cget("text")))
+        assert "Destination:" not in meta_labels
+        assert "Review date:" not in meta_labels
+        assert app.today_btn.winfo_rootx() < app.date_entry.winfo_rootx()
+        assert app.date_entry.winfo_rootx() < app.folder_btn.winfo_rootx() < app.dest_label.winfo_rootx()
+        assert app.folder_btn.cget("text") == "Destination"
+        assert "Change folder" not in _mapped_button_texts(app.root)
+        expected = review_folder_name(app._parse_date())
+        assert expected.startswith("Fetch_")
+        assert app.dest_var.get().endswith(expected)
+    finally:
+        root.destroy()
+
+
+# The title bar names FRIDA without a version. The in-window header does not repeat that title.
+def test_titlebar_omits_version_and_header_has_no_duplicate_title(tmp_path: Path):
+    from flow_review_downloader.ui import WINDOW_TITLE, AppController, hide_titlebar_icon
+
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        assert root.title() == WINDOW_TITLE
+        assert root.title() == "FRIDA - Flow Review Item Download Assistant"
+        assert __version__ not in root.title()
+        hide_titlebar_icon(root)
+        header_labels = _button_texts(app.header)
+        assert "FRIDA" not in header_labels
+        for child in app.header.winfo_children():
+            if child.winfo_class() in ("TLabel", "Label"):
+                assert "Flow Review" not in str(child.cget("text"))
+        assert __version__ in app.diag_text.get("1.0", tk.END)
+        assert app.mode_label.winfo_ismapped()
+    finally:
+        root.destroy()
+
+
+# Preview stacks the lead buttons beside the avatar, and FETCH! uses the sampled blue when a file is checked.
+def test_preview_stack_and_fetch_swatch(tmp_path: Path):
+    from flow_review_downloader.ui import (
+        AVATAR_SIZE,
+        FETCH_IDLE_BG,
+        FETCH_READY_BG,
+        FETCH_READY_FG,
+        AppController,
+    )
+
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        app._show_view("preview")
+        root.update()
+
+        assert app._avatar_photo.width() == AVATAR_SIZE
+        assert app._avatar_photo.height() == AVATAR_SIZE
+        assert app.avatar_label.winfo_rootx() < app.project_btn.winfo_rootx()
+        assert app.project_btn.winfo_rooty() < app.reviewer_btn.winfo_rooty() < app.today_btn.winfo_rooty()
+        assert app.today_btn.winfo_rooty() < app.preview_tools.winfo_rooty()
+        assert abs(app.project_btn.winfo_rootx() - app.reviewer_btn.winfo_rootx()) <= 2
+        assert abs(app.reviewer_btn.winfo_rootx() - app.today_btn.winfo_rootx()) <= 2
+        assert abs(app.project_btn.winfo_width() - app.reviewer_btn.winfo_width()) <= 2
+        assert abs(app.reviewer_btn.winfo_width() - app.today_btn.winfo_width()) <= 2
+        preview_labels = []
+
+        # The old "Review date:" caption is gone from Preview. Settings still has its own date field.
+        def walk(node: tk.Misc) -> None:
+            if node.winfo_class() in ("TLabel", "Label"):
+                preview_labels.append(str(node.cget("text")))
+            for child in node.winfo_children():
+                walk(child)
+
+        walk(app.preview_view)
+        assert "Review date:" not in preview_labels
+        bar = [
+            str(child.cget("text"))
+            for child in app.preview_tools.winfo_children()
+            if child.winfo_class() in ("TButton", "Button")
+        ]
+        assert bar == ["Select all", "Deselect all", "Refresh"]
+
+        assert app.fetch_btn.winfo_class() == "Button"
+        assert app.fetch_btn.cget("text") == "FETCH!"
+        assert app.fetch_btn.winfo_rootx() > app.project_btn.winfo_rootx()
+        assert app.fetch_btn.winfo_rooty() < app.tree.winfo_rooty()
+        assert str(app.fetch_btn.cget("state")) == "disabled"
+        assert app.fetch_btn.cget("bg").lower() == FETCH_IDLE_BG.lower()
+        assert FETCH_READY_BG.upper() == "#2593E1"
+
+        src = _source("Rifle", "rifle.mb", "pf:1")
+        app._rows = [src]
+        app.selected = {src.source_id: True}
+        app._scanning = False
+        app._busy_download = False
+        app._apply_fetch_style()
+        assert str(app.fetch_btn.cget("state")) == "normal"
+        assert app.fetch_btn.cget("bg").lower() == FETCH_READY_BG.lower()
+        assert app.fetch_btn.cget("fg").lower() == FETCH_READY_FG.lower()
+        font = str(app.fetch_btn.cget("font")).lower()
+        assert "bold" in font
+
+        app.selected = {src.source_id: False}
+        app._apply_fetch_style()
+        assert str(app.fetch_btn.cget("state")) == "disabled"
+        assert app.fetch_btn.cget("bg").lower() == FETCH_IDLE_BG.lower()
+    finally:
+        root.destroy()
+
+
+# A picked image is copied into AppData, shown immediately, and Revert restores the bundled dog.
+def test_custom_avatar_persists_and_revert_restores_the_default(tmp_path: Path, monkeypatch):
+    from PIL import Image
+
+    from flow_review_downloader.settings import load_settings
+    from flow_review_downloader.ui import AppController, icon_png_path
+    import flow_review_downloader.ui as ui_mod
+
+    bundled_before = icon_png_path().read_bytes()
+    src = tmp_path / "wide-face.png"
+    Image.new("RGB", (180, 40), (20, 180, 40)).save(src)
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        settings_tab = app.settings_notebook.nametowidget(app.settings_notebook.tabs()[0])
+        assert "Replace Avatar..." in _button_texts(settings_tab)
+        assert "Revert to Default" in _button_texts(settings_tab)
+        assert str(app.settings_form.revert_avatar_btn.cget("state")) == "disabled"
+        default_photo = app._avatar_photo
+
+        monkeypatch.setattr(ui_mod.filedialog, "askopenfilename", lambda **_kwargs: str(src))
+        app.settings_form.replace_avatar_btn.invoke()
+        root.update()
+
+        copied = tmp_path / "custom_avatar.png"
+        assert copied.is_file()
+        assert icon_png_path().read_bytes() == bundled_before
+        assert app.settings.custom_avatar_path == str(copied)
+        assert load_settings(tmp_path).custom_avatar_path == str(copied)
+        assert str(app.settings_form.revert_avatar_btn.cget("state")) == "normal"
+        assert app._avatar_photo is not default_photo
+        assert app._avatar_photo.width() == 112
+        assert app._avatar_photo.height() == 112
+
+        app.settings_form.revert_avatar_btn.invoke()
+        root.update()
+        assert app.settings.custom_avatar_path == ""
+        assert load_settings(tmp_path).custom_avatar_path == ""
+        assert not copied.exists()
+        assert str(app.settings_form.revert_avatar_btn.cget("state")) == "disabled"
+        assert icon_png_path().read_bytes() == bundled_before
+        assert app._avatar_photo.width() == 112
+    finally:
+        root.destroy()
+
+
+# Test Connection sits on Diagnostics, immediately left of Run connection diagnostics, and still runs.
+def test_test_connection_lives_on_the_diagnostics_tab(tmp_path: Path, monkeypatch):
+    from flow_review_downloader.ui import AppController
+    import flow_review_downloader.ui as ui_mod
+
+    seen: list[str] = []
+
+    # Record the dialog Test Connection shows in Demo mode instead of blocking on Tk.
+    def _capture_info(_title, message, **_kwargs):
+        seen.append(str(message))
+
+    monkeypatch.setattr(ui_mod.messagebox, "showinfo", _capture_info)
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        settings_tab = app.settings_notebook.nametowidget(app.settings_notebook.tabs()[0])
+        diag_tab = app.settings_notebook.nametowidget(app.settings_notebook.tabs()[2])
+        assert app.settings_notebook.tab(diag_tab, "text") == "Diagnostics"
+        assert "Test Connection" not in _button_texts(settings_tab)
+        assert _button_texts(diag_tab)[:2] == ["Test Connection", "Run connection diagnostics"]
+
+        app.settings_notebook.select(app.settings_notebook.tabs()[2])
+        root.update()
+        assert app.settings_form.test_btn.winfo_ismapped()
+        assert app.diag_run_btn.winfo_ismapped()
+        assert app.settings_form.test_btn.master is app.diag_run_btn.master
+        assert app.settings_form.test_btn.winfo_rootx() < app.diag_run_btn.winfo_rootx()
+
+        # Demo mode disables the button. Enable it only long enough to prove the same command still runs.
+        app.settings_form.test_btn.configure(state=tk.NORMAL)
+        app.settings_form.test_btn.invoke()
+        assert seen
+        assert "Demo mode" in seen[0]
+    finally:
+        root.destroy()
+
+
 # An on-disk review file starts unchecked. A brand-new file stays checked.
 def test_existing_destination_starts_unchecked(tmp_path: Path):
-    folder = tmp_path / "Review_02Dec2026"
+    folder = tmp_path / review_folder_name("02Dec2026")
+    assert folder.name == "Fetch_02Dec2026"
     folder.mkdir()
     existing = _source("Rifle", "rifle.mb", "pf:1")
     fresh = _source("Knife", "knife.spp", "pf:2")
@@ -214,7 +753,8 @@ def test_existing_destination_starts_unchecked(tmp_path: Path):
 
 # Re-checking an existing file and running FETCH replaces the bytes instead of skipping them.
 def test_rechecked_existing_file_is_overwritten(tmp_path: Path):
-    folder = tmp_path / "Review_02Dec2026"
+    folder = tmp_path / review_folder_name("02Dec2026")
+    assert folder.name == "Fetch_02Dec2026"
     src = _source("Rifle", "rifle.mb", "pf:9")
     names = plan_destination_names([src])
     folder.mkdir()
@@ -279,6 +819,7 @@ def test_standalone_folder_layout():
     readme = (PACKAGE / "_ReadMeFirst.txt").read_text(encoding="ascii")
     assert "Unblock" in readme
     assert "Extract All" in readme
+    assert "Fetch_<DDMonYYYY>" in readme
     install_bat = (PACKAGE / "Install.bat").read_text(encoding="ascii")
     assert r"app\scripts\Install.ps1" in install_bat
     uninstall_bat = (PACKAGE / "Uninstall.bat").read_text(encoding="ascii")

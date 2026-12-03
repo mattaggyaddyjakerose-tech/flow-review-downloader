@@ -4,8 +4,9 @@ Purpose:
     One centered main window holds every FRIDA view:
     - Preview: sortable file table stacked above an embedded Downloads pane.
     - Settings: connection, exclusions, and a read-only diagnostics log.
-    - Thinking overlay: an in-window dimmed card with a rotating spinner used
-      for the startup scan and every refresh (no separate scan popup).
+    - Searching overlay: a scan or refresh tints the window with a translucent
+      scrim where window alpha works, or a centered card alone where it does
+      not. The card says "Searching..." and spins a FRIDA-brown wheel.
     When the saved project, reviewer, destination, and sign-in are already
     usable (or Demo mode is ready), FRIDA opens straight into Preview and
     starts the scan. Otherwise it opens the Settings view in the same window.
@@ -13,6 +14,14 @@ Purpose:
     FETCH plays the audio cue immediately and reports progress in the
     Downloads pane. Files already in the day's review folder start unchecked,
     and a manual re-check downloads over them.
+    Refresh re-queries Flow. A review date still following "today" rolls
+    forward after midnight, and the Flow client drops its cached session
+    before the scan so a long-lived window matches a restart.
+    The header holds the centered LIVE/DEMO badge and the view buttons on
+    the right. Preview's right side is Settings. Settings' right side is
+    Preview and Save & Preview. The window title has no version number.
+    Preview stacks Project, Reviewer, Today, and search beside a square
+    avatar, with a large FETCH! button on the right. Settings has no banner.
 
 Connections:
     - Launched by `main.py` via `run_app()`.
@@ -20,6 +29,8 @@ Connections:
       `review_query.py`, `archive_service.py`, and `download_manager.py`.
     - Pure helpers (`center_rect_in_work_area`, `is_auto_preview_ready`,
       `sort_preview_rows`, `play_fetch_sound`) are covered by `tests/`.
+    - Overnight Refresh (pinned date rollover, session reset, table rebuild)
+      is covered by `tests/test_refresh_overnight.py`.
 """
 
 from __future__ import annotations
@@ -39,7 +50,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-from . import APP_FULL_NAME, APP_NAME, __version__
+from . import APP_NAME, __version__
 from .archive_service import eligible_payload_members, list_zip_members
 from .autodesk_auth import (
     AutodeskAuthCancelled,
@@ -74,12 +85,15 @@ from .models import (
 from .paths import format_review_date, resolve_review_destination
 from .review_query import ReviewQueryService
 from .settings import (
+    COMMON_SEARCH_EXTENSIONS,
     AppSettings,
     auth_browser_profile_dir,
     clear_session_token,
+    default_app_data_dir,
     has_session_token,
     load_settings,
     logs_dir,
+    normalize_allowed_extensions,
     save_settings,
     script_api_key_secret_name,
     session_token_secret_name,
@@ -94,6 +108,21 @@ APP_USER_MODEL_ID = "Autodesk.FRIDA.1.0"
 # Win32 SPI_GETWORKAREA: primary monitor rectangle excluding the taskbar.
 SPI_GETWORKAREA = 0x0030
 
+# Title-bar text. The version stays in Diagnostics, not in this string.
+WINDOW_TITLE = "FRIDA - Flow Review Item Download Assistant"
+
+# Square Preview avatar. Custom files are copied into AppData under this name.
+AVATAR_SIZE = 112
+CUSTOM_AVATAR_FILENAME = "custom_avatar.png"
+
+# Sampled from the blue swatch labeled "4" on the v20 tidy-up mockup: rgb(37, 147, 225).
+FETCH_READY_BG = "#2593E1"
+FETCH_READY_FG = "#FFFFFF"
+# About 18% darker than the swatch, used for the active/hover shade.
+FETCH_READY_ACTIVE = "#1E79B8"
+FETCH_IDLE_BG = "#E4E4E4"
+FETCH_IDLE_FG = "#7A7A7A"
+
 
 # Locate the bundled multi-size Windows icon (`assets/FRIDA.ico`) relative to the package root.
 def icon_path() -> Path:
@@ -103,6 +132,71 @@ def icon_path() -> Path:
 # Locate the bundled 256x256 PNG icon (`assets/FRIDA.png`) for Tkinter `iconphoto` support.
 def icon_png_path() -> Path:
     return Path(__file__).resolve().parent.parent / "assets" / "FRIDA.png"
+
+
+# Directory that holds settings.json and a copied custom avatar.
+def _avatar_app_dir(app_data_dir: Optional[Path]) -> Path:
+    return Path(app_data_dir) if app_data_dir else default_app_data_dir()
+
+
+# Bundled FRIDA.png, or the user's copied avatar when that file is still present.
+def resolve_avatar_path(settings: AppSettings, app_data_dir: Optional[Path] = None) -> Path:
+    custom = (settings.custom_avatar_path or "").strip()
+    if custom:
+        path = Path(custom)
+        if path.is_file() and path.resolve() != icon_png_path().resolve():
+            return path
+    return icon_png_path()
+
+
+# True when settings point at a custom avatar file that is not the bundled asset.
+def custom_avatar_active(settings: AppSettings) -> bool:
+    custom = (settings.custom_avatar_path or "").strip()
+    if not custom:
+        return False
+    path = Path(custom)
+    return path.is_file() and path.resolve() != icon_png_path().resolve()
+
+
+# Copy a chosen image to AppData as PNG. Never writes assets/FRIDA.png.
+def save_custom_avatar(source: Path, app_data_dir: Optional[Path]) -> Path:
+    dest_dir = _avatar_app_dir(app_data_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / CUSTOM_AVATAR_FILENAME
+    if dest.resolve() == icon_png_path().resolve():
+        raise ValueError("Refusing to overwrite the bundled FRIDA avatar")
+    saved_with_pillow = False
+    try:
+        from PIL import Image
+
+        with Image.open(source) as im:
+            im.convert("RGBA").save(dest, format="PNG")
+        saved_with_pillow = True
+    except ImportError:
+        saved_with_pillow = False
+    if not saved_with_pillow:
+        if source.suffix.lower() not in {".png", ".gif"}:
+            raise RuntimeError("Pillow is required to import this image type")
+        dest.write_bytes(source.read_bytes())
+    return dest
+
+
+# Scale an image to a square PhotoImage. Pillow crops cleanly; Tk subsamples if Pillow is missing.
+def load_square_photo(path: Path, size: int = AVATAR_SIZE) -> tk.PhotoImage:
+    try:
+        from PIL import Image, ImageOps, ImageTk
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        with Image.open(path) as im:
+            fitted = ImageOps.fit(im.convert("RGBA"), (size, size), resample)
+            return ImageTk.PhotoImage(fitted)
+    except Exception:
+        log.debug("Pillow square avatar failed for %s; using Tk subsample", path, exc_info=True)
+    photo = tk.PhotoImage(file=str(path))
+    factor = max(1, int(round(max(photo.width(), photo.height()) / float(size))))
+    if factor > 1:
+        photo = photo.subsample(factor, factor)
+    return photo
 
 
 # Locate the bundled FETCH sound effect (`assets/FRIDA_FETCH.wav`) for non-blocking playback.
@@ -189,6 +283,56 @@ def apply_window_icon(window: tk.Misc) -> None:
             window.iconbitmap(abs_path)
         except tk.TclError:
             log.warning("Could not apply window icon from %s", abs_path)
+
+
+# Hide the small title-bar icon on Windows. ICON_BIG stays for the taskbar and Alt-Tab.
+# References: apply_window_icon(), AppController, run_app().
+def hide_titlebar_icon(window: tk.Misc) -> None:
+    """No-op off Windows, including headless Linux. Does not clear the big icon."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        child = int(window.winfo_id())
+    except (tk.TclError, ValueError, OSError):
+        return
+    try:
+        user32 = ctypes.windll.user32
+        parent = user32.GetParent(child)
+        hwnd = parent or child
+        GWL_EXSTYLE = -20
+        WS_EX_DLGMODALFRAME = 0x00000001
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_FRAMECHANGED = 0x0020
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_SMALL2 = 2
+        ptr = ctypes.c_ssize_t
+        get_long = user32.GetWindowLongPtrW
+        set_long = user32.SetWindowLongPtrW
+        get_long.restype = ptr
+        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        set_long.restype = ptr
+        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ptr]
+        style = get_long(hwnd, GWL_EXSTYLE)
+        set_long(hwnd, GWL_EXSTYLE, style | WS_EX_DLGMODALFRAME)
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        )
+        # ICON_SMALL / ICON_SMALL2 = 0 removes the caption icon. ICON_BIG is left unchanged.
+        user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, 0)
+        user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, 0)
+    except Exception as exc:
+        log.debug("Title-bar icon hide skipped: %s", exc)
 
 
 # Place a window of the given size in the center of a work-area rectangle.
@@ -393,91 +537,399 @@ def _is_descendant(widget: tk.Misc, ancestor: tk.Misc) -> bool:
     return False
 
 
-# In-window dimmed overlay shown during scans and refreshes. Not a separate Toplevel.
-# References: AppController._start_scan(), AppController._hide_thinking().
-class ThinkingOverlay(tk.Frame):
-    """Dim the main window and show a centered Thinking card with a rotating spinner."""
+# Searching overlay colors. The arc is the flat fill of swatch "3" on
+# internal/searching_overlay_ref.png (sampled #B17241, 1012 pixels).
+# The track is 20% of that brown mixed into the card background #f7f4ee.
+SEARCHING_HEADLINE = "Searching..."
+SEARCHING_SPINNER_COLOR = "#B17241"
+SEARCHING_SPINNER_TRACK = "#E9DACB"
+SEARCHING_CARD_BG = "#f7f4ee"
+SEARCHING_SCRIM_COLOR = "#1a1a1a"
+SEARCHING_SCRIM_ALPHA = 0.42
 
-    # Build the dark backdrop, centered card, canvas spinner, status lines, and Cancel button.
-    def __init__(self, parent: tk.Misc, on_cancel: Callable[[], None]) -> None:
-        super().__init__(parent, background="#2a2a2a")
+
+# True when a window manager reports the same alpha we just requested.
+# References: window_alpha_usable(), tests/test_v18_window.py.
+def alpha_value_matches(requested: float, reported: object) -> bool:
+    """Return True when `reported` is a float within 0.05 of `requested`."""
+    try:
+        value = float(reported)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return abs(value - float(requested)) < 0.05
+
+
+# Probe -alpha. Xvfb accepts the attribute and then reports 1.0, which would paint an opaque cover.
+# References: ThinkingOverlay.show(), alpha_value_matches().
+def window_alpha_usable(master: tk.Misc) -> bool:
+    """Return True only when a borderless window can actually be translucent."""
+    probe = tk.Toplevel(master)
+    probe.withdraw()
+    try:
+        probe.attributes("-alpha", SEARCHING_SCRIM_ALPHA)
+        return alpha_value_matches(SEARCHING_SCRIM_ALPHA, probe.attributes("-alpha"))
+    except (tk.TclError, TypeError, ValueError):
+        return False
+    finally:
+        try:
+            probe.destroy()
+        except tk.TclError:
+            pass
+
+
+# Scan/refresh overlay. A translucent scrim tints the main window when -alpha works.
+# Otherwise only the opaque card is shown, so the UI is never covered by a solid black frame.
+# References: AppController._start_scan(), AppController._hide_thinking(), tests/test_v18_window.py.
+class ThinkingOverlay:
+    """Show Searching... over FRIDA while a scan runs. Cancel stays clickable."""
+
+    # Remember the parent window and follow its move, hide, show, and close events.
+    def __init__(
+        self,
+        parent: tk.Misc,
+        on_cancel: Callable[[], None],
+        *,
+        translucent: Optional[bool] = None,
+    ) -> None:
+        self._root = parent
         self._on_cancel = on_cancel
+        # None probes the window manager. Tests pass True or False to force a path.
+        self._translucent_pref = translucent
+        self.scrim: Optional[tk.Toplevel] = None
+        self.card: Optional[tk.Toplevel] = None
+        self.canvas: Optional[tk.Canvas] = None
+        self.scrim_alpha_requested: Optional[float] = None
+        self.uses_translucent_scrim = False
+        self.status_var = tk.StringVar(master=parent, value=SEARCHING_HEADLINE)
+        self.detail_var = tk.StringVar(master=parent, value="")
         self._angle = 0
         self._after_id: Optional[str] = None
         self._running = False
-        self.status_var = tk.StringVar(value="Thinking...")
-        self.detail_var = tk.StringVar(value="")
+        self._suspended = False
+        self._placing = False
+        self._grabbed = False
+        parent.bind("<Configure>", self._on_root_configure, add="+")
+        parent.bind("<Unmap>", self._on_root_unmap, add="+")
+        parent.bind("<Map>", self._on_root_map, add="+")
+        parent.bind("<Destroy>", self._on_root_destroy, add="+")
 
-        card = tk.Frame(self, background="#f7f4ee", padx=28, pady=22, highlightthickness=1, highlightbackground="#d9d3c5")
-        card.place(relx=0.5, rely=0.5, anchor="center")
-        self.canvas = tk.Canvas(card, width=72, height=72, background="#f7f4ee", highlightthickness=0)
-        self.canvas.pack()
-        tk.Label(
-            card,
-            textvariable=self.status_var,
-            background="#f7f4ee",
-            foreground="#1a1a1a",
-            font=("Segoe UI", 14, "bold"),
-        ).pack(pady=(10, 2))
-        tk.Label(
-            card,
-            textvariable=self.detail_var,
-            background="#f7f4ee",
-            foreground="#555555",
-            font=("Segoe UI", 10),
-            wraplength=360,
-            justify=tk.CENTER,
-        ).pack()
-        ttk.Button(card, text="Cancel", command=self._cancel).pack(pady=(14, 0))
-
-    # Cover the parent, reset the headline to Thinking..., and start the spinner animation.
-    def show(self, detail: str = "") -> None:
-        self.status_var.set("Thinking...")
-        self.detail_var.set(detail or "Starting")
-        self.place(relx=0, rely=0, relwidth=1, relheight=1)
+    # True while the card is on screen. AppController uses this the way it used a Frame.
+    def winfo_ismapped(self) -> bool:
+        if self.card is None or self._suspended:
+            return False
         try:
-            self.lift()
+            return bool(self.card.winfo_ismapped())
         except tk.TclError:
-            pass
-        if not self._running:
-            self._running = True
-            self._spin()
+            return False
 
-    # Update the live scan line under the Thinking... headline.
+    # Raise the scrim, then the card, so the card stays above the tint.
+    def lift(self) -> None:
+        for layer in (self.scrim, self.card):
+            if layer is None:
+                continue
+            try:
+                layer.lift()
+            except tk.TclError:
+                pass
+
+    # True for the scrim, the card, and every widget inside them (keeps Cancel enabled).
+    def owns(self, widget: tk.Misc) -> bool:
+        for layer in (self.scrim, self.card):
+            if layer is None:
+                continue
+            if widget is layer or _is_descendant(widget, layer):
+                return True
+        return False
+
+    # Open the card (and the scrim, when alpha works), block clicks, and spin the wheel.
+    def show(self, detail: str = "") -> None:
+        self._stop_spin()
+        self._destroy_layers()
+        self._suspended = False
+        self.status_var.set(SEARCHING_HEADLINE)
+        self.detail_var.set(detail or "Starting")
+        self.uses_translucent_scrim = self._wants_scrim()
+        self._build_card()
+        if self.uses_translucent_scrim:
+            self._build_scrim()
+        self._running = True
+        self._place_windows()
+        self._apply_click_block()
+        self.lift()
+        self._spin()
+
+    # Update the live scan line under the Searching... headline.
     def set_status(self, detail: str) -> None:
         self.detail_var.set(detail)
 
-    # Stop the spinner timer and remove the overlay so the window accepts input again.
+    # Stop the wheel and destroy the scrim and card so nothing is left on screen.
     def hide(self) -> None:
         self._running = False
-        if self._after_id is not None:
-            try:
-                self.after_cancel(self._after_id)
-            except tk.TclError:
-                pass
-            self._after_id = None
-        try:
-            self.place_forget()
-        except tk.TclError:
-            pass
+        self._suspended = False
+        self._stop_spin()
+        self._destroy_layers()
 
-    # User pressed Cancel on the card. The scan thread watches the shared cancel event.
+    # User pressed Cancel. The scan thread watches the shared cancel event.
     def _cancel(self) -> None:
         self.detail_var.set("Cancelling...")
         try:
             self._on_cancel()
         except Exception:
-            log.exception("Thinking overlay cancel failed")
+            log.exception("Searching overlay cancel failed")
 
-    # Draw one frame of a circular arc and schedule the next frame while the overlay is up.
+    # Honor an explicit test override, otherwise ask the window manager.
+    def _wants_scrim(self) -> bool:
+        if self._translucent_pref is False:
+            return False
+        if self._translucent_pref is True:
+            return True
+        return window_alpha_usable(self._root)
+
+    # Borderless opaque card: wheel, Searching..., live status, Cancel.
+    def _build_card(self) -> None:
+        card = tk.Toplevel(self._root)
+        card.withdraw()
+        card.overrideredirect(True)
+        try:
+            card.transient(self._root)
+        except tk.TclError:
+            pass
+        card.configure(background=SEARCHING_CARD_BG)
+        inner = tk.Frame(
+            card,
+            background=SEARCHING_CARD_BG,
+            padx=28,
+            pady=22,
+            highlightthickness=1,
+            highlightbackground="#d9d3c5",
+        )
+        inner.pack()
+        self.canvas = tk.Canvas(
+            inner,
+            width=72,
+            height=72,
+            background=SEARCHING_CARD_BG,
+            highlightthickness=0,
+        )
+        self.canvas.pack()
+        tk.Label(
+            inner,
+            textvariable=self.status_var,
+            background=SEARCHING_CARD_BG,
+            foreground="#1a1a1a",
+            font=("Segoe UI", 14, "bold"),
+        ).pack(pady=(10, 2))
+        tk.Label(
+            inner,
+            textvariable=self.detail_var,
+            background=SEARCHING_CARD_BG,
+            foreground="#555555",
+            font=("Segoe UI", 10),
+            wraplength=360,
+            justify=tk.CENTER,
+        ).pack()
+        ttk.Button(inner, text="Cancel", command=self._cancel).pack(pady=(14, 0))
+        self.card = card
+
+    # Borderless tint sized to the main window's client area. Children would fade too, so the card is separate.
+    def _build_scrim(self) -> None:
+        scrim = tk.Toplevel(self._root)
+        scrim.withdraw()
+        scrim.overrideredirect(True)
+        try:
+            scrim.transient(self._root)
+        except tk.TclError:
+            pass
+        scrim.configure(background=SEARCHING_SCRIM_COLOR)
+        scrim.bind("<Button>", lambda _event: "break")
+        self.scrim = scrim
+        self._apply_scrim_alpha()
+
+    # Request 0.42 alpha. If the window manager rejects it, drop the scrim instead of painting a solid cover.
+    def _apply_scrim_alpha(self) -> None:
+        if self.scrim is None:
+            return
+        try:
+            self.scrim.attributes("-alpha", SEARCHING_SCRIM_ALPHA)
+            self.scrim_alpha_requested = SEARCHING_SCRIM_ALPHA
+        except tk.TclError:
+            log.debug("Window alpha is unavailable; showing the Searching card only", exc_info=True)
+            self._drop_scrim()
+
+    # Remove a scrim that cannot be translucent and block clicks with a grab instead.
+    def _drop_scrim(self) -> None:
+        layer = self.scrim
+        self.scrim = None
+        self.scrim_alpha_requested = None
+        self.uses_translucent_scrim = False
+        if layer is not None:
+            try:
+                layer.destroy()
+            except tk.TclError:
+                pass
+
+    # Client-area origin and size of the main window, in screen pixels.
+    def _client_rect(self) -> tuple[int, int, int, int]:
+        root = self._root
+        try:
+            root.update_idletasks()
+        except tk.TclError:
+            return (0, 0, 1, 1)
+        return (
+            int(root.winfo_rootx()),
+            int(root.winfo_rooty()),
+            max(int(root.winfo_width()), 1),
+            max(int(root.winfo_height()), 1),
+        )
+
+    # Move the scrim over the client area and center the card. Safe to call from <Configure>.
+    def _place_windows(self) -> None:
+        if self._placing or not self._running or self._suspended:
+            return
+        self._placing = True
+        try:
+            x, y, width, height = self._client_rect()
+            if self.scrim is not None:
+                try:
+                    self.scrim.geometry(f"{width}x{height}+{x}+{y}")
+                    self.scrim.deiconify()
+                    self._apply_scrim_alpha()
+                except tk.TclError:
+                    self._drop_scrim()
+            card = self.card
+            if card is None:
+                return
+            try:
+                card.update_idletasks()
+                card_w = max(int(card.winfo_reqwidth()), 1)
+                card_h = max(int(card.winfo_reqheight()), 1)
+                card_x = x + max(0, (width - card_w) // 2)
+                card_y = y + max(0, (height - card_h) // 2)
+                card.geometry(f"{card_w}x{card_h}+{card_x}+{card_y}")
+                card.deiconify()
+            except tk.TclError:
+                return
+        finally:
+            self._placing = False
+
+    # The scrim eats clicks when it is really translucent. Otherwise the card grabs the pointer.
+    def _apply_click_block(self) -> None:
+        self._release_grab()
+        if self.scrim is not None or self.card is None:
+            return
+        try:
+            self.card.grab_set()
+            self._grabbed = True
+        except tk.TclError:
+            log.debug("Could not grab the Searching card", exc_info=True)
+
+    # Drop a pointer grab if this overlay took one.
+    def _release_grab(self) -> None:
+        if not self._grabbed:
+            return
+        self._grabbed = False
+        card = self.card
+        if card is None:
+            return
+        try:
+            card.grab_release()
+        except tk.TclError:
+            pass
+
+    # Withdraw both layers without destroying them (main window minimized or unmapped).
+    def _withdraw_layers(self) -> None:
+        self._release_grab()
+        for layer in (self.card, self.scrim):
+            if layer is None:
+                continue
+            try:
+                layer.withdraw()
+            except tk.TclError:
+                pass
+
+    # Destroy the card and scrim. Hide, a failed alpha setup, and a second show all use this.
+    def _destroy_layers(self) -> None:
+        self._release_grab()
+        for attr in ("card", "scrim"):
+            layer = getattr(self, attr)
+            setattr(self, attr, None)
+            if layer is None:
+                continue
+            try:
+                layer.destroy()
+            except tk.TclError:
+                pass
+        self.canvas = None
+        self.scrim_alpha_requested = None
+        self.uses_translucent_scrim = False
+
+    # Follow the main window while it moves or resizes.
+    def _on_root_configure(self, event: tk.Event) -> None:
+        if event.widget is not self._root or not self._running or self._suspended:
+            return
+        self._place_windows()
+        self.lift()
+
+    # Hide the overlay while the main window is unmapped, but remember that a scan is still running.
+    def _on_root_unmap(self, event: tk.Event) -> None:
+        if event.widget is not self._root or not self._running:
+            return
+        try:
+            if self._root.winfo_viewable():
+                return
+        except tk.TclError:
+            return
+        self._suspended = True
+        self._withdraw_layers()
+
+    # Put the overlay back when the main window returns.
+    def _on_root_map(self, event: tk.Event) -> None:
+        if event.widget is not self._root or not self._running or not self._suspended:
+            return
+        self._suspended = False
+        self._place_windows()
+        self._apply_click_block()
+        self.lift()
+
+    # The main window is going away. Stop the timer and drop our references.
+    def _on_root_destroy(self, event: tk.Event) -> None:
+        if event.widget is not self._root:
+            return
+        self._running = False
+        self._suspended = False
+        self._stop_spin()
+        self._release_grab()
+        self.scrim = None
+        self.card = None
+        self.canvas = None
+
+    # Cancel the pending spinner frame, if one is queued on the main window.
+    def _stop_spin(self) -> None:
+        if self._after_id is None:
+            return
+        try:
+            self._root.after_cancel(self._after_id)
+        except tk.TclError:
+            pass
+        self._after_id = None
+
+    # Draw one frame of the FRIDA-brown arc and schedule the next frame.
     def _spin(self) -> None:
-        if not self._running:
+        if not self._running or self.canvas is None:
             self._after_id = None
             return
         self._angle = (self._angle + 24) % 360
         try:
             self.canvas.delete("spin")
-            self.canvas.create_oval(10, 10, 62, 62, outline="#e4e0d6", width=5, tags="spin")
+            self.canvas.create_oval(
+                10,
+                10,
+                62,
+                62,
+                outline=SEARCHING_SPINNER_TRACK,
+                width=5,
+                tags="spin",
+            )
             self.canvas.create_arc(
                 10,
                 10,
@@ -486,15 +938,14 @@ class ThinkingOverlay(tk.Frame):
                 start=self._angle,
                 extent=110,
                 style=tk.ARC,
-                outline="#c9a227",
+                outline=SEARCHING_SPINNER_COLOR,
                 width=5,
                 tags="spin",
             )
+            self._after_id = self._root.after(50, self._spin)
         except tk.TclError:
             self._running = False
             self._after_id = None
-            return
-        self._after_id = self.after(50, self._spin)
 
 
 # One file or archive row inside the embedded Downloads pane: title, bar, bytes, and inline error.
@@ -938,7 +1389,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.status_var.set(str(exc))
         self._cancel_btn.pack_forget()
 
-    # Open the dated review folder in the system file manager.
+    # Open the dated Fetch_<DDMonYYYY> folder in the system file manager.
     def _open(self) -> None:
         if not self._summary:
             return
@@ -1302,7 +1753,11 @@ class SettingsForm(ttk.Frame):
         date_row = ttk.Frame(frm)
         date_row.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=2)
         ttk.Label(date_row, text="Review date (DDMonYYYY):").pack(side=tk.LEFT)
-        ttk.Entry(date_row, textvariable=controller.date_var, width=16).pack(side=tk.LEFT, padx=6)
+        settings_date = ttk.Entry(date_row, textvariable=controller.date_var, width=16)
+        settings_date.pack(side=tk.LEFT, padx=6)
+        # Same commit path as Preview, so a typed historical date stops following today.
+        settings_date.bind("<FocusOut>", lambda _e: controller._on_date_committed())
+        settings_date.bind("<Return>", lambda _e: controller._on_date_committed())
         ttk.Button(date_row, text="Today", command=controller._set_today).pack(side=tk.LEFT)
 
         auth_box = ttk.LabelFrame(frm, text="Authentication")
@@ -1389,13 +1844,18 @@ class SettingsForm(ttk.Frame):
         self.due_field_var = tk.StringVar(value=settings.queue.due_date_field)
         ttk.Entry(frm, textvariable=self.due_field_var, width=32).grid(row=11, column=1, sticky=tk.W, pady=2)
 
-        btns = ttk.Frame(self)
-        btns.pack(fill=tk.X, padx=10, pady=(0, 8))
-        self.test_btn = ttk.Button(btns, text="Test Connection", command=self._test_connection)
-        self.test_btn.pack(side=tk.LEFT)
-        self.save_btn = ttk.Button(btns, text="Save & Preview", command=controller._on_save_settings)
-        self.save_btn.pack(side=tk.RIGHT)
+        avatar_row = ttk.Frame(frm)
+        avatar_row.grid(row=12, column=0, columnspan=3, sticky=tk.W, pady=(8, 2))
+        ttk.Label(avatar_row, text="Avatar:").pack(side=tk.LEFT)
+        self.replace_avatar_btn = ttk.Button(avatar_row, text="Replace Avatar...", command=self._replace_avatar)
+        self.replace_avatar_btn.pack(side=tk.LEFT, padx=(8, 0))
+        self.revert_avatar_btn = ttk.Button(avatar_row, text="Revert to Default", command=self._revert_avatar)
+        self.revert_avatar_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        # Test Connection is created later, on the Diagnostics tab. Sync the rest of the form now.
+        self.test_btn = None
         self._sync_auth_ui()
+        self._sync_revert_button()
 
     # Copy the controller's saved settings back into the form (used each time Settings is opened).
     def load(self, settings: AppSettings) -> None:
@@ -1415,6 +1875,9 @@ class SettingsForm(ttk.Frame):
         self.rev_field_var.set(settings.queue.reviewer_field)
         self.due_field_var.set(settings.queue.due_date_field)
         self._sync_auth_ui()
+        self._sync_revert_button()
+        if hasattr(self.controller, "_ext_vars"):
+            self.controller.apply_extension_choices(settings)
 
     # Update the Autodesk ID status line and enable or disable the sign-in buttons.
     def _refresh_session_status(self) -> None:
@@ -1461,7 +1924,9 @@ class SettingsForm(ttk.Frame):
         self.radio_script.configure(state=live_state)
         self.script_name_entry.configure(state=live_state)
         self.script_key_entry.configure(state=live_state)
-        self.test_btn.configure(state=live_state)
+        # The Diagnostics tab owns this button and may not exist during form construction.
+        if self.test_btn is not None:
+            self.test_btn.configure(state=live_state)
         self._refresh_session_status()
 
     # Open the Autodesk ID dialog from the Settings view and remember the signed-in user on the form.
@@ -1543,6 +2008,7 @@ class SettingsForm(ttk.Frame):
         s.queue.pending_statuses = [p.strip() for p in self.status_codes_var.get().split(",") if p.strip()]
         s.queue.reviewer_field = self.rev_field_var.get().strip()
         s.queue.due_date_field = self.due_field_var.get().strip()
+        s.allowed_extensions = self.controller.collect_allowed_extensions()
         # Older builds stored include_overdue. FRIDA always queries every pending review.
         s.include_overdue = True
         secret = self.script_key_var.get().strip() if s.auth_method == "script" else ""
@@ -1574,7 +2040,52 @@ class SettingsForm(ttk.Frame):
             store_secret(script_api_key_secret_name(s.site_url, s.script_name), secret)
         return s
 
-    # Test live Flow authentication without leaving the Settings view.
+    # Enable Revert only while a custom avatar file is the one Preview shows.
+    def _sync_revert_button(self) -> None:
+        state = tk.NORMAL if custom_avatar_active(self._settings) else tk.DISABLED
+        self.revert_avatar_btn.configure(state=state)
+
+    # Copy a picked image into AppData and show it on Preview immediately.
+    def _replace_avatar(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Choose an avatar image",
+            parent=self.controller.root,
+            filetypes=[
+                ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+        try:
+            dest = save_custom_avatar(Path(chosen), self.controller.app_data_dir)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Could not use that image:\n{exc}", parent=self.controller.root)
+            return
+        self._settings.custom_avatar_path = str(dest)
+        self.controller.settings.custom_avatar_path = str(dest)
+        save_settings(self.controller.settings, self.controller.app_data_dir)
+        self._sync_revert_button()
+        self.controller.refresh_avatar()
+
+    # Drop the copied avatar and show the bundled FRIDA dog again.
+    def _revert_avatar(self) -> None:
+        custom = (self._settings.custom_avatar_path or "").strip()
+        if custom:
+            path = Path(custom)
+            bundled = icon_png_path().resolve()
+            if path.is_file() and path.resolve() != bundled:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    log.warning("Could not delete custom avatar %s: %s", path, exc)
+        self._settings.custom_avatar_path = ""
+        self.controller.settings.custom_avatar_path = ""
+        save_settings(self.controller.settings, self.controller.app_data_dir)
+        self._sync_revert_button()
+        self.controller.refresh_avatar()
+
+    # Test live Flow authentication from the Diagnostics tab. Demo mode explains itself and stops.
     def _test_connection(self) -> None:
         candidate, secret = self._build_candidate_settings()
         parent = self.controller.root
@@ -1598,7 +2109,7 @@ class SettingsForm(ttk.Frame):
         else:
             messagebox.showerror("Flow Connection Test", msg, parent=parent)
 
-    # Browse for the parent folder that will hold Review_<DDMonYYYY> directories.
+    # Browse for the parent folder that will hold Fetch_<DDMonYYYY> directories.
     def _browse_out(self) -> None:
         path = filedialog.askdirectory(title="Review output root", parent=self.controller.root)
         if path:
@@ -1622,6 +2133,9 @@ class AppController:
         self._inspected_archives: dict[str, Path] = {}
         self._busy_download = False
         self._scanning = False
+        # Calendar day the review-date field is following. None means the user
+        # picked a specific day and Refresh must not jump forward at midnight.
+        self._pinned_today: Optional[date] = date.today()
         self.current_view = ""
         self._rows: list[SourceFile] = []
         self.selected: dict[str, bool] = {}
@@ -1630,9 +2144,11 @@ class AppController:
         self._sort_asc = False
         self._headings: dict[str, str] = {}
 
-        self.root.title(f"{APP_NAME} {__version__}")
+        self.root.title(WINDOW_TITLE)
         self.root.minsize(960, 640)
         apply_window_icon(self.root)
+        hide_titlebar_icon(self.root)
+        self.root.after_idle(lambda: hide_titlebar_icon(self.root))
         self._build_main()
         center_window(self.root, width=1200, height=800)
 
@@ -1648,7 +2164,9 @@ class AppController:
     def _build_main(self) -> None:
         self.project_var = tk.StringVar(value="(no project)")
         self.reviewer_var = tk.StringVar(value="(no reviewer)")
-        self.date_var = tk.StringVar(value=format_review_date(date.today()))
+        self.date_var = tk.StringVar(
+            value=format_review_date(self._pinned_today or date.today())
+        )
         self.dest_var = tk.StringVar(value=self.settings.output_root or "(choose destination root)")
         self.status_var = tk.StringVar(value="Ready")
         self.demo_var = tk.StringVar(value="")
@@ -1656,18 +2174,25 @@ class AppController:
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._rebuild_tree())
 
-        header = ttk.Frame(self.root)
-        header.pack(fill=tk.X, padx=8, pady=(8, 2))
-        ttk.Label(header, text=APP_NAME, font=("Segoe UI", 12, "bold")).pack(side=tk.LEFT)
-        subtitle = APP_FULL_NAME[len(APP_NAME) :].strip()
-        ttk.Label(header, text=subtitle, foreground="#555").pack(side=tk.LEFT, padx=(6, 0))
-        self.nav_settings = ttk.Button(header, text="Settings", command=lambda: self._show_view("settings"))
-        self.nav_settings.pack(side=tk.RIGHT)
-        self.nav_preview = ttk.Button(header, text="Preview", command=lambda: self._show_view("preview"))
-        self.nav_preview.pack(side=tk.RIGHT, padx=(0, 4))
-        self.mode_label = ttk.Label(header, textvariable=self.demo_var, foreground="#a60")
-        self.mode_label.pack(side=tk.RIGHT, padx=8)
-        self.sign_in_btn = ttk.Button(header, text="Sign in with Autodesk ID...", command=self._sign_in_autodesk)
+        # Equal side columns keep the mode badge centered. The left column is empty
+        # so the in-window title is not repeated under the title bar.
+        self.header = ttk.Frame(self.root)
+        self.header.pack(fill=tk.X, padx=8, pady=(8, 2))
+        self.header.columnconfigure(0, weight=1, uniform="header-side")
+        self.header.columnconfigure(1, weight=0)
+        self.header.columnconfigure(2, weight=1, uniform="header-side")
+        ttk.Frame(self.header).grid(row=0, column=0, sticky="w")
+        self.mode_label = ttk.Label(self.header, textvariable=self.demo_var, foreground="#a60")
+        self.mode_label.grid(row=0, column=1)
+        self.header_nav = ttk.Frame(self.header)
+        self.header_nav.grid(row=0, column=2, sticky="e")
+        self.nav_settings = ttk.Button(self.header_nav, text="Settings", command=lambda: self._show_view("settings"))
+        self.nav_preview = ttk.Button(self.header_nav, text="Preview", command=lambda: self._show_view("preview"))
+        self.nav_save = ttk.Button(self.header_nav, text="Save & Preview", command=self._on_save_settings)
+        self._sign_in_wanted = False
+        self.sign_in_btn = ttk.Button(
+            self.header_nav, text="Sign in with Autodesk ID...", command=self._sign_in_autodesk
+        )
 
         self.status_label = ttk.Label(self.root, textvariable=self.status_var)
         self.status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=4)
@@ -1684,43 +2209,63 @@ class AppController:
         self._refresh_mode_badge()
         self._refresh_dest_preview()
 
-    # Preview view: context row, sortable table, and the embedded Downloads pane.
+    # Preview view: avatar, stacked controls, FETCH!, sortable table, and Downloads.
     def _build_preview_view(self) -> None:
-        top = ttk.Frame(self.preview_view)
-        top.pack(fill=tk.X, padx=8, pady=4)
-        self.project_btn = ttk.Button(top, text="Project...", command=self._on_project)
-        self.project_btn.pack(side=tk.LEFT)
-        ttk.Label(top, textvariable=self.project_var).pack(side=tk.LEFT, padx=6)
-        self.reviewer_btn = ttk.Button(top, text="Reviewer...", command=self._on_reviewer)
-        self.reviewer_btn.pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Label(top, textvariable=self.reviewer_var).pack(side=tk.LEFT, padx=6)
+        banner = ttk.Frame(self.preview_view)
+        banner.pack(fill=tk.X, padx=8, pady=4)
+        self.avatar_label = ttk.Label(banner)
+        self.avatar_label.pack(side=tk.LEFT, anchor=tk.N, padx=(0, 10))
+        self.fetch_btn = tk.Button(
+            banner,
+            text="FETCH!",
+            command=self._download,
+            font=("Segoe UI", 16, "bold"),
+            bg=FETCH_IDLE_BG,
+            fg=FETCH_IDLE_FG,
+            activebackground=FETCH_READY_ACTIVE,
+            activeforeground=FETCH_READY_FG,
+            disabledforeground=FETCH_IDLE_FG,
+            relief=tk.RAISED,
+            bd=1,
+            padx=22,
+            pady=16,
+            cursor="hand2",
+            state=tk.DISABLED,
+        )
+        self.fetch_btn.pack(side=tk.RIGHT, anchor=tk.N, padx=(12, 0))
 
-        meta = ttk.Frame(self.preview_view)
-        meta.pack(fill=tk.X, padx=8)
-        ttk.Label(meta, text="Review date:").pack(side=tk.LEFT)
-        self.date_entry = ttk.Entry(meta, textvariable=self.date_var, width=16)
-        self.date_entry.pack(side=tk.LEFT, padx=4)
+        # Four rows. Column 0 is one width so Project, Reviewer, and Today line up.
+        stack = ttk.Frame(banner)
+        stack.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        lead = 12
+        self.project_btn = ttk.Button(stack, text="Project...", width=lead, command=self._on_project)
+        self.project_btn.grid(row=0, column=0, sticky="ew", pady=1)
+        ttk.Label(stack, textvariable=self.project_var).grid(row=0, column=1, columnspan=3, sticky="w", padx=6)
+        self.reviewer_btn = ttk.Button(stack, text="Reviewer...", width=lead, command=self._on_reviewer)
+        self.reviewer_btn.grid(row=1, column=0, sticky="ew", pady=1)
+        ttk.Label(stack, textvariable=self.reviewer_var).grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
+        self.today_btn = ttk.Button(stack, text="Today", width=lead, command=self._set_today_and_scan)
+        self.today_btn.grid(row=2, column=0, sticky="ew", pady=1)
+        self.date_entry = ttk.Entry(stack, textvariable=self.date_var, width=16)
+        self.date_entry.grid(row=2, column=1, sticky="w", padx=6)
         self.date_entry.bind("<FocusOut>", lambda _e: self._on_date_committed())
         self.date_entry.bind("<Return>", lambda _e: self._on_date_committed())
-        self.today_btn = ttk.Button(meta, text="Today", command=self._set_today_and_scan)
-        self.today_btn.pack(side=tk.LEFT)
-        ttk.Label(meta, text="Destination:").pack(side=tk.LEFT, padx=(12, 0))
-        ttk.Label(meta, textvariable=self.dest_var).pack(side=tk.LEFT, padx=4)
-        self.folder_btn = ttk.Button(meta, text="Change folder", command=self._browse_destination)
-        self.folder_btn.pack(side=tk.LEFT)
+        self.folder_btn = ttk.Button(stack, text="Destination", command=self._browse_destination)
+        self.folder_btn.grid(row=2, column=2, sticky="w", padx=(8, 0))
+        self.dest_label = ttk.Label(stack, textvariable=self.dest_var)
+        self.dest_label.grid(row=2, column=3, sticky="w", padx=6)
 
-        tools = ttk.Frame(self.preview_view)
-        tools.pack(fill=tk.X, padx=8, pady=4)
-        ttk.Entry(tools, textvariable=self.search_var, width=28).pack(side=tk.LEFT)
-        self.select_all_btn = ttk.Button(tools, text="Select all", command=lambda: self._set_all(True))
+        self.preview_tools = ttk.Frame(stack)
+        self.preview_tools.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Entry(self.preview_tools, textvariable=self.search_var, width=28).pack(side=tk.LEFT)
+        self.select_all_btn = ttk.Button(self.preview_tools, text="Select all", command=lambda: self._set_all(True))
         self.select_all_btn.pack(side=tk.LEFT, padx=4)
-        self.deselect_btn = ttk.Button(tools, text="Deselect all", command=lambda: self._set_all(False))
+        self.deselect_btn = ttk.Button(self.preview_tools, text="Deselect all", command=lambda: self._set_all(False))
         self.deselect_btn.pack(side=tk.LEFT)
-        self.refresh_btn = ttk.Button(tools, text="Refresh", command=lambda: self._start_scan("refresh"))
+        self.refresh_btn = ttk.Button(self.preview_tools, text="Refresh", command=lambda: self._start_scan("refresh"))
         self.refresh_btn.pack(side=tk.LEFT, padx=4)
-        self.preview_settings_btn = ttk.Button(tools, text="Settings", command=lambda: self._show_view("settings"))
-        self.preview_settings_btn.pack(side=tk.LEFT, padx=4)
-        ttk.Label(tools, text="Click a column header to sort", foreground="#666").pack(side=tk.RIGHT)
+        ttk.Label(self.preview_tools, text="Click a column header to sort", foreground="#666").pack(side=tk.LEFT, padx=(8, 0))
+        self.refresh_avatar()
 
         self.panes = ttk.PanedWindow(self.preview_view, orient=tk.VERTICAL)
         self.panes.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
@@ -1768,65 +2313,78 @@ class AppController:
         self._extras_frame = ttk.Frame(upper)
         self._extras_frame.pack(fill=tk.X)
 
-        fetch_row = ttk.Frame(upper)
-        fetch_row.pack(fill=tk.X, pady=4)
-        self.fetch_btn = ttk.Button(fetch_row, text="FETCH", command=self._download)
-        self.fetch_btn.pack(side=tk.RIGHT)
-
         self.downloads = EmbeddedDownloadsPanel(lower, on_file_event=self._on_file_landed)
         self.downloads.pack(fill=tk.BOTH, expand=True)
 
-    # Settings view: Back to Preview, then Settings / Exclusions & Diagnostics / Diagnostics.
-    def _build_settings_view(self) -> None:
-        banner = tk.Frame(self.settings_view, background="#1f6feb")
-        banner.pack(fill=tk.X)
-        self.back_btn = tk.Button(
-            banner,
-            text="Back to Preview",
-            command=lambda: self._show_view("preview"),
-            font=("Segoe UI", 12, "bold"),
-            bg="#1f6feb",
-            fg="white",
-            activebackground="#174ea6",
-            activeforeground="white",
-            relief=tk.FLAT,
-            padx=16,
-            pady=8,
-            cursor="hand2",
-        )
-        self.back_btn.pack(side=tk.LEFT, padx=8, pady=6)
-        tk.Label(
-            banner,
-            text="Settings stay in this window. Preview is one click away.",
-            bg="#1f6feb",
-            fg="white",
-            font=("Segoe UI", 10),
-        ).pack(side=tk.LEFT, padx=8)
+    # Checkboxes and a custom field for the extensions Preview and ZIP inspection keep.
+    def _build_extension_picker(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="FILE TYPES ALLOWED IN SEARCH")
+        box.pack(fill=tk.X, padx=6, pady=(6, 2))
+        grid = ttk.Frame(box)
+        grid.pack(fill=tk.X, padx=8, pady=(6, 2))
+        for col in range(4):
+            grid.columnconfigure(col, weight=1)
+        self._ext_vars: dict[str, tk.BooleanVar] = {}
+        for index, ext in enumerate(COMMON_SEARCH_EXTENSIONS):
+            var = tk.BooleanVar(value=ext in (".mb", ".spp"))
+            self._ext_vars[ext] = var
+            ttk.Checkbutton(grid, text=ext, variable=var).grid(
+                row=index // 4, column=index % 4, sticky=tk.W, padx=4, pady=1
+            )
+        custom = ttk.Frame(box)
+        custom.pack(fill=tk.X, padx=8, pady=(2, 8))
+        ttk.Label(custom, text="Custom extensions (comma-separated):").pack(side=tk.LEFT)
+        self.custom_ext_var = tk.StringVar(value="")
+        ttk.Entry(custom, textvariable=self.custom_ext_var, width=36).pack(side=tk.LEFT, padx=(8, 0))
 
+    # Checked boxes plus the custom field, dotted, lowercase, and unique.
+    def collect_allowed_extensions(self) -> list[str]:
+        chosen = [ext for ext in COMMON_SEARCH_EXTENSIONS if self._ext_vars[ext].get()]
+        for ext in normalize_allowed_extensions([self.custom_ext_var.get()]):
+            if ext not in chosen:
+                chosen.append(ext)
+        return chosen
+
+    # Paint the Exclusions checkboxes from a saved allowlist. Unknown suffixes go in Custom.
+    def apply_extension_choices(self, settings: AppSettings) -> None:
+        allowed = normalize_allowed_extensions(settings.allowed_extensions)
+        known = set(COMMON_SEARCH_EXTENSIONS)
+        allowed_set = set(allowed)
+        for ext, var in self._ext_vars.items():
+            var.set(ext in allowed_set)
+        self.custom_ext_var.set(", ".join(ext for ext in allowed if ext not in known))
+
+    # Settings view: notebook only. Preview and Save & Preview are header buttons.
+    def _build_settings_view(self) -> None:
         self.settings_notebook = ttk.Notebook(self.settings_view)
         self.settings_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         settings_tab = ttk.Frame(self.settings_notebook)
         excl_tab = ttk.Frame(self.settings_notebook)
         diag_tab = ttk.Frame(self.settings_notebook)
         self.settings_notebook.add(settings_tab, text="Settings")
-        self.settings_notebook.add(excl_tab, text="Exclusions & Diagnostics")
+        self.settings_notebook.add(excl_tab, text="Exclusions")
         self.settings_notebook.add(diag_tab, text="Diagnostics")
 
         self.settings_form = SettingsForm(settings_tab, self)
         self.settings_form.pack(fill=tk.BOTH, expand=True)
 
-        excl_bar = ttk.Frame(excl_tab)
-        excl_bar.pack(fill=tk.X, padx=6, pady=4)
-        ttk.Label(excl_bar, text="Exclusions & Diagnostics").pack(side=tk.LEFT)
+        self._build_extension_picker(excl_tab)
         self.excl_text = tk.Text(excl_tab, wrap=tk.WORD, height=12)
         self.excl_text.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
         self.excl_text.configure(state=tk.DISABLED)
 
         diag_bar = ttk.Frame(diag_tab)
         diag_bar.pack(fill=tk.X, padx=6, pady=4)
-        ttk.Button(diag_bar, text="Run connection diagnostics", command=self._run_diagnostics).pack(side=tk.LEFT)
+        # Same Test Connection command as before. It sits immediately left of Run connection diagnostics.
+        self.settings_form.test_btn = ttk.Button(
+            diag_bar, text="Test Connection", command=self.settings_form._test_connection
+        )
+        self.settings_form.test_btn.pack(side=tk.LEFT)
+        self.diag_run_btn = ttk.Button(diag_bar, text="Run connection diagnostics", command=self._run_diagnostics)
+        self.diag_run_btn.pack(side=tk.LEFT, padx=(4, 0))
         ttk.Button(diag_bar, text="Copy", command=self._copy_diagnostics).pack(side=tk.LEFT, padx=4)
         ttk.Button(diag_bar, text="Open log folder", command=self._open_log_folder).pack(side=tk.LEFT)
+        self.settings_form._sync_auth_ui()
         self.diag_text = tk.Text(diag_tab, wrap=tk.WORD, height=12)
         self.diag_text.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
         self.diag_text.configure(state=tk.DISABLED)
@@ -1842,12 +2400,30 @@ class AppController:
         target = self.preview_view if name == "preview" else self.settings_view
         target.pack(fill=tk.BOTH, expand=True)
         self.current_view = name
+        self._sync_header_nav()
         if name == "settings":
             self.settings_form.load(self.settings)
             self._render_exclusions()
             self._render_diagnostics()
         if self.thinking.winfo_ismapped():
             self.thinking.lift()
+
+    # Pack the right-hand header buttons for the view that is open. The mode badge stays centered.
+    # References: _show_view(), _refresh_mode_badge(), tests/test_v18_window.py.
+    def _sync_header_nav(self) -> None:
+        """Preview shows Settings. Settings shows Preview and Save & Preview."""
+        in_settings = self.current_view == "settings"
+        self.nav_settings.pack_forget()
+        self.nav_preview.pack_forget()
+        self.nav_save.pack_forget()
+        self.sign_in_btn.pack_forget()
+        if in_settings:
+            self.nav_save.pack(side=tk.RIGHT)
+            self.nav_preview.pack(side=tk.RIGHT, padx=(0, 4))
+        else:
+            self.nav_settings.pack(side=tk.RIGHT)
+        if self._sign_in_wanted:
+            self.sign_in_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
     # Cover the window with the Thinking overlay and gray out the controls underneath it.
     def _show_thinking(self, detail: str) -> None:
@@ -1860,6 +2436,7 @@ class AppController:
         self._set_busy(False)
         try:
             self.settings_form._sync_auth_ui()
+            self.settings_form._sync_revert_button()
         except tk.TclError:
             pass
         self._update_summary()
@@ -1869,9 +2446,10 @@ class AppController:
         state = tk.DISABLED if busy else tk.NORMAL
 
         def walk(widget: tk.Misc) -> None:
-            if widget is not self.thinking and _is_descendant(widget, self.thinking):
+            # The Searching card and scrim are Toplevels. Leave Cancel clickable.
+            if self.thinking.owns(widget):
                 return
-            if widget is not self.thinking and isinstance(
+            if isinstance(
                 widget, (ttk.Button, ttk.Entry, ttk.Checkbutton, ttk.Radiobutton, tk.Button)
             ):
                 try:
@@ -1879,11 +2457,10 @@ class AppController:
                 except tk.TclError:
                     pass
             for child in widget.winfo_children():
-                if child is self.thinking or _is_descendant(child, self.thinking):
-                    continue
                 walk(child)
 
         walk(self.root)
+        self._apply_fetch_style()
 
     # True when a Flow session token is stored for the configured site.
     def _session_is_present(self, settings: AppSettings) -> bool:
@@ -1895,16 +2472,17 @@ class AppController:
 
     # Update the Demo / Live badge and show the header sign-in button only when a session is missing.
     def _refresh_mode_badge(self, session_needs_signin: bool = False) -> None:
+        self._sign_in_wanted = False
         if self.settings.demo_mode:
             self.demo_var.set("DEMO MODE (sample data)")
             self.mode_label.configure(foreground="#a60")
-            self.sign_in_btn.pack_forget()
+            self._sync_header_nav()
             return
         site = (self.settings.site_url or "").strip()
         if not site:
             self.demo_var.set("LIVE (not configured)")
             self.mode_label.configure(foreground="#b00")
-            self.sign_in_btn.pack_forget()
+            self._sync_header_nav()
             return
         host = urlparse(site if "://" in site else "https://" + site).hostname or site
         method = (self.settings.auth_method or "session").strip().lower()
@@ -1922,10 +2500,8 @@ class AppController:
         else:
             self.demo_var.set(f"LIVE - {host}")
             self.mode_label.configure(foreground="#060")
-        if needs_btn:
-            self.sign_in_btn.pack(side=tk.RIGHT, padx=(0, 8))
-        else:
-            self.sign_in_btn.pack_forget()
+        self._sign_in_wanted = needs_btn
+        self._sync_header_nav()
 
     # Connect, restore project and reviewer, then scan immediately or stay on Settings when setup is incomplete.
     def _startup(self) -> None:
@@ -2008,7 +2584,7 @@ class AppController:
 
         return parse_review_date_label(self.date_var.get().strip())
 
-    # Show the full Review_<DDMonYYYY> path for the current date and output root.
+    # Show the full Fetch_<DDMonYYYY> path for the current date and output root.
     def _refresh_dest_preview(self) -> None:
         root = self.settings.output_root
         if not root:
@@ -2022,7 +2598,9 @@ class AppController:
 
     # Set the review date to today without starting a scan (Settings uses this too).
     def _set_today(self) -> None:
-        self.date_var.set(format_review_date(date.today()))
+        today = date.today()
+        self._pinned_today = today
+        self.date_var.set(format_review_date(today))
         self._refresh_dest_preview()
 
     # Set today from the Preview header and rescan so the new day's queue replaces the table.
@@ -2031,8 +2609,60 @@ class AppController:
         if self.current_view == "preview" and self.project and self.reviewer:
             self._start_scan("date")
 
+    # Remember whether the date field is still "today" or a day the user chose.
+    # References: _roll_pinned_review_date(), _on_date_committed().
+    def _note_review_date_edit(self) -> None:
+        try:
+            shown = self._parse_date()
+        except Exception:
+            self._pinned_today = None
+            return
+        today = date.today()
+        if shown == today:
+            self._pinned_today = today
+            return
+        if self._pinned_today is not None and shown != self._pinned_today:
+            self._pinned_today = None
+
+    # Move a review date that is still "the day we opened" onto the new calendar day.
+    # References: _start_scan(), tests/test_refresh_overnight.py.
+    def _roll_pinned_review_date(self) -> bool:
+        """Return True when midnight passed and the pinned review date moved to today.
+
+        The date field is filled with date.today() once, at startup. After the
+        machine crosses midnight that label is yesterday, and versions posted
+        today are newer than the window so Refresh drops them. A restart builds
+        the field again and they show up. Rolling here makes Refresh do that
+        without a restart. A date the user typed in stays put.
+        """
+        today = date.today()
+        try:
+            shown = self._parse_date()
+        except Exception:
+            return False
+        pin = self._pinned_today
+        if pin is None:
+            if shown == today:
+                self._pinned_today = today
+            return False
+        if shown != pin:
+            self._pinned_today = today if shown == today else None
+            return False
+        if pin == today:
+            return False
+        self._pinned_today = today
+        self.date_var.set(format_review_date(today))
+        self._refresh_dest_preview()
+        log.info(
+            "Review date followed today across midnight: %s -> %s",
+            format_review_date(pin),
+            format_review_date(today),
+        )
+        return True
+
     # Rescan when the user leaves the date field after actually changing the day.
     def _on_date_committed(self) -> None:
+        self._note_review_date_edit()
         self._refresh_dest_preview()
         if self.current_view != "preview" or not self.preview or not self.project or not self.reviewer:
             return
@@ -2239,7 +2869,7 @@ class AppController:
         else:
             self.status_var.set("Settings saved. Finish project and reviewer, then Save & Preview.")
 
-    # Fill the Exclusions & Diagnostics tab. The tab label itself never includes a count.
+    # Fill the Exclusions tab. The tab label itself never includes a count.
     def _render_exclusions(self) -> None:
         lines: list[str] = []
         if not self.preview or not self.preview.exclusions:
@@ -2253,7 +2883,7 @@ class AppController:
 
     # Fill the Diagnostics tab with the latest scan notes. Connection diagnostics append when requested.
     def _render_diagnostics(self) -> None:
-        lines = ["FRIDA diagnostics", ""]
+        lines = ["FRIDA diagnostics", f"Version {__version__}", ""]
         if self.preview:
             lines.append(f"Review date: {self.preview.review_date_label}")
             lines.append(f"Destination: {self.preview.destination}")
@@ -2321,6 +2951,9 @@ class AppController:
             self._show_view("settings")
             self.status_var.set("Project, reviewer, and destination are required before Preview.")
             return
+        # A date left on "today" since startup is yesterday after midnight.
+        # Roll it before the query so today's Flow submissions are in the window.
+        self._roll_pinned_review_date()
         try:
             review_day = self._parse_date()
         except Exception as exc:
@@ -2341,6 +2974,9 @@ class AppController:
 
         def worker() -> None:
             try:
+                # Drop the cached Shotgun session, schema, and cookie token so this
+                # scan re-reads keyring and hits Flow the way a restart does.
+                self.client.prepare_for_rescan()
                 result = ReviewQueryService(self.client, self.settings).run(
                     project,
                     reviewer,
@@ -2481,7 +3117,7 @@ class AppController:
             )
         self._update_summary()
 
-    # Show how many files are checked and disable FETCH when none are.
+    # Show how many files are checked and paint FETCH! only when at least one is selected.
     def _update_summary(self) -> None:
         if not hasattr(self, "fetch_btn"):
             return
@@ -2495,8 +3131,46 @@ class AppController:
             f" ({present} already in the review folder, left unchecked)"
             f" - estimated transfer {size_txt}"
         )
-        if not self._scanning and not self._busy_download:
-            self.fetch_btn.configure(state=tk.NORMAL if selected_files else tk.DISABLED)
+        self._apply_fetch_style()
+
+    # Blue swatch and white text when a file is selected; muted and disabled otherwise.
+    def _apply_fetch_style(self) -> None:
+        if not hasattr(self, "fetch_btn"):
+            return
+        ready = (
+            not self._scanning
+            and not self._busy_download
+            and any(self.selected.get(f.source_id) for f in self._rows)
+        )
+        if ready:
+            self.fetch_btn.configure(
+                state=tk.NORMAL,
+                bg=FETCH_READY_BG,
+                fg=FETCH_READY_FG,
+                activebackground=FETCH_READY_ACTIVE,
+                activeforeground=FETCH_READY_FG,
+                disabledforeground=FETCH_IDLE_FG,
+            )
+            return
+        self.fetch_btn.configure(
+            bg=FETCH_IDLE_BG,
+            fg=FETCH_IDLE_FG,
+            disabledforeground=FETCH_IDLE_FG,
+            state=tk.DISABLED,
+        )
+
+    # Reload the Preview avatar from the custom file or the bundled dog.
+    def refresh_avatar(self) -> None:
+        if not hasattr(self, "avatar_label"):
+            return
+        path = resolve_avatar_path(self.settings, self.app_data_dir)
+        try:
+            photo = load_square_photo(path, AVATAR_SIZE)
+        except tk.TclError:
+            log.warning("Could not load avatar from %s", path)
+            return
+        self._avatar_photo = photo
+        self.avatar_label.configure(image=photo)
 
     # Toggle Retrieve when the click lands in that column.
     def _on_click(self, event) -> None:
@@ -2567,7 +3241,7 @@ class AppController:
         def worker() -> None:
             try:
                 path = self.client.download_attachment_to(src, target)
-                members = eligible_payload_members(list_zip_members(path))
+                members = eligible_payload_members(list_zip_members(path), self.settings.allowed_extensions)
                 new_files = [
                     SourceFile(
                         source_id=f"{src.source_id}:m:{m.index}",
@@ -2625,7 +3299,7 @@ class AppController:
         mgr = DownloadManager(self.settings, self.app_data_dir)
         self._download_mgr = mgr
         self._busy_download = True
-        self.fetch_btn.configure(state=tk.DISABLED)
+        self._apply_fetch_style()
         plan = mgr.build_plan(
             self.preview.project,
             self.preview.review_date_label,
@@ -2693,5 +3367,5 @@ def run_app(app_data_dir: Optional[Path] = None) -> None:
     except tk.TclError:
         pass
     AppController(root, app_data_dir=app_data_dir)
-    root.after(300, lambda: apply_window_icon(root))
+    root.after(300, lambda: (apply_window_icon(root), hide_titlebar_icon(root)))
     root.mainloop()

@@ -5,7 +5,11 @@ Purpose:
     - Allowed canonical asset categories: Weapons, Environment, Items, Vehicles.
     - Character-family categories are always excluded.
     - Ambiguous categories (such as Props unless explicitly enabled) are excluded.
-    - Allowed standalone/extracted payload extensions: `.mb` and `.spp` only.
+    - Allowed payload extensions come from Settings (`allowed_extensions`).
+      The default is `.mb` and `.spp`. A reviewer can add other extensions;
+      those choices are not rejected by an older media denylist.
+    - Executable suffixes (`.exe`, `.bat`, `.cmd`, and similar) stay blocked.
+    - `.zip` stays an archive container and is never a payload.
     - Prohibits compound executable traps (e.g. `example.mb.exe`) and unsafe ZIP
       member paths (absolute paths, `..` traversal, Windows drives/UNC).
 
@@ -25,40 +29,12 @@ from typing import Iterable, Optional
 from .models import ExclusionRecord, SourceFile, SourceKind
 
 
-# Only Maya binary (.mb) and Substance Painter (.spp) payloads are eligible for review download.
-ALLOWED_EXTENSIONS = frozenset({"mb", "spp"})
+# Default payload suffixes when Settings has not stored an allowlist yet.
+DEFAULT_ALLOWED_EXTENSIONS = frozenset({"mb", "spp"})
 
-# Explicit denylist of common studio/media/executable formats that must never be downloaded.
-PROHIBITED_STANDALONE_EXTENSIONS = frozenset(
-    {
-        "png",
-        "jpg",
-        "jpeg",
-        "fbx",
-        "ztl",
-        "zpr",
-        "zbrush",
-        "ma",
-        "obj",
-        "sbs",
-        "sbsar",
-        "mp4",
-        "mov",
-        "avi",
-        "exe",
-        "bat",
-        "cmd",
-        "ps1",
-        "dll",
-        "so",
-        "dylib",
-        "txt",
-        "pdf",
-        "hip",
-        "blend",
-        "max",
-        "c4d",
-    }
+# Executable suffixes stay blocked even if someone types them into Custom extensions.
+BLOCKED_EXECUTABLE_EXTENSIONS = frozenset(
+    {"exe", "bat", "cmd", "com", "scr", "ps1", "dll", "so", "dylib"}
 )
 
 # Canonical category names displayed in the Preview table and accepted for download.
@@ -102,6 +78,8 @@ class FilterConfig:
     )
     # When True, Prop/Props map to Items (opt-in via Settings).
     treat_props_as_items: bool = False
+    # Payload suffixes from Settings. Dotted or bare forms both work. None uses the default.
+    allowed_extensions: Optional[tuple[str, ...]] = None
 
 
 # Lowercase and collapse underscores/dashes/whitespace for consistent category lookup.
@@ -160,14 +138,32 @@ def extension_of(filename: str) -> str:
     return name.rsplit(".", 1)[-1].lower()
 
 
-# Return True only if filename has an approved payload extension (.mb or .spp) and is not executable.
-def is_allowed_payload_filename(filename: str) -> bool:
+# Turn Settings values into a set of bare lowercase suffixes. None means the default .mb/.spp list.
+def allowed_extension_set(allowed: Optional[Iterable[str]] = None) -> frozenset[str]:
+    if allowed is None:
+        return DEFAULT_ALLOWED_EXTENSIONS
+    found: set[str] = set()
+    for item in allowed:
+        token = str(item).strip().lower()
+        if token.startswith("."):
+            token = token[1:]
+        if token and token != "zip" and token not in BLOCKED_EXECUTABLE_EXTENSIONS:
+            found.add(token)
+    return frozenset(found)
+
+
+# Human-readable allowlist for exclusion lines, e.g. ".mb, .png".
+def describe_allowed_extensions(allowed: Optional[Iterable[str]] = None) -> str:
+    names = sorted("." + ext for ext in allowed_extension_set(allowed))
+    return ", ".join(names) if names else "(none)"
+
+
+# Return True when the final suffix is in the allowlist and is not an executable trap.
+def is_allowed_payload_filename(filename: str, allowed: Optional[Iterable[str]] = None) -> bool:
     ext = extension_of(filename)
-    if ext not in ALLOWED_EXTENSIONS:
+    if ext in BLOCKED_EXECUTABLE_EXTENSIONS:
         return False
-    # Belt-and-suspenders guard against executable endings.
-    lower = filename.lower()
-    if lower.endswith(".exe") or lower.endswith(".bat") or lower.endswith(".cmd"):
+    if ext not in allowed_extension_set(allowed):
         return False
     return True
 
@@ -177,22 +173,24 @@ def is_zip_filename(filename: str) -> bool:
     return extension_of(filename) == "zip"
 
 
-# Classify a filename as 'payload', 'zip', or 'prohibited' with a human-readable reason.
+# Classify a filename as 'payload', 'zip', or 'prohibited' using the active allowlist.
 # References: review_query.ReviewQueryService, filter_source_files().
 def classify_filename(
     filename: str,
+    allowed: Optional[Iterable[str]] = None,
 ) -> tuple[str, Optional[str]]:
     """Return ('payload'|'zip'|'prohibited', reason_if_not_payload_or_zip)."""
     ext = extension_of(filename)
     if ext == "zip":
         return "zip", None
-    if ext in ALLOWED_EXTENSIONS and is_allowed_payload_filename(filename):
+    if ext in BLOCKED_EXECUTABLE_EXTENSIONS:
+        return "prohibited", f"Executable extension is not allowed: {filename}"
+    if is_allowed_payload_filename(filename, allowed):
         return "payload", None
-    if ext in PROHIBITED_STANDALONE_EXTENSIONS:
-        return "prohibited", f"Prohibited standalone extension .{ext}: {filename}"
+    shown = describe_allowed_extensions(allowed)
     if not ext:
-        return "prohibited", f"Missing or invalid extension: {filename}"
-    return "prohibited", f"Unapproved extension .{ext}: {filename}"
+        return "prohibited", f"Missing or invalid extension: {filename} (allowed: {shown})"
+    return "prohibited", f"Extension .{ext} is not allowed ({shown}): {filename}"
 
 
 # Filter candidate SourceFiles by category first, then extension/kind, returning (kept, exclusions).
@@ -267,9 +265,9 @@ def filter_source_files(
             kept.append(src)
             continue
 
-        # ZIP member rows must match an allowed payload extension (.mb / .spp).
+        # ZIP member rows must match the reviewer's allowed extensions.
         if src.kind == SourceKind.ZIP_MEMBER:
-            kind, why = classify_filename(src.filename)
+            kind, why = classify_filename(src.filename, config.allowed_extensions)
             if kind != "payload":
                 exclusions.append(
                     ExclusionRecord(
@@ -284,7 +282,7 @@ def filter_source_files(
             continue
 
         # Direct standalone files must be approved payloads (never uninspected ZIPs or prohibited media).
-        kind, why = classify_filename(src.filename)
+        kind, why = classify_filename(src.filename, config.allowed_extensions)
         if kind == "zip":
             # Direct ZIP without member list should be expressed as UNRESOLVED_ZIP upstream.
             exclusions.append(

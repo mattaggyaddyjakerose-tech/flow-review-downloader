@@ -3,7 +3,7 @@
 This folder is the deliverable you copy to a Windows PC.
 
 **What is FRIDA?**
-**FRIDA** stands for **Flow Review Item Download Assistant** — a desktop helper for downloading daily Autodesk Flow review files (`.mb` and `.spp`) into dated `Review_<DDMonYYYY>` folders.
+**FRIDA** stands for **Flow Review Item Download Assistant** — a desktop helper for downloading daily Autodesk Flow review files (`.mb` and `.spp`) into dated `Fetch_<DDMonYYYY>` folders.
 
 **End-user steps**
 

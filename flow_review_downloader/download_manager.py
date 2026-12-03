@@ -6,7 +6,7 @@ Purpose:
     `Retrieve` selection states (auto-unchecking files already on disk),
     executes direct file transfers with bounded concurrency and retry,
     downloads each needed ZIP archive once into staging, extracts only the
-    selected `.mb` / `.spp` members into `Review_<DDMonYYYY>` (cleanly
+    selected `.mb` / `.spp` members into `Fetch_<DDMonYYYY>` (cleanly
     overwriting existing files when manually re-checked), discards staging
     archives afterward, emits per-file progress updates to the UI, and records
     an audit JSON manifest under AppData. Also provides `http_fetch_to_path()`
@@ -340,6 +340,7 @@ class DownloadManager:
                     cancel_check=self.cancelled,
                     progress=lambda n, b, t: emit(n, TransferStatus.EXTRACTING, b, t, "Extracting"),
                     overwrite=overwrite,
+                    allowed=self.settings.allowed_extensions,
                 )
                 written_by_idx = {idx: path for idx, path in written}
                 for item in members:

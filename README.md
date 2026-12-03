@@ -6,7 +6,7 @@
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v18.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v20.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
 2. Double-click **`Install.bat`**. If auto-detect cannot find Python, copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe`.
 3. Launch from the Desktop / Start Menu shortcut **FRIDA**.
 
@@ -18,19 +18,19 @@ The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` (the `scr
 
 - Retrieves only assets in **Weapons, Environment, Items, Vehicles**
 - Writes only **`.mb` / `.spp`** into the review folder (ZIPs are temporary transport only)
-- Never downloads payloads until you press **`FETCH`** in the Preview pane
+- Never downloads payloads until you press **`FETCH!`** in the Preview pane
 - Operates **read-only** against Flow (no status changes, notes, approvals, or Perforce submits)
 - Does not launch Flow Create, Maya, or Painter automatically
 - Safely promotes staged downloads across drives (e.g., staging on `C:\` to review folders on `D:\` or network drives) without partial target files
 
 ## Review folder naming
 
-Folders are named `Review_<DDMonYYYY>` using fixed English month abbreviations and a zero-padded day:
+Folders are named `Fetch_<DDMonYYYY>` using fixed English month abbreviations and a zero-padded day:
 
 | Review date       | Folder name         |
 |-------------------|---------------------|
-| 1 December 2026   | `Review_01Dec2026`  |
-| 12 December 2026  | `Review_12Dec2026`  |
+| 1 December 2026   | `Fetch_01Dec2026`   |
+| 12 December 2026  | `Fetch_12Dec2026`   |
 
 No spaces, slashes, or dashes in the date token. Generated collision suffixes use underscores. Original artist filenames are preserved when safe.
 
@@ -82,16 +82,16 @@ Desktop shortcut: **FRIDA.lnk** -> `launch.bat`, icon `assets\FRIDA.ico`.
 ### First-run settings
 
 1. Leave **Demo mode** enabled to explore FRIDA with sample Weapons / Environment / Items / Vehicles.
-2. Choose an **output root** (parent of `Review_<date>` folders, on any local or mounted drive).
+2. Choose an **output root** (parent of `Fetch_<date>` folders, on any local or mounted drive).
 3. For live use: uncheck **Demo mode**, enter your Flow site URL, click **Sign in with Autodesk ID…** to authenticate in your browser (session token is stored in Windows Credential Manager — no manual login, email, or Personal Access Token required), then click **Save** and pick your **Project**. Studio admins can optionally switch Authentication to **Script API Key (Admin)**.
 
 ### Daily workflow
 
-1. When Project, Reviewer, and the destination folder are already set, FRIDA opens centered on the primary work area, goes straight to **Preview**, and scans. The window dims and a **Thinking** card shows live status until the scan finishes. Cancel stops it.
-2. A first run, or a live sign-in that still needs a site, project, or reviewer, opens **Settings** in that same window. **Back to Preview** returns to the table. Settings has three sections: Settings, Exclusions & Diagnostics, and Diagnostics.
+1. When Project, Reviewer, and the destination folder are already set, FRIDA opens centered on the primary work area, goes straight to **Preview**, and scans. The window stays visible under a tint, and a **Searching** card shows live status until the scan finishes. Cancel stops it.
+2. A first run, or a live sign-in that still needs a site, project, or reviewer, opens **Settings** in that same window. **Preview** in the header returns to the table, and **Save & Preview** saves then returns. Settings has three sections: Settings, Exclusions & Diagnostics, and Diagnostics.
 3. Preview lists every pending review that still needs a response. Files already sitting at their planned destination start unchecked. Newly arrived files stay checked.
 4. Sort, filter, or change Retrieve. Use **Inspect ZIP…** only if a remote server does not support automatic HTTP Range ZIP peeking.
-5. **`FETCH`** plays `assets\FRIDA_FETCH.wav` and fills the **Downloads** pane under the table: overall progress, one row per file, inline errors, Cancel, and Open review folder. Checking a file that is already on disk and fetching again replaces that file.
+5. **`FETCH!`** plays `assets\FRIDA_FETCH.wav` and fills the **Downloads** pane under the table: overall progress, one row per file, inline errors, Cancel, and Open review folder. Checking a file that is already on disk and fetching again replaces that file.
 
 ## Configuration notes (live)
 

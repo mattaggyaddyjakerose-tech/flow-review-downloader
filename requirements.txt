@@ -12,5 +12,7 @@ keyring==25.6.0
 requests==2.32.3
 # IANA timezone database for zoneinfo on Windows workstations.
 tzdata==2025.2
+# Square-crops the Preview avatar and converts a user-chosen image to PNG.
+pillow>=10.0.0
 # Automated unit test framework for tests/test_*.py.
 pytest==8.3.5

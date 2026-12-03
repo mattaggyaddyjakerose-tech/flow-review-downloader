@@ -57,7 +57,7 @@ def test_selective_extract_and_no_leftover_zip(tmp_path: Path):
     members = eligible_payload_members(list_zip_members(zpath))
     # Only extract a.mb
     a = next(m for m in members if m.basename == "a.mb")
-    dest = tmp_path / "Review_01Dec2026"
+    dest = tmp_path / "Fetch_01Dec2026"
     written = extract_selected_members(
         zpath,
         [(a.index, a.name)],
@@ -76,7 +76,7 @@ def test_extract_overwrites_existing_member_when_requested(tmp_path: Path):
     zpath = tmp_path / "pkg.zip"
     with zipfile.ZipFile(zpath, "w") as zf:
         zf.writestr("a.mb", b"NEW-BYTES")
-    dest = tmp_path / "Review_01Dec2026"
+    dest = tmp_path / "Fetch_01Dec2026"
     dest.mkdir()
     (dest / "a.mb").write_bytes(b"OLD-CORRUPT")
     written = extract_selected_members(

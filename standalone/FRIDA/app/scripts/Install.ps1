@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click Windows installer for FRIDA - Flow Review Item Download Assistant (v18).
+  One-click Windows installer for FRIDA - Flow Review Item Download Assistant (v20).
 
 .DESCRIPTION
   Purpose:
@@ -579,7 +579,7 @@ function New-AppShortcut {
 # --- Main install workflow ---------------------------------------------------
 # Print banner, validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v18)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v20)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."

@@ -8,14 +8,15 @@ Purpose:
     3. Maps live or mock rows into `SourceFile` records and deduplicates them.
     4. Applies `filters.filter_source_files()` (category + extension allowlist).
     5. Auto-inspects remote/local ZIP directories via HTTP Range reads so only
-       eligible `.mb` / `.spp` members appear in the preview table.
+       members matching `settings.allowed_extensions` appear in the preview table.
     6. Probes missing byte sizes in parallel for Direct files and unresolved ZIPs.
 
 Connections:
     - Called by `ui.AppController._start_scan()` for startup scans and refreshes.
     - Uses `flow_client.py` (or `mock_flow_client.py`), `filters.py`,
       `archive_service.py`, `paths.py`, `models.py`, and `settings.py`.
-    - Verified by `tests/test_review_and_download.py` and `tests/test_live_flow_scan.py`.
+    - Verified by `tests/test_review_and_download.py`, `tests/test_live_flow_scan.py`,
+      and `tests/test_refresh_overnight.py`.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from .archive_service import ArchiveLimits, eligible_payload_members
-from .filters import FilterConfig, filter_source_files
+from .filters import FilterConfig, describe_allowed_extensions, filter_source_files
 from .flow_client import FlowClient, FlowError
 from .mock_flow_client import MockFlowClient, build_mock_source_files
 from .models import (
@@ -88,7 +89,7 @@ class ReviewQueryService:
         cancel_check=None,
         on_status=None,
     ) -> PreviewResult:
-        # Report a short live status line to the in-window Thinking overlay when the UI asks for one.
+        # Report a short live status line to the Searching overlay when the UI asks for one.
         def status(msg: str) -> None:
             if not on_status:
                 return
@@ -97,7 +98,10 @@ class ReviewQueryService:
             except Exception:
                 log.debug("Scan status callback failed", exc_info=True)
 
-        # Compute destination folder name (Review_<DDMonYYYY>) and UTC query bounds.
+        # Compute destination folder name (Fetch_<DDMonYYYY>) and UTC query bounds.
+        # ui.AppController rolls a pinned "today" forward before calling run(), so
+        # a submission posted after midnight is inside this window. Versions newer
+        # than day_end stay excluded (tomorrow is not pulled into today's folder).
         status("Preparing the review window")
         label = format_review_date(review_day)
         dest = resolve_review_destination(output_root, review_day)
@@ -138,16 +142,19 @@ class ReviewQueryService:
             seen.add(src.source_id)
             deduped.append(src)
 
-        # Apply studio category and extension allowlist rules (Weapons/Environment/Items/Vehicles + .mb/.spp).
-        status("Filtering eligible Maya and Painter files")
+        # Apply category rules and the reviewer's allowed extensions.
+        allowed = tuple(self.settings.allowed_extensions)
+        shown = describe_allowed_extensions(allowed)
+        status(f"Filtering files ({shown})")
         filter_cfg = FilterConfig(
             category_aliases=dict(self.settings.category_aliases),
             treat_props_as_items=self.settings.treat_props_as_items,
+            allowed_extensions=allowed,
         )
         kept, exclusions = filter_source_files(deduped, filter_cfg)
         exclusions.extend(extra_exclusions)
 
-        # Auto-inspect ZIP central directories (no payload download) to expand eligible .mb/.spp members.
+        # Auto-inspect ZIP central directories (no payload download) for allowed members.
         status("Inspecting ZIP archives")
         files: list[SourceFile] = []
         unresolved: list[SourceFile] = []
@@ -175,7 +182,7 @@ class ReviewQueryService:
                 inspected = self.client.inspect_zip_metadata(src, limits=archive_limits)
                 if inspected is not None:
                     members, total_archive_bytes = inspected
-                    eligible = eligible_payload_members(members)
+                    eligible = eligible_payload_members(members, allowed)
                     non_dir = [m for m in members if not m.is_dir]
                     eligible_idx = {m.index for m in eligible}
                     skipped_members = [m for m in non_dir if m.index not in eligible_idx]
@@ -200,7 +207,7 @@ class ReviewQueryService:
                                 review_entity_id=src.review_entity_id,
                             )
                         )
-                    # Record a compact summary of non-.mb/.spp members skipped inside this ZIP.
+                    # Record members whose suffix is outside the active allowlist.
                     if skipped_members:
                         ext_counts: dict[str, int] = {}
                         for sm in skipped_members:
@@ -214,8 +221,8 @@ class ReviewQueryService:
                             exclusions.append(
                                 ExclusionRecord(
                                     reason=(
-                                        f"ZIP inspected ({len(non_dir)} file(s): {ext_summary}) — "
-                                        "no .mb or .spp files inside"
+                                        f"ZIP inspected ({len(non_dir)} file(s): {ext_summary}) - "
+                                        f"no files matching allowed extensions ({shown})"
                                     ),
                                     filename=src.filename,
                                     asset_code=src.asset.code,
@@ -226,8 +233,8 @@ class ReviewQueryService:
                             exclusions.append(
                                 ExclusionRecord(
                                     reason=(
-                                        f"Excluded {len(skipped_members)} non-.mb/.spp member(s) "
-                                        f"inside {src.filename}: {ext_summary}"
+                                        f"Excluded {len(skipped_members)} member(s) outside allowed "
+                                        f"extensions ({shown}) inside {src.filename}: {ext_summary}"
                                     ),
                                     filename=src.filename,
                                     asset_code=src.asset.code,
@@ -241,7 +248,7 @@ class ReviewQueryService:
                     )
                     zip_diag_notes.append(
                         f"Auto-inspected ZIP '{src.filename}' ({size_note}): "
-                        f"{len(eligible)} eligible .mb/.spp file(s) out of {len(non_dir)} total member(s)"
+                        f"{len(eligible)} eligible file(s) ({shown}) out of {len(non_dir)} total member(s)"
                     )
                 else:
                     unresolved.append(src)

@@ -101,6 +101,10 @@ class AppSettings:
     # Last authenticated reviewer id (non-secret); revalidated at startup
     reviewer_id: Optional[int] = None
     reviewer_name: str = ""
+    # User-chosen avatar copied into AppData. Empty means the bundled FRIDA.png.
+    custom_avatar_path: str = ""
+    # Payload suffixes included in Preview. Missing keys keep the .mb/.spp default.
+    allowed_extensions: list[str] = field(default_factory=lambda: [".mb", ".spp"])
 
     # Serialize settings and nested QueueMapping into a JSON-safe dictionary.
     def to_dict(self) -> dict[str, Any]:
@@ -120,7 +124,67 @@ class AppSettings:
             settings.queue = QueueMapping(
                 **{k: v for k, v in queue_data.items() if k in q_known}
             )
+        # Older settings.json files omit this key. An explicit list is normalized.
+        if "allowed_extensions" in filtered:
+            settings.allowed_extensions = normalize_allowed_extensions(filtered["allowed_extensions"])
+        else:
+            settings.allowed_extensions = [".mb", ".spp"]
         return settings
+
+
+# Checkbox extensions shown on the Exclusions tab. Only .mb and .spp start checked.
+COMMON_SEARCH_EXTENSIONS = (
+    ".mb",
+    ".ma",
+    ".spp",
+    ".fbx",
+    ".obj",
+    ".ztl",
+    ".zpr",
+    ".tbscene",
+    ".png",
+    ".jpg",
+    ".tga",
+    ".psd",
+    ".tif",
+    ".exr",
+    ".mp4",
+    ".mov",
+)
+
+# Executable suffixes are never stored as searchable payloads.
+_BLOCKED_EXTENSION_TOKENS = frozenset({"exe", "bat", "cmd", "com", "scr", "ps1", "dll", "so", "dylib"})
+
+
+# Normalize one token to ".ext" or return "" when it is not a payload suffix.
+def normalize_extension_token(token: str) -> str:
+    text = str(token).strip().lower()
+    if not text:
+        return ""
+    body = text[1:] if text.startswith(".") else text
+    if not body or any(not ch.isalnum() for ch in body):
+        return ""
+    if body == "zip" or body in _BLOCKED_EXTENSION_TOKENS:
+        return ""
+    return "." + body
+
+
+# Normalize a stored list or a comma-separated custom field into unique dotted suffixes.
+def normalize_allowed_extensions(values) -> list[str]:
+    if values is None:
+        return []
+    items = values if isinstance(values, (list, tuple)) else [values]
+    found: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        for part in str(item).replace(";", ",").split(","):
+            ext = normalize_extension_token(part)
+            if ext and ext not in seen:
+                seen.add(ext)
+                found.append(ext)
+    return found
 
 
 # Resolve the per-user AppData base parent directory (%LOCALAPPDATA% on Windows, XDG on POSIX).

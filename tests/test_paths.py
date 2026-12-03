@@ -2,7 +2,7 @@
 
 Purpose:
     Verifies locale-independent `DDMonYYYY` date formatting/parsing, flat
-    `Review_<DDMonYYYY>` folder naming, Windows filename sanitization, and
+    `Fetch_<DDMonYYYY>` folder naming, Windows filename sanitization, and
     deterministic filename collision disambiguation.
 
 Connections:
@@ -16,16 +16,19 @@ from flow_review_downloader.paths import (
     format_review_date,
     parse_review_date_label,
     review_folder_name,
+    resolve_review_destination,
     sanitize_filename,
 )
 
 
-# Verify zero-padded day + fixed English month abbreviations produce `Review_DDMonYYYY` with no separators.
+# Verify zero-padded day + fixed English month abbreviations produce Fetch_<DDMonYYYY>.
 def test_date_format_zero_padded_and_english_months():
     assert format_review_date(date(2026, 12, 1)) == "01Dec2026"
     assert format_review_date(date(2026, 12, 12)) == "12Dec2026"
-    assert review_folder_name(date(2026, 12, 1)) == "Review_01Dec2026"
-    assert review_folder_name(date(2026, 12, 12)) == "Review_12Dec2026"
+    assert review_folder_name(date(2026, 12, 1)) == "Fetch_01Dec2026"
+    assert review_folder_name(date(2026, 12, 12)) == "Fetch_12Dec2026"
+    assert review_folder_name("02Dec2026") == "Fetch_02Dec2026"
+    assert resolve_review_destination("D:/__REVIEW", date(2026, 12, 2)).name == "Fetch_02Dec2026"
     assert "-" not in format_review_date(date(2026, 1, 5))
     assert " " not in format_review_date(date(2026, 1, 5))
     assert "/" not in format_review_date(date(2026, 1, 5))

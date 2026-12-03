@@ -7,7 +7,8 @@ Purpose:
     reads remote S3/Flow ZIP Central Directories via HTTP Range GET requests
     (`HttpRangeReader`) without downloading file payloads, probes remote file
     sizes via 1-byte Range GET (`probe_remote_file_size`), and streams only
-    user-selected `.mb` / `.spp` members atomically into the review folder.
+    user-selected members whose extensions are in the reviewer's allowlist
+    atomically into the review folder.
 
 Connections:
     - Used by `flow_client.py` (`inspect_zip_metadata`, `probe_file_size`) and
@@ -418,19 +419,20 @@ def list_zip_members(
             zf.close()
 
 
-# Filter a ZIP's ZipMemberInfo list down to safe, non-symlink, non-nested .mb / .spp payloads.
+# Filter a ZIP's ZipMemberInfo list down to safe members whose suffix is allowed.
 # References: review_query.ReviewQueryService.run(), ui.AppController._inspect_zip().
 def eligible_payload_members(
     members: Iterable[ZipMemberInfo],
+    allowed: Optional[Iterable[str]] = None,
 ) -> list[ZipMemberInfo]:
-    """Return ZIP members that are safe eligible .mb/.spp payloads."""
+    """Return ZIP members that are safe payloads in the active allowlist."""
     result: list[ZipMemberInfo] = []
     for m in members:
         if m.is_dir or m.is_symlink:
             continue
         if not m.basename:
             continue
-        if not is_allowed_payload_filename(m.basename):
+        if not is_allowed_payload_filename(m.basename, allowed):
             continue
         if m.basename.lower().endswith(".zip"):
             continue
@@ -450,6 +452,7 @@ def extract_selected_members(
     cancel_check: Optional[Callable[[], bool]] = None,
     progress: Optional[Callable[[str, int, int], None]] = None,
     overwrite: bool = False,
+    allowed: Optional[Iterable[str]] = None,
 ) -> list[tuple[int, Path]]:
     """Extract selected members by (index, expected_name) into destination_dir.
 
@@ -497,7 +500,7 @@ def extract_selected_members(
             safe = zip_member_safe_name(info.filename)
             if not safe:
                 raise ArchiveError(f"Unsafe member path: {info.filename!r}")
-            if not is_allowed_payload_filename(safe):
+            if not is_allowed_payload_filename(safe, allowed):
                 raise ArchiveError(f"Ineligible member: {safe}")
 
             final_name = name_map.get(index) or safe

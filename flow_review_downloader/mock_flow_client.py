@@ -428,7 +428,7 @@ def build_mock_source_files(
     client: MockFlowClient, rows: list[dict[str, Any]]
 ) -> list[SourceFile]:
     """Expand mock catalog rows into SourceFile candidates (pre-filter)."""
-    from .archive_service import eligible_payload_members, list_zip_members
+    from .archive_service import list_zip_members
 
     out: list[SourceFile] = []
     for row in rows:
@@ -473,8 +473,12 @@ def build_mock_source_files(
                     )
                 )
             elif kind == "zip_with_members":
-                members = eligible_payload_members(list_zip_members(path))
+                # Keep every safe member. filter_source_files applies allowed_extensions
+                # and records the ones the reviewer did not check.
+                members = list_zip_members(path)
                 for m in members:
+                    if m.is_dir or m.is_symlink or not m.basename:
+                        continue
                     out.append(
                         SourceFile(
                             source_id=f"zip:{f['attachment_id']}:{m.index}",

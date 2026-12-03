@@ -1,6 +1,6 @@
 @echo off
 REM ============================================================================
-REM FRIDA (Flow Review Item Download Assistant) - Windows Standalone Installer (v18)
+REM FRIDA (Flow Review Item Download Assistant) - Windows Standalone Installer (v20)
 REM Purpose:
 REM   Double-click entry point for Windows users. Refuses to run until the ZIP
 REM   is fully extracted, refreshes Machine/User PATH, and runs
@@ -9,7 +9,7 @@ REM Connections:
 REM   - Invokes standalone/FRIDA/app/scripts/Install.ps1.
 REM   - Optional Python override lives in app\setup.ini (see app\setup.ini.example).
 REM ============================================================================
-title FRIDA - Flow Review Item Download Assistant - Install v18
+title FRIDA - Flow Review Item Download Assistant - Install v20
 cd /d "%~dp0"
 
 REM Refuse to run from inside an unextracted ZIP (the script payload must exist).

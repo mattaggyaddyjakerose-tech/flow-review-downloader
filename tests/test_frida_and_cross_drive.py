@@ -236,7 +236,7 @@ def test_atomic_replace_cross_drive_fallback(monkeypatch, tmp_path: Path, error_
 # Verify DownloadManager succeeds on attempt 1 with zero retries when staging and destination simulate different drives.
 def test_download_manager_cross_drive_succeeds_without_retries(monkeypatch, tmp_path: Path):
     app_data = tmp_path / "c_appdata"
-    review_dir = tmp_path / "d_review" / "Review_02Dec2026"
+    review_dir = tmp_path / "d_review" / "Fetch_02Dec2026"
     payload = b"SUBSTANCE_PAINTER_DATA_" * 2048
 
     src = SourceFile(

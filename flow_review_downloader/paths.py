@@ -1,14 +1,14 @@
 """Review folder naming, Windows filename sanitization, and collision safety.
 
 Purpose:
-    Formats daily review folder names (`Review_<DDMonYYYY>` with fixed English
+    Formats daily review folder names (`Fetch_<DDMonYYYY>` with fixed English
     month names), sanitizes filenames against Windows invalid characters and
     reserved device names, deterministically disambiguates duplicate names,
     guards destination path containment, and performs non-overwriting atomic
     moves.
 
 Connections:
-    - Used by `review_query.py` and `ui.py` to compute `Review_<DDMonYYYY>` paths.
+    - Used by `review_query.py` and `ui.py` to compute `Fetch_<DDMonYYYY>` paths.
     - Used by `download_manager.py` and `archive_service.py` to keep every
       written file safely inside the target review folder without overwriting
       unrelated files.
@@ -28,7 +28,7 @@ from datetime import date, datetime
 from pathlib import Path, PureWindowsPath
 from typing import Iterable, Optional
 
-# Fixed English month abbreviations so Review_<DDMonYYYY> never varies by OS locale.
+# Fixed English month abbreviations so Fetch_<DDMonYYYY> never varies by OS locale.
 _MONTHS = (
     "Jan",
     "Feb",
@@ -84,7 +84,7 @@ def parse_review_date_label(label: str) -> date:
     return date(year, month, day)
 
 
-# Build the canonical daily review subfolder name: Review_<DDMonYYYY>.
+# Build the canonical daily download subfolder name: Fetch_<DDMonYYYY>.
 def review_folder_name(d: date | datetime | str) -> str:
     if isinstance(d, str):
         label = d
@@ -92,10 +92,10 @@ def review_folder_name(d: date | datetime | str) -> str:
         parse_review_date_label(label)
     else:
         label = format_review_date(d)
-    return f"Review_{label}"
+    return f"Fetch_{label}"
 
 
-# Combine output_root and Review_<DDMonYYYY> into a resolved absolute Path.
+# Combine output_root and Fetch_<DDMonYYYY> into a resolved absolute Path.
 # References: review_query.ReviewQueryService.run(), ui.AppController.
 def resolve_review_destination(
     output_root: Path | str, review_date: date | datetime | str

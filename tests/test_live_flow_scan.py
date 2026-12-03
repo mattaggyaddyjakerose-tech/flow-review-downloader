@@ -785,7 +785,7 @@ def test_download_manager_emits_per_file_progress_and_stops_on_non_transient(tmp
         filename="bad.mb",
         kind=SourceKind.DIRECT,
     )
-    plan = mgr.build_plan(proj, "01Dec2026", tmp_path / "out" / "Review_01Dec2026", [ok_src, bad_src])
+    plan = mgr.build_plan(proj, "01Dec2026", tmp_path / "out" / "Fetch_01Dec2026", [ok_src, bad_src])
 
     attempts = {"bad.mb": 0}
     events: list[tuple[str, TransferStatus]] = []
@@ -806,6 +806,7 @@ def test_download_manager_emits_per_file_progress_and_stops_on_non_transient(tmp
     )
     assert summary.success_count == 1
     assert summary.failed_count == 1
+    assert str(summary.destination_dir).endswith("Fetch_01Dec2026")
     assert attempts["bad.mb"] == 1  # Non-transient HTML error did not waste retries
     assert ("ok.mb", TransferStatus.COMPLETE) in events
     assert ("bad.mb", TransferStatus.FAILED) in events

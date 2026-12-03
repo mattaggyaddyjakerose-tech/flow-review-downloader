@@ -19,7 +19,8 @@ Connections:
       file transfers.
     - Uses `autodesk_auth.py`, `archive_service.py`, `download_manager.py`,
       `models.py`, and `settings.py`.
-    - Verified by `tests/test_live_flow_scan.py`.
+    - Verified by `tests/test_live_flow_scan.py` and
+      `tests/test_refresh_overnight.py`.
 """
 
 from __future__ import annotations
@@ -147,6 +148,17 @@ class FlowClient(ABC):
     def launch_create(self) -> tuple[bool, str]:
         """Open or bring forward Flow Create. Returns (ok, message)."""
 
+    # Drop cached transport state before a scan. LiveFlowClient overrides this.
+    # References: ui.AppController._start_scan(), LiveFlowClient.prepare_for_rescan().
+    def prepare_for_rescan(self) -> None:
+        """Forget cached transport state so the next query matches a fresh process.
+
+        Demo mode has no HTTP session to drop. LiveFlowClient closes the
+        shotgun_api3 client so Refresh re-reads the session token and opens a
+        new connection instead of reusing the one created at startup.
+        """
+        return
+
 
 # Factory returning MockFlowClient in Demo Mode or LiveFlowClient for live Flow sites.
 # References: main.main(), ui.AppController.
@@ -177,6 +189,7 @@ class LiveFlowClient(FlowClient):
         self.last_scan_diagnostics: list[str] = []
 
     # Open and validate a shotgun_api3.Shotgun connection (session token, script key, or legacy user).
+    # The session is reused until prepare_for_rescan() drops it (Refresh / every scan).
     def _connect_transport(self):
         """Establish and verify the shotgun_api3 session without requiring reviewer_id."""
         if self._sg is not None:
@@ -277,6 +290,35 @@ class LiveFlowClient(FlowClient):
                     "Click 'Sign in with Autodesk ID' to sign in again."
                 ) from exc
             raise FlowAuthError(f"Authentication to {site} failed: {exc}") from exc
+
+    # Close the cached Shotgun session so the next scan re-reads the token and schema.
+    # References: ui.AppController._start_scan(), FlowClient.prepare_for_rescan().
+    def prepare_for_rescan(self) -> None:
+        """Drop the cached Shotgun client, schema, and session-token snapshot.
+
+        A FRIDA window keeps one LiveFlowClient for the life of the process.
+        shotgun_api3 stores the session token, server info, and HTTP connection
+        on that object, and the auth-cookie opener is built from the same
+        client. Leaving the app open overnight must not keep querying through
+        that snapshot: Refresh closes it and the next `_connect_transport()`
+        reads the token from the keyring again, the same way a restart does.
+        """
+        sg = self._sg
+        self._sg = None
+        self._active_session_token = None
+        self._active_site_url = ""
+        self._field_cache.clear()
+        if sg is None:
+            return
+        closer = getattr(sg, "close", None)
+        if not callable(closer):
+            closer = getattr(sg, "_close_connection", None)
+        if not callable(closer):
+            return
+        try:
+            closer()
+        except Exception:
+            log.debug("Could not close cached Flow HTTP session", exc_info=True)
 
     # Ensure an active shotgun_api3 connection exists before running any Flow query.
     def _require(self):
@@ -794,6 +836,9 @@ class LiveFlowClient(FlowClient):
                 if include_overdue:
                     in_window.append(row)
             else:
+                # After midnight the UI still has yesterday pinned, and a submission
+                # posted today is past day_end. It stays hidden until the review
+                # date rolls forward (ui.AppController._roll_pinned_review_date).
                 newer_count += 1
 
         if older_count and not include_overdue:

@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v18 (v18 = FRIDA App 1.0.9).
-  Automated test suite: 67 passing unit and local-HTTP integration tests.
+  Releases: v11 through v20 (v20 = FRIDA App 1.0.10).
+  Automated test suite: 86 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v18)
+  3) Chronological Version History (v1 through v20)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -89,23 +89,34 @@ Hard invariants that MUST ALWAYS hold:
    - Explicitly EXCLUDED (always, even if `.mb`/`.spp`): `Character`, `NPC`,
      `Rig`, `Creature`, `Avatar`, `Human`, `Hero`, `Enemy`, and any unknown
      category (never guessed; always recorded in Exclusions with reason).
-3. STRICT FILE EXTENSION ALLOWLIST:
-   - ONLY `.mb` and `.spp` (case-insensitive single final suffix, e.g. `.MB`,
-     `.SPP`) may ever be written to the review output folder.
-   - Reject double extensions like `example.mb.exe` and prohibited formats
-     (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.tga`, `.exr`, `.mp4`, `.mov`,
-     `.avi`, `.fbx`, `.obj`, `.ztl`, `.psd`, `.pdf`, `.txt`, `.json`, etc.).
-   - `.zip` archives are inspected for `.mb`/`.spp` members (preferring remote
-     HTTP Range central-directory peek); `.zip` files MUST NEVER be saved into
-     the review folder.
+3. CONFIGURABLE FILE EXTENSION ALLOWLIST:
+   - Default allowed payload extensions are `.mb` and `.spp` (case-insensitive
+     single final suffix, e.g. `.MB`, `.SPP`).
+   - The Exclusions tab section FILE TYPES ALLOWED IN SEARCH offers checkboxes
+     for `.mb`, `.ma`, `.spp`, `.fbx`, `.obj`, `.ztl`, `.zpr`, `.tbscene`,
+     `.png`, `.jpg`, `.tga`, `.psd`, `.tif`, `.exr`, `.mp4`, and `.mov`.
+     Only `.mb` and `.spp` start checked.
+   - Custom extensions (comma-separated) accept extras such as `.usd, .abc`.
+     Stored tokens are lowercase with a leading dot.
+   - `settings.allowed_extensions` defaults to [".mb", ".spp"]. A settings.json
+     that omits the key keeps that default. An explicit empty list stays empty.
+   - Standalone attachments and ZIP members both use that list. Checking
+     `.png`, `.jpg`, or `.mp4` allows those files. There is no leftover media
+     denylist that rejects a checked type.
+   - Executable suffixes stay blocked: `.exe`, `.bat`, `.cmd`, `.com`, `.scr`,
+     `.ps1`, `.dll`, `.so`, `.dylib`. `example.mb.exe` is rejected because the
+     final suffix is `.exe`.
+   - `.zip` archives are inspected (preferring remote HTTP Range
+     central-directory peek) and allowed members are extracted. `.zip` files
+     MUST NEVER be saved into the review folder.
 4. FLAT DATED OUTPUT FOLDER:
-   - `<output_root>/Review_<DDMonYYYY>/` where `DD` is zero-padded 2-digit day,
+   - `<output_root>/Fetch_<DDMonYYYY>/` where `DD` is zero-padded 2-digit day,
      `Mon` is fixed English 3-letter month (`Jan`..`Dec`, never OS-locale),
      `YYYY` is 4-digit year, with NO spaces, dashes, or slashes (e.g.
-     `Review_01Dec2026`).
-   - All selected `.mb`/`.spp` files land flat inside that folder (no
-     subfolders). Collisions are deterministically disambiguated with
-     `__<asset>_<version>_<shortHash>.<ext>`.
+     `Fetch_01Dec2026`).
+   - All selected files whose extensions are in the active allowlist land flat
+     inside that folder (no subfolders). Collisions are deterministically
+     disambiguated with `__<asset>_<version>_<shortHash>.<ext>`.
 5. ZERO SECRETS IN FILES OR LOGS:
    - Store Flow session tokens and optional Script API keys ONLY in OS
      credential storage (`keyring`: Windows Credential Manager / macOS Keychain).
@@ -128,6 +139,8 @@ Hard invariants that MUST ALWAYS hold:
   * `requests==2.32.3` (Autodesk ID App Session Launcher + REST token verify)
   * `tzdata==2025.2` (IANA timezones on Windows for `zoneinfo`)
   * `pytest==8.3.5` (automated test suite)
+  * `pillow>=10.0.0` (square-crop the Preview avatar; broad specifier so
+    Python 3.10/3.11 Windows installs can find a wheel)
 - Zero third-party WebSocket/browser automation dependencies: Chromium CDP
   communication uses a pure-stdlib RFC 6455 WebSocket client over `socket`.
 
@@ -140,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.9"`.
+                           and `__version__ = "1.0.10"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -329,19 +342,42 @@ Repo root:
                              and starts the scan. A first run with those missing
                              opens the in-window Settings view instead. There is
                              no Start gate and no separate scan popup.
-                           - `ThinkingOverlay`: during a scan or refresh the
-                             window is dimmed and a card shows a rotating
-                             canvas spinner, "Thinking..." plus the live status,
+                           - `ThinkingOverlay`: during a scan or refresh a
+                             translucent scrim (alpha 0.42, color `#1a1a1a`)
+                             covers the window when per-window alpha readback
+                             works. Otherwise a centered opaque card is used
+                             and no full-window cover is painted. The card
+                             headline is "Searching..." with a `#B17241`
+                             spinner on a `#E9DACB` track, the live status,
                              and Cancel.
-                           - Preview (upper pane of a vertical PanedWindow):
+                           - Window title is exactly
+                             `FRIDA - Flow Review Item Download Assistant`
+                             (ASCII hyphen, no version). On Windows the small
+                             title-bar icon is hidden (`WS_EX_DLGMODALFRAME`
+                             and `WM_SETICON` for the small icons) while the
+                             big taskbar icon stays.
+                           - The header has no duplicate in-window title. A
+                             three-column grid centers the LIVE/DEMO badge in
+                             every view. Preview's top-right button is
+                             Settings. Settings' top-right buttons are Preview
+                             and Save & Preview.
+                           - Preview banner: a 112 px square avatar from
+                             `assets/FRIDA.png` (or
+                             `%LOCALAPPDATA%\FRIDA\custom_avatar.png`), then a
+                             stack of Project, Reviewer, Today + date +
+                             Destination + `Fetch_<DDMonYYYY>` path, then
+                             search / Select all / Deselect all / Refresh.
+                             The large `FETCH!` button sits at the top-right.
+                             It is `#2593E1` with white text when at least one
+                             row is selected and the app is idle, and a muted
+                             `#E4E4E4` / `#7A7A7A` button otherwise.
+                           - Preview table (upper pane of a vertical PanedWindow):
                              * Columns: `Asset`, `Age` (whole days `0d`/`12d`),
                                `Category`, `Task / Version`, `Filename`, `Source`
                                (`Direct` or `ZIP: <archive>`), `Size`, `Retrieve`.
                              * Sortable headers (default `Age` descending).
                                Unknown ages and sizes sort last via
                                `sort_preview_rows()`.
-                             * Search, Select all, Deselect all, Refresh, and a
-                               Settings button with no exclusion count.
                              * Every pending review that needs a response is
                                included. There is no "Include earlier pending
                                reviews" checkbox. `include_overdue` stays in
@@ -355,18 +391,21 @@ Repo root:
                              * `FETCH` plays `assets/FRIDA_FETCH.wav` and starts
                                immediately. A checked file that already exists
                                is downloaded again and overwritten.
-                           - Settings is a view in the same window, with a
-                             prominent "Back to Preview" button and three
-                             sections: Settings, Exclusions & Diagnostics (no
-                             count in the label), and Diagnostics (inline,
-                             read-only).
+                           - Settings is a view in the same window. There is
+                             no blue Back to Preview banner. The notebook tabs
+                             are Settings, Exclusions (no count in the label),
+                             and Diagnostics (inline, read-only). Test
+                             Connection sits on Diagnostics, immediately left
+                             of Run connection diagnostics. Replace Avatar and
+                             Revert to Default live on the Settings tab.
                            - Project, Reviewer, and Autodesk sign-in stay
                              transient modals centered on the main window.
 - `assets/FRIDA.ico` + `assets/FRIDA.png`: Multi-size (16..256 px) FRIDA desktop,
   titlebar, and Windows taskbar icons.
 - `assets/FRIDA_FETCH.wav` (+ source `FRIDA_FETCH.m4a`): 44.1 kHz 16-bit PCM WAV
   cue played asynchronously when pressing FETCH in Preview.
-- `tests/` (67 tests across 8 modules, including `test_v18_window.py`):
+- `tests/` (86 tests, including `test_v18_window.py`,
+  `test_refresh_overnight.py`, and `test_allowed_extensions.py`):
   * `test_paths.py`: Date formatting/parsing, filename sanitization, collisions.
   * `test_filters.py`: Category allowlist, Prop alias, extensions, double exts.
   * `test_archive.py`: Local ZIP filtering, traversal blocking, selective extract.
@@ -704,4 +743,91 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   uninstall text, and 7-bit ASCII on `.ps1`/`.bat`/`.sh`/`.ini`/`.txt`/
   `.example`. `FRIDA_devlog.txt` is byte-for-byte identical at the repo root
   and in `standalone/FRIDA/`.
+
+[v20 (App 1.0.10) - Refresh after midnight, header and FETCH layout,
+ configurable search extensions]
+- Version: `__version__ = "1.0.10"`. `pillow` is `pillow>=10.0.0` in
+  `requirements.txt` and `standalone/FRIDA/app/requirements.txt` so older
+  Python 3.10/3.11 Windows installs can still find a wheel.
+- Overnight Refresh:
+  1) The review date is pinned to today when the field shows today or the
+     user clicks Today. A typed historical date is unpinned and is not rolled
+     forward. At the start of every scan, a still-pinned date rolls to the
+     new local day so a workstation left open past midnight does not keep
+     searching yesterday.
+  2) `LiveFlowClient.prepare_for_rescan()` closes the Shotgun connection and
+     drops the cached session, site, tokens, and field schema before a UI
+     scan. `find_review_sources()` does not call it, so tests that inject a
+     client keep working. `shotgun_api3` 3.10.5 already replaces an idle TCP
+     socket after 60 seconds; the reconnect is for a stale token or schema.
+- Header and views:
+  * Preview search tools are Select all, Deselect all, and Refresh. The extra
+    Settings button on that bar is gone. The Preview header button is hidden
+    while Preview is already showing.
+  * The LIVE/DEMO badge stays visible in every view and is centered with a
+    three-column header (equal side columns).
+  * The blue Back to Preview banner is gone. Save & Preview is a header
+    button. Settings top-right is [Preview] [Save & Preview]. Preview
+    top-right is [Settings].
+  * Test Connection moved to the Diagnostics tab, immediately left of
+    Run connection diagnostics. Demo mode still disables it.
+- Searching overlay: class name stays `ThinkingOverlay`. Headline is
+  "Searching...". When window alpha can be set and read back, a `#1a1a1a`
+  scrim at alpha 0.42 covers the parent and an opaque `#f7f4ee` card sits on
+  top. If alpha reads back as fully opaque, FRIDA uses the centered card
+  only. Spinner color is `#B17241`; the track is `#E9DACB`.
+- Destination and folders:
+  * The "Destination:" label is gone. The button is labeled Destination and
+    sits to the left of the path. The "Review date:" label is gone from
+    Preview; Today sits left of the date entry.
+  * `review_folder_name()` returns `Fetch_<DDMonYYYY>` (example
+    `Fetch_02Dec2026`). Existing-file checks and Open review folder use that
+    path.
+- Preview layout:
+  * Title bar text is `FRIDA - Flow Review Item Download Assistant` with no
+    version. The version remains on Diagnostics. On Windows,
+    `hide_titlebar_icon()` sets `WS_EX_DLGMODALFRAME` and clears
+    `WM_SETICON` for the small icons (0 and 2) without clearing the big icon.
+  * The in-window FRIDA title labels are removed. The header holds the
+    centered badge and the right-hand buttons.
+  * Avatar is 112x112, cropped with Pillow `ImageOps.fit` and LANCZOS from
+    `assets/FRIDA.png`. Replace Avatar copies the chosen image to
+    `%LOCALAPPDATA%\FRIDA\custom_avatar.png` and stores `custom_avatar_path`.
+    It never writes `assets/FRIDA.png`. Revert to Default is enabled only
+    while that custom file is active.
+  * Controls to the right of the avatar are stacked: Project, Reviewer,
+    Today + date + Destination + path, then search / Select all / Deselect
+    all / Refresh. Project, Reviewer, and Today share one width.
+  * The small FETCH control under the table is gone. A large `tk.Button`
+    labeled `FETCH!` sits at the top-right of the banner. Ready state
+    (not scanning, not downloading, at least one row selected) uses
+    background `#2593E1`, foreground `#FFFFFF`, and active background
+    `#1E79B8`. Otherwise the button is disabled with `#E4E4E4` / `#7A7A7A`.
+- Exclusions and allowed file types:
+  * The notebook tab is Exclusions (tabs: Settings, Exclusions, Diagnostics).
+  * Above the exclusion log: FILE TYPES ALLOWED IN SEARCH. Checkboxes, four
+    columns: `.mb`, `.ma`, `.spp`, `.fbx`, `.obj`, `.ztl`, `.zpr`,
+    `.tbscene`, `.png`, `.jpg`, `.tga`, `.psd`, `.tif`, `.exr`, `.mp4`,
+    `.mov`. Only `.mb` and `.spp` start checked.
+  * Custom extensions (comma-separated) are normalized lowercase with a
+    leading dot. `.zip` and executable suffixes are dropped from the stored
+    payload list.
+  * `allowed_extensions` is persisted in settings.json. Missing key loads
+    [".mb", ".spp"]. Save & Preview writes the checked and custom suffixes
+    and rescans.
+  * `review_query.py`, `archive_service.py`, `download_manager.py`, `ui.py`,
+    and `filters.py` filter both standalone Flow attachments and ZIP members
+    with that list. Checking `.png`, `.jpg`, or `.mp4` allows them.
+  * `.zip` stays a container. Executables stay blocked even if typed as a
+    custom extension. Exclusion text names the active allowlist instead of
+    hardcoding non-.mb/.spp.
+- Standalone package for this release: top-level `FRIDA/` with exactly
+  `app/`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and
+  `Uninstall.bat`. No `__pycache__`, `*.pyc`, `setup.ini`, or
+  `PythonPath.txt`. This devlog is byte-for-byte identical at the repo root
+  and in `standalone/FRIDA/`.
+- Verification: 86/86 automated tests passing, including overnight date pin
+  and client rescan, centered badge, Searching overlay colors, Fetch_
+  destinations, Test Connection on Diagnostics, title/avatar/FETCH styling,
+  and allowed extensions for standalone files and ZIP members.
 ================================================================================
