@@ -807,7 +807,7 @@ def test_atomic_replace_overwrite_flag(tmp_path: Path):
 # The extracted package root is exactly the five items Windows users should see.
 def test_standalone_folder_layout():
     names = sorted(p.name for p in PACKAGE.iterdir())
-    assert names == ["FRIDA_devlog.txt", "Install.bat", "Uninstall.bat", "_ReadMeFirst.txt", "app"]
+    assert names == ["FRIDA_devlog.txt", "Install.vbs", "Uninstall.vbs", "_ReadMeFirst.txt", "app"]
     scripts = PACKAGE / "app" / "scripts"
     assert (scripts / "Install.ps1").is_file()
     assert (scripts / "Uninstall.ps1").is_file()
@@ -821,12 +821,13 @@ def test_standalone_folder_layout():
     assert "Unblock" in readme
     assert "Extract All" in readme
     assert "Fetch_<DDMonYYYY>" in readme
-    install_bat = (PACKAGE / "Install.bat").read_text(encoding="ascii")
-    assert r"app\scripts\Install.ps1" in install_bat
-    uninstall_bat = (PACKAGE / "Uninstall.bat").read_text(encoding="ascii")
-    assert "wscript.exe //B //Nologo" in uninstall_bat
-    assert "run_hidden.vbs" in uninstall_bat
-    assert "pause" not in uninstall_bat.lower()
+    install_vbs = (PACKAGE / "Install.vbs").read_text(encoding="ascii")
+    assert r"app\scripts\Install.ps1" in install_vbs
+    assert "Run(command, 0, True)" in install_vbs
+    uninstall_vbs = (PACKAGE / "Uninstall.vbs").read_text(encoding="ascii")
+    assert "Run(command, 0, True)" in uninstall_vbs
+    assert not (PACKAGE / "Install.bat").exists()
+    assert not (PACKAGE / "Uninstall.bat").exists()
     uninstall_ps1 = (scripts / "Uninstall.ps1").read_text(encoding="ascii")
     assert "FRIDA is running. Are you sure you want to uninstall?" in uninstall_ps1
     assert "YES. SHOO!" in uninstall_ps1

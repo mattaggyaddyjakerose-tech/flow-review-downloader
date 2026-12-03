@@ -1,11 +1,11 @@
-# FRIDA optional Python override (v21)
+# FRIDA optional Python override (v22)
 # Purpose:
 #   Tells Install which python.exe to use when automatic detection picks the
 #   wrong interpreter or finds none. Copy this file to setup.ini in the same
 #   app folder. Do not put a machine-specific path in the shipped example.
 # Connections:
 #   - Read by standalone/FRIDA/app/scripts/Install.ps1.
-#   - A legacy PythonPath.txt next to Install.bat is still accepted if no
+#   - A legacy PythonPath.txt next to Install.vbs is still accepted if no
 #     setup.ini is present.
 #
 # Use either form below. Lines starting with # or ; are ignored.

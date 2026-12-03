@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v21).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v22).
 
 .DESCRIPTION
   Purpose:
@@ -15,7 +15,7 @@
     Pass -Console to keep the older text-only path (no dialog).
 
   Connections:
-    - Invoked by standalone/FRIDA/Install.bat via app\scripts\Install.ps1.
+    - Invoked by standalone/FRIDA/Install.vbs via app\scripts\Install.ps1.
     - Copies payload from standalone/FRIDA/app/ (flow_review_downloader/,
       assets/, fixtures/, requirements.txt). Skips scripts\, setup.ini,
       and setup.ini.example so those stay in the extracted package only.
@@ -34,6 +34,32 @@ param(
     [switch]$Console
 )
 
+# Write the failure, show a dialog, then mark it shown so the VBS launcher stays quiet.
+function Save-FridaFailure {
+    param(
+        [Parameter(Mandatory = $true)]$Failure,
+        [Parameter(Mandatory = $true)][string]$LogFileName
+    )
+    $message = "FRIDA failed."
+    $detail = $message
+    $stack = ""
+    try { if ($Failure.Exception.Message) { $message = [string]$Failure.Exception.Message } } catch {}
+    try { if ($Failure.Exception) { $detail = $Failure.Exception.ToString() } } catch { $detail = $message }
+    try { $stack = [string]$Failure.ScriptStackTrace } catch { $stack = "" }
+    $dir = Join-Path $env:LOCALAPPDATA "FRIDA"
+    $log = Join-Path $dir $LogFileName
+    try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch {}
+    $body = (Get-Date -Format o) + "`r`n" + $message + "`r`n" + $detail + "`r`n" + $stack + "`r`n"
+    try { Set-Content -LiteralPath $log -Value $body -Encoding ASCII } catch {}
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        [System.Windows.Forms.MessageBox]::Show($message + "`r`n`r`nLog: " + $log, "FRIDA") | Out-Null
+        Set-Content -LiteralPath ($log + ".shown") -Value "shown" -Encoding ASCII
+    } catch {}
+}
+
+# Everything below is guarded so a startup error cannot vanish with the console.
+try {
 # Configure strict error handling and compute package, payload, and target install paths.
 # This script lives in FRIDA\app\scripts, so app\ is the payload and FRIDA\ is the package.
 $ErrorActionPreference = "Stop"
@@ -673,7 +699,7 @@ function Report-InstallProgress {
 # Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 function Invoke-FridaInstall {
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v21)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v22)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -715,7 +741,7 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 
 if not exist "%VENV_PY%" (
   echo FRIDA is not fully installed.
-  echo Run Install.bat from the package folder again.
+  echo Run Install.vbs from the package folder again.
   pause
   exit /b 1
 )
@@ -763,7 +789,7 @@ $pipInstall = Invoke-HiddenCommand -FilePath $venvPython -ArgumentList @(
     "-m", "pip", "install", "-r", (Join-Path $InstallRoot "requirements.txt")
 )
 if ($pipInstall.ExitCode -ne 0) {
-    throw "pip install failed. Check your network connection and run Install.bat again."
+    throw "pip install failed. Check your network connection and run Install.vbs again."
 }
 
 # Make the app package importable from the venv (temp probe scripts live under %TEMP%,
@@ -859,26 +885,45 @@ Write-Ok "FRIDA Start Menu shortcut created"
 Report-InstallProgress 94 "Registering the uninstaller"
 Copy-Item -LiteralPath (Join-Path $ScriptDir "Uninstall.ps1") -Destination (Join-Path $InstallRoot "Uninstall.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $ScriptDir "run_hidden.vbs") -Destination (Join-Path $InstallRoot "run_hidden.vbs") -Force
-$installedUninstallBat = @'
-@echo off
-REM Launch the installed FRIDA uninstaller through the hidden VBS wrapper.
-start "" wscript.exe //B //Nologo "%~dp0run_hidden.vbs" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0Uninstall.ps1"
-exit /b 0
+$installedUninstallVbs = @'
+' Installed FRIDA uninstaller. No console window.
+Option Explicit
+Dim fso, shell, folder, ps1, psExe, command, exitCode, logPath, shownPath
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
+folder = fso.GetParentFolderName(WScript.ScriptFullName)
+ps1 = fso.BuildPath(folder, "Uninstall.ps1")
+psExe = fso.BuildPath(fso.BuildPath(shell.ExpandEnvironmentStrings("%SystemRoot%"), "System32\WindowsPowerShell\v1.0"), "powershell.exe")
+logPath = fso.BuildPath(shell.ExpandEnvironmentStrings("%LOCALAPPDATA%"), "FRIDA\uninstall_error.log")
+shownPath = logPath & ".shown"
+If fso.FileExists(shownPath) Then fso.DeleteFile shownPath, True
+command = Quote(psExe) & " -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " & Quote(ps1)
+exitCode = shell.Run(command, 0, True)
+If exitCode <> 0 Then
+  If Not fso.FileExists(shownPath) Then
+    MsgBox "FRIDA uninstall failed (exit " & exitCode & ")." & vbCrLf & vbCrLf & "Log: " & logPath, 16, "FRIDA"
+  End If
+End If
+WScript.Quit exitCode
+
+Function Quote(text)
+  Quote = """" & Replace(text, """", """""") & """"
+End Function
 '@
-Set-Content -Path (Join-Path $InstallRoot "Uninstall.bat") -Value $installedUninstallBat -Encoding ASCII
+Set-Content -Path (Join-Path $InstallRoot "Uninstall.vbs") -Value $installedUninstallVbs -Encoding ASCII
 Set-Content -Path (Join-Path $appData "install_path.txt") -Value $InstallRoot -Encoding ASCII
 $uninstallLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall FRIDA.lnk"
 $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
 $powerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $hiddenVbs = Join-Path $InstallRoot "run_hidden.vbs"
 $installedUninstallPs1 = Join-Path $InstallRoot "Uninstall.ps1"
-$uninstallArgs = "//B //Nologo """ + $hiddenVbs + """ """ + $powerShellExe + """ -NoProfile -ExecutionPolicy Bypass -STA -File """ + $installedUninstallPs1 + """"
+$uninstallArgs = "//B //Nologo """ + $hiddenVbs + """ """ + $powerShellExe + """ -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ + $installedUninstallPs1 + """"
 New-AppShortcut -ShortcutPath $uninstallLink -Target $wscriptExe -Arguments $uninstallArgs -WorkDir $InstallRoot -Icon $IconPath
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA"
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallString = """" + $wscriptExe + """ " + $uninstallArgs
 New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "FRIDA" -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.11" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.12" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "FRIDA" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallRoot -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null
@@ -991,7 +1036,6 @@ function Prompt-ForPythonGui {
 function Show-FridaInstaller {
     Add-Type -AssemblyName System.Windows.Forms | Out-Null
     Add-Type -AssemblyName System.Drawing | Out-Null
-    [System.Windows.Forms.Application]::EnableVisualStyles()
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "FRIDA"
@@ -1237,3 +1281,7 @@ if ($Console) {
 }
 Show-FridaInstaller
 exit 0
+} catch {
+    Save-FridaFailure -Failure $_ -LogFileName "install_error.log"
+    exit 1
+}

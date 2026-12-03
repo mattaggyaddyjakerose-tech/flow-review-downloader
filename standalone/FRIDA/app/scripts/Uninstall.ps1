@@ -13,7 +13,7 @@
     inside .venv do not throw UnauthorizedAccessException.
 
   Connections:
-    - Invoked hidden by standalone/FRIDA/Uninstall.bat.
+    - Invoked hidden by standalone/FRIDA/Uninstall.vbs.
     - Reverses the program files and shortcuts created by app\scripts\Install.ps1.
     - Plays app\assets\FRIDA_FETCH.wav when the user declines to close FRIDA.
 
@@ -22,6 +22,32 @@
 [CmdletBinding()]
 param()
 
+# Write the failure, show a dialog, then mark it shown so the VBS launcher stays quiet.
+function Save-FridaFailure {
+    param(
+        [Parameter(Mandatory = $true)]$Failure,
+        [Parameter(Mandatory = $true)][string]$LogFileName
+    )
+    $message = "FRIDA failed."
+    $detail = $message
+    $stack = ""
+    try { if ($Failure.Exception.Message) { $message = [string]$Failure.Exception.Message } } catch {}
+    try { if ($Failure.Exception) { $detail = $Failure.Exception.ToString() } } catch { $detail = $message }
+    try { $stack = [string]$Failure.ScriptStackTrace } catch { $stack = "" }
+    $dir = Join-Path $env:LOCALAPPDATA "FRIDA"
+    $log = Join-Path $dir $LogFileName
+    try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch {}
+    $body = (Get-Date -Format o) + "`r`n" + $message + "`r`n" + $detail + "`r`n" + $stack + "`r`n"
+    try { Set-Content -LiteralPath $log -Value $body -Encoding ASCII } catch {}
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        [System.Windows.Forms.MessageBox]::Show($message + "`r`n`r`nLog: " + $log, "FRIDA") | Out-Null
+        Set-Content -LiteralPath ($log + ".shown") -Value "shown" -Encoding ASCII
+    } catch {}
+}
+
+# Everything below is guarded so a startup error cannot vanish with the console.
+try {
 $ErrorActionPreference = "Stop"
 
 # Resolve folders. The package copy lives in FRIDA\app\scripts.
@@ -294,7 +320,7 @@ try {
         $powerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $wscript
-        $psi.Arguments = "//B //Nologo """ + $tempVbs + """ """ + $powerShell + """ -NoProfile -ExecutionPolicy Bypass -STA -File """ + $tempCopy + """"
+        $psi.Arguments = "//B //Nologo """ + $tempVbs + """ """ + $powerShell + """ -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ + $tempCopy + """"
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
@@ -353,8 +379,10 @@ try {
     Show-FridaNotice -Message "FRIDA UNINSTALLED!" -Title "FRIDA" -ButtonText "Close"
     exit 0
 } catch {
-    $detail = $_.Exception.Message
-    if (-not $detail) { $detail = "Uninstall failed." }
-    Show-FridaNotice -Message ("FRIDA could not be uninstalled.`r`n`r`n" + $detail) -Title "FRIDA" -ButtonText "Close"
+    Save-FridaFailure -Failure $_ -LogFileName "uninstall_error.log"
+    exit 1
+}
+} catch {
+    Save-FridaFailure -Failure $_ -LogFileName "uninstall_error.log"
     exit 1
 }

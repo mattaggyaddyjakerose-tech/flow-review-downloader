@@ -314,7 +314,7 @@ class LiveFlowClient(FlowClient):
             import shotgun_api3
         except ImportError as exc:
             raise FlowError(
-                "shotgun_api3 is not installed. Run Install.bat or pip install -r requirements.txt"
+                "shotgun_api3 is not installed. Run Install.vbs or pip install -r requirements.txt"
             ) from exc
 
         site = (self.settings.site_url or "").strip()

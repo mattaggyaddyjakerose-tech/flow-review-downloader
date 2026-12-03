@@ -1,4 +1,4 @@
-FRIDA - Flow Review Item Download Assistant (v21 / app 1.0.11)
+FRIDA - Flow Review Item Download Assistant (v22 / app 1.0.12)
 =============================================================
 
 FRIDA stands for Flow Review Item Download Assistant.
@@ -15,12 +15,12 @@ Windows will not run FRIDA correctly from inside the ZIP.
 2. Right-click the ZIP -> Extract All, and extract the whole FRIDA folder.
 3. Open the extracted FRIDA folder. You should see:
    app, _ReadMeFirst.txt, FRIDA_devlog.txt, Install, Uninstall.
-4. Double-click Install (Install.bat). Do not double-click files that are
+4. Double-click Install.vbs. Do not double-click files that are
    still inside the compressed ZIP.
 
 Install and launch
 ------------------
-1. Double-click Install. A FRIDA window opens. No console window stays open.
+1. Double-click Install.vbs. A FRIDA window opens. No console window stays open.
    YES continues. NO closes the window without installing.
 2. Choose a folder (the usual place is already filled in), then Install.
    A progress bar shows each step: Python, files, virtual environment,

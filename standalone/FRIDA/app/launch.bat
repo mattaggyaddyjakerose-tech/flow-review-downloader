@@ -19,9 +19,9 @@ set "VENV_PYW=%ROOT%.venv\Scripts\pythonw.exe"
 set "LOGDIR=%LOCALAPPDATA%\FRIDA\logs"
 if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 
-REM Abort with guidance if Install.bat has not yet built the private .venv.
+REM Abort with guidance if Install.vbs has not yet built the private .venv.
 if not exist "%VENV_PY%" (
-  echo FRIDA is not installed yet. Double-click Install.bat in the package folder.
+  echo FRIDA is not installed yet. Double-click Install.vbs in the package folder.
   pause
   exit /b 1
 )

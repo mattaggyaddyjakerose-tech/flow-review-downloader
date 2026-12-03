@@ -6,11 +6,11 @@
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v21.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
-2. Double-click **`Install.bat`**. A window asks **Install FRIDA**. **YES** continues, **NO** closes without installing. Choose the install folder (the usual folder is already filled in) and watch the progress bar. No console window stays open. If auto-detect cannot find Python, the installer asks you to pick `python.exe`, or you can copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe` first.
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v22.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.vbs`, and `Uninstall.vbs`.
+2. Double-click **`Install.vbs`**. A window asks **Install FRIDA**. **YES** continues, **NO** closes without installing. Choose the install folder (the usual folder is already filled in) and watch the progress bar. No console window opens. If auto-detect cannot find Python, the installer asks you to pick `python.exe`, or you can copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe` first.
 3. FRIDA launches when install finishes. A new install opens the first-run wizard (Flow site or Demo mode, project categories, file types, project, user, and destination). An install that already has settings skips that wizard. Later, launch from the Desktop / Start Menu shortcut **FRIDA**.
 
-The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` unless you pick another folder (the `scripts` folder and `setup.ini` stay in the extracted package), creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. A fresh install opens the first-run wizard instead of writing a finished Demo setup. Uninstall with `Uninstall.bat` or the Start Menu **Uninstall FRIDA** shortcut. The console stays hidden. If FRIDA is open, the uninstaller asks before it closes the app and removes the program files. Settings under `%LOCALAPPDATA%\FRIDA` are kept.
+The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` unless you pick another folder (the `scripts` folder and `setup.ini` stay in the extracted package), creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. A fresh install opens the first-run wizard instead of writing a finished Demo setup. Uninstall with `Uninstall.vbs` or the Start Menu **Uninstall FRIDA** shortcut. No console window opens. If FRIDA is open, the uninstaller asks before it closes the app and removes the program files. Settings under `%LOCALAPPDATA%\FRIDA` are kept.
 
 **Demo mode works immediately with no Flow account.** Live mode connects to your Autodesk Flow site via Autodesk ID browser sign-in (or an optional studio Script API key).
 
@@ -123,8 +123,8 @@ Automated coverage includes date naming, cross-drive safe atomic file moves (`Wi
 
 | Symptom | What to try |
 |---------|-------------|
-| Shortcut / window has no icon | Ensure `assets\FRIDA.ico` and `assets\FRIDA.png` exist; re-run `create_shortcut.ps1` or `Install.bat` |
-| `Virtual environment not found` | Run `setup.ps1` (repo checkout) or `Install.bat` (standalone) |
+| Shortcut / window has no icon | Ensure `assets\FRIDA.ico` and `assets\FRIDA.png` exist; re-run `Install.vbs` |
+| `Virtual environment not found` | Run `Install.vbs` (standalone) |
 | Empty live preview | Run Diagnostics from Settings; confirm project, reviewer id, and statuses |
 | Auth errors | Re-authenticate via **Sign in with Autodesk ID…** (or re-enter Script API key in Settings) |
 

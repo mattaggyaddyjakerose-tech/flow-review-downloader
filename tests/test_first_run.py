@@ -4,12 +4,12 @@ Purpose:
     Proves a fresh settings file should open setup, a configured upgrade
     should not, and the wizard persists Flow/Demo choices, project categories,
     file types, project, reviewer, and destination. Also checks the hidden
-    Install.bat launch and the standalone package copy of the app.
+    Install.vbs launch and the standalone package copy of the app.
 
 Connections:
     - Exercises settings.should_run_first_run, filters.resolve_category,
       review_query.ReviewQueryService, first_run.FirstRunWizard, and the
-      text of standalone/FRIDA/Install.bat and app/scripts/Install.ps1.
+      text of standalone/FRIDA/Install.vbs and app/scripts/Install.ps1.
 """
 
 from __future__ import annotations
@@ -222,16 +222,18 @@ def _button_texts(widget: tk.Misc) -> list[str]:
     return found
 
 
-# Install.bat is a hidden GUI launch. The PowerShell script still has the old safeguards.
-def test_install_bat_opens_a_hidden_gui_installer():
-    install_bat = (PACKAGE / "Install.bat").read_text(encoding="ascii")
-    assert "wscript.exe //B //Nologo" in install_bat
-    assert "run_hidden.vbs" in install_bat
-    assert "-STA" in install_bat
-    assert r"app\scripts\Install.ps1" in install_bat
-    assert "Installing like a normal Windows program" not in install_bat
-    assert "pause" not in install_bat.lower()
-    assert "echo  FRIDA" not in install_bat
+# Install.vbs is a hidden GUI launch. The PowerShell script still has the old safeguards.
+def test_install_vbs_opens_a_hidden_gui_installer():
+    install_vbs = (PACKAGE / "Install.vbs").read_text(encoding="ascii")
+    assert "Scripting.FileSystemObject" in install_vbs
+    assert "GetParentFolderName" in install_vbs
+    assert "-STA" in install_vbs
+    assert "-WindowStyle Hidden" in install_vbs
+    assert "-File " in install_vbs
+    assert r"app\scripts\Install.ps1" in install_vbs
+    assert "Run(command, 0, True)" in install_vbs
+    assert "Installing like a normal Windows program" not in install_vbs
+    assert not (PACKAGE / "Install.bat").exists()
 
     install_ps1 = (PACKAGE / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
     for snippet in (
@@ -433,40 +435,35 @@ def test_settings_refresh_shows_demo_categories(tmp_path: Path):
         root.destroy()
 
 
-# Install and uninstall never start powershell.exe from a console launch path.
+# Install and uninstall are VBS launchers. PowerShell stays hidden and failures are shown.
 def test_hidden_vbs_launcher_hides_install_and_uninstall():
-    vbs = (PACKAGE / "app" / "scripts" / "run_hidden.vbs").read_text(encoding="ascii")
-    assert 'CreateObject("WScript.Shell")' in vbs
-    assert ".Run command, 0, False" in vbs
-    assert all(byte < 128 for byte in vbs.encode("ascii"))
-
-    def executable_lines(text: str) -> list[str]:
-        kept = []
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.lower().startswith("rem"):
-                continue
-            kept.append(stripped)
-        return kept
-
-    for name in ("Install.bat", "Uninstall.bat"):
+    for name in ("Install.vbs", "Uninstall.vbs", "app/scripts/run_hidden.vbs"):
         text = (PACKAGE / name).read_text(encoding="ascii")
-        assert "wscript.exe //B //Nologo" in text
-        assert "run_hidden.vbs" in text
-        assert text.rstrip().endswith("exit /b 0")
-        for line in executable_lines(text):
-            assert "powershell.exe" not in line.lower() or "run_hidden.vbs" in line
+        assert "Scripting.FileSystemObject" in text
+        assert "GetParentFolderName(WScript.ScriptFullName)" in text
+        assert "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " in text or "WindowStyle Hidden" in text
+        assert "Run(command, 0, True)" in text
+        assert "MsgBox" in text
+        assert ".shown" in text
+        assert all(byte < 128 for byte in text.encode("ascii"))
 
     install_ps1 = (PACKAGE / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
+    uninstall_ps1 = (PACKAGE / "app" / "scripts" / "Uninstall.ps1").read_text(encoding="ascii")
+    for text, log_name in ((install_ps1, "install_error.log"), (uninstall_ps1, "uninstall_error.log")):
+        assert "EnableVisualStyles" not in text
+        assert "SetCompatibleTextRenderingDefault" not in text
+        assert "Save-FridaFailure" in text
+        assert log_name in text
+        assert "MessageBox" in text
+        assert "ScriptStackTrace" in text
+        assert ".shown" in text
     assert "UninstallString" in install_ps1
     assert "wscript.exe" in install_ps1
     assert "run_hidden.vbs" in install_ps1
     assert "CreateNoWindow = $true" in install_ps1
-    assert 'start "" wscript.exe //B //Nologo "%~dp0run_hidden.vbs"' in install_ps1
+    assert "Uninstall.vbs" in install_ps1
     assert 'start "" powershell.exe' not in install_ps1
     assert "Start-Process" not in install_ps1
-
-    uninstall_ps1 = (PACKAGE / "app" / "scripts" / "Uninstall.ps1").read_text(encoding="ascii")
     assert "CreateNoWindow = $true" in uninstall_ps1
     assert "wscript.exe" in uninstall_ps1
     assert "run_hidden.vbs" in uninstall_ps1
