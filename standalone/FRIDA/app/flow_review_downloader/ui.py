@@ -10,6 +10,8 @@ Purpose:
     When the saved project, reviewer, destination, and sign-in are already
     usable (or Demo mode is ready), FRIDA opens straight into Preview and
     starts the scan. Otherwise it opens the Settings view in the same window.
+    A fresh install (or --first-run) opens the first-run wizard first.
+    Settings can open that wizard again.
     Remaining pickers stay modal, transient, and centered on this window.
     FETCH plays the audio cue immediately and reports progress in the
     Downloads pane. Files already in the day's review folder start unchecked,
@@ -85,6 +87,7 @@ from .models import (
 from .paths import format_review_date, resolve_review_destination
 from .review_query import ReviewQueryService
 from .settings import (
+    CANONICAL_CATEGORY_ORDER,
     COMMON_SEARCH_EXTENSIONS,
     AppSettings,
     auth_browser_profile_dir,
@@ -94,9 +97,11 @@ from .settings import (
     load_settings,
     logs_dir,
     normalize_allowed_extensions,
+    normalize_enabled_categories,
     save_settings,
     script_api_key_secret_name,
     session_token_secret_name,
+    should_run_first_run,
     store_secret,
 )
 
@@ -1851,6 +1856,9 @@ class SettingsForm(ttk.Frame):
         self.replace_avatar_btn.pack(side=tk.LEFT, padx=(8, 0))
         self.revert_avatar_btn = ttk.Button(avatar_row, text="Revert to Default", command=self._revert_avatar)
         self.revert_avatar_btn.pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(avatar_row, text="Setup wizard...", command=controller.open_first_run_wizard).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
 
         # Test Connection is created later, on the Diagnostics tab. Sync the rest of the form now.
         self.test_btn = None
@@ -1878,6 +1886,8 @@ class SettingsForm(ttk.Frame):
         self._sync_revert_button()
         if hasattr(self.controller, "_ext_vars"):
             self.controller.apply_extension_choices(settings)
+        if hasattr(self.controller, "_cat_vars"):
+            self.controller.apply_category_choices(settings)
 
     # Update the Autodesk ID status line and enable or disable the sign-in buttons.
     def _refresh_session_status(self) -> None:
@@ -2005,6 +2015,7 @@ class SettingsForm(ttk.Frame):
         s.timezone = self.tz_var.get().strip() or "local"
         s.skip_unresolved_zips = bool(self.skip_zip_var.get())
         s.treat_props_as_items = bool(self.props_var.get())
+        s.enabled_categories = self.controller.collect_enabled_categories()
         s.queue.pending_statuses = [p.strip() for p in self.status_codes_var.get().split(",") if p.strip()]
         s.queue.reviewer_field = self.rev_field_var.get().strip()
         s.queue.due_date_field = self.due_field_var.get().strip()
@@ -2020,6 +2031,13 @@ class SettingsForm(ttk.Frame):
         parent = self.controller.root
         if not s.output_root:
             messagebox.showwarning(APP_NAME, "Output root is required.", parent=parent)
+            return None
+        if not s.enabled_categories:
+            messagebox.showwarning(
+                APP_NAME,
+                "Choose at least one project category on the Exclusions tab.",
+                parent=parent,
+            )
             return None
         if not s.demo_mode:
             if not s.site_url:
@@ -2316,6 +2334,31 @@ class AppController:
         self.downloads = EmbeddedDownloadsPanel(lower, on_file_event=self._on_file_landed)
         self.downloads.pack(fill=tk.BOTH, expand=True)
 
+    # Checkboxes for the asset categories Preview is allowed to list.
+    def _build_category_picker(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="PROJECT CATEGORIES")
+        box.pack(fill=tk.X, padx=6, pady=(6, 2))
+        grid = ttk.Frame(box)
+        grid.pack(fill=tk.X, padx=8, pady=6)
+        self._cat_vars: dict[str, tk.BooleanVar] = {}
+        saved = set(normalize_enabled_categories(self.settings.enabled_categories))
+        for index, name in enumerate(CANONICAL_CATEGORY_ORDER):
+            var = tk.BooleanVar(value=name in saved)
+            self._cat_vars[name] = var
+            ttk.Checkbutton(grid, text=name, variable=var).grid(
+                row=0, column=index, sticky=tk.W, padx=4
+            )
+
+    # Checked project categories, in canonical order.
+    def collect_enabled_categories(self) -> list[str]:
+        return [name for name in CANONICAL_CATEGORY_ORDER if self._cat_vars[name].get()]
+
+    # Paint the category checkboxes from settings. Unknown names are ignored.
+    def apply_category_choices(self, settings: AppSettings) -> None:
+        enabled = set(normalize_enabled_categories(settings.enabled_categories))
+        for name, var in self._cat_vars.items():
+            var.set(name in enabled)
+
     # Checkboxes and a custom field for the extensions Preview and ZIP inspection keep.
     def _build_extension_picker(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="FILE TYPES ALLOWED IN SEARCH")
@@ -2368,6 +2411,7 @@ class AppController:
         self.settings_form = SettingsForm(settings_tab, self)
         self.settings_form.pack(fill=tk.BOTH, expand=True)
 
+        self._build_category_picker(excl_tab)
         self._build_extension_picker(excl_tab)
         self.excl_text = tk.Text(excl_tab, wrap=tk.WORD, height=12)
         self.excl_text.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
@@ -2834,6 +2878,50 @@ class AppController:
             return False
         self.status_var.set("Signed in with Autodesk ID")
         return True
+
+    # Open the first-run wizard on top of this window. Finish returns to Preview.
+    def open_first_run_wizard(self) -> None:
+        from .first_run import FirstRunWizard
+
+        existing = getattr(self, "_first_run_wizard", None)
+        if existing is not None:
+            try:
+                if int(existing.winfo_exists()):
+                    existing.lift()
+                    return
+            except tk.TclError:
+                pass
+        wizard = FirstRunWizard(
+            self.root,
+            self.settings,
+            self.app_data_dir,
+            on_finished=self._on_first_run_finished,
+        )
+        self._first_run_wizard = wizard
+        try:
+            self.root.wait_window(wizard)
+        finally:
+            self._first_run_wizard = None
+
+    # Apply a finished wizard: persist already happened, then scan when setup is usable.
+    def _on_first_run_finished(self, settings: AppSettings) -> None:
+        self.settings = settings
+        self.client = create_client(self.settings)
+        self.project = None
+        self.reviewer = None
+        self.preview = None
+        self._refresh_mode_badge()
+        self._refresh_dest_preview()
+        try:
+            self.settings_form.load(self.settings)
+        except tk.TclError:
+            pass
+        if self._connect_for_preview():
+            self._show_view("preview")
+            self._start_scan("startup")
+        else:
+            self._show_view("settings")
+            self.status_var.set("Setup saved. Finish anything still missing, then Save & Preview.")
 
     # Validate Settings, persist them, and open Preview with a fresh scan when the setup is usable.
     def _on_save_settings(self) -> None:
@@ -3354,7 +3442,7 @@ class AppController:
 
 # Desktop entry point: set the Windows app id, theme ttk, center the window, and run the main loop.
 # References: main.py, AppController, configure_windows_app_identity(), apply_window_icon().
-def run_app(app_data_dir: Optional[Path] = None) -> None:
+def run_app(app_data_dir: Optional[Path] = None, *, force_first_run: bool = False) -> None:
     configure_windows_app_identity()
     root = tk.Tk()
     apply_window_icon(root)
@@ -3366,6 +3454,10 @@ def run_app(app_data_dir: Optional[Path] = None) -> None:
             style.theme_use("clam")
     except tk.TclError:
         pass
-    AppController(root, app_data_dir=app_data_dir)
+    app = AppController(root, app_data_dir=app_data_dir)
+    # Tests build AppController directly. Only the real desktop entry opens the wizard,
+    # and only when setup is unfinished or the user passed --first-run.
+    if should_run_first_run(app.settings, forced=force_first_run):
+        root.after(50, app.open_first_run_wizard)
     root.after(300, lambda: (apply_window_icon(root), hide_titlebar_icon(root)))
     root.mainloop()

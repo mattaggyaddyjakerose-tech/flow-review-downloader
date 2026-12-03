@@ -20,12 +20,15 @@ Windows will not run FRIDA correctly from inside the ZIP.
 
 Install and launch
 ------------------
-1. Double-click Install. Safe to re-run over an earlier FRIDA or
-   Flow Review Downloader install. Existing settings and sign-in carry over.
-2. Launch FRIDA from the Desktop or Start Menu shortcut.
-3. When a project, reviewer, and destination are already saved, FRIDA opens
-   straight into Preview and starts the scan. The first run opens Settings
-   in the same window.
+1. Double-click Install. A FRIDA window opens. No console window stays open.
+   YES continues. NO closes the window without installing.
+2. Choose a folder (the usual place is already filled in), then Install.
+   A progress bar shows each step: Python, files, virtual environment,
+   dependencies, shortcuts, and the uninstaller.
+3. When setup finishes, FRIDA opens. A new install walks through first-run
+   setup (Flow or Demo mode, categories, file types, project, user, and
+   destination). An existing configured install keeps its settings.
+4. Launch later from the Desktop or Start Menu shortcut named FRIDA.
 
 Connecting to live Autodesk Flow (Autodesk ID Sign-In)
 ------------------------------------------------------

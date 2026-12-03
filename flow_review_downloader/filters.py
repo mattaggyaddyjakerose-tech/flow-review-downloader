@@ -80,6 +80,21 @@ class FilterConfig:
     treat_props_as_items: bool = False
     # Payload suffixes from Settings. Dotted or bare forms both work. None uses the default.
     allowed_extensions: Optional[tuple[str, ...]] = None
+    # Canonical categories the reviewer opted into. None keeps every canonical category.
+    enabled_categories: Optional[tuple[str, ...]] = None
+
+
+# Drop a canonical category the reviewer turned off in setup. None means all four stay on.
+def _apply_enabled_categories(
+    canonical: str, config: FilterConfig
+) -> tuple[Optional[str], Optional[str]]:
+    enabled = config.enabled_categories
+    if enabled is None:
+        return canonical, None
+    allowed = {_normalize_label(item) for item in enabled if str(item).strip()}
+    if _normalize_label(canonical) not in allowed:
+        return None, f"Category not selected: {canonical}"
+    return canonical, None
 
 
 # Lowercase and collapse underscores/dashes/whitespace for consistent category lookup.
@@ -112,11 +127,11 @@ def resolve_category(
     # Exact canonical match (case-insensitive).
     for canonical in CANONICAL_ALLOWED:
         if label == _normalize_label(canonical):
-            return canonical, None
+            return _apply_enabled_categories(canonical, config)
 
     mapped = aliases.get(label)
     if mapped in CANONICAL_ALLOWED:
-        return mapped, None
+        return _apply_enabled_categories(mapped, config)
 
     # Flag Props explicitly so the user knows which Settings toggle controls it.
     if label in {"prop", "props"} and not config.treat_props_as_items:

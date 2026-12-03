@@ -150,6 +150,7 @@ class ReviewQueryService:
             category_aliases=dict(self.settings.category_aliases),
             treat_props_as_items=self.settings.treat_props_as_items,
             allowed_extensions=allowed,
+            enabled_categories=tuple(self.settings.enabled_categories),
         )
         kept, exclusions = filter_source_files(deduped, filter_cfg)
         exclusions.extend(extra_exclusions)

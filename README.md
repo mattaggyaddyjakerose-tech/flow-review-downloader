@@ -7,10 +7,10 @@
 For studio machines, use the packaged folder — no developer tools required:
 
 1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v20.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.bat`, and `Uninstall.bat`.
-2. Double-click **`Install.bat`**. If auto-detect cannot find Python, copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe`.
-3. Launch from the Desktop / Start Menu shortcut **FRIDA**.
+2. Double-click **`Install.bat`**. A window asks **Install FRIDA**. **YES** continues, **NO** closes without installing. Choose the install folder (the usual folder is already filled in) and watch the progress bar. No console window stays open. If auto-detect cannot find Python, the installer asks you to pick `python.exe`, or you can copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe` first.
+3. FRIDA launches when install finishes. A new install opens the first-run wizard (Flow site or Demo mode, project categories, file types, project, user, and destination). An install that already has settings skips that wizard. Later, launch from the Desktop / Start Menu shortcut **FRIDA**.
 
-The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` (the `scripts` folder and `setup.ini` stay in the extracted package), creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. Fresh installs start in **Demo mode** so you can try FRIDA immediately. Uninstall with `Uninstall.bat`. The console stays hidden. If FRIDA is open, the uninstaller asks before it closes the app and removes the program files. Settings under `%LOCALAPPDATA%\FRIDA` are kept.
+The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` unless you pick another folder (the `scripts` folder and `setup.ini` stay in the extracted package), creates Desktop and Start Menu shortcuts using the bundled **`assets\FRIDA.ico`** icon, and automatically migrates any existing settings and credentials from earlier `FlowReviewDownloader` installs so you do not have to reconfigure or sign in again. A fresh install opens the first-run wizard instead of writing a finished Demo setup. Uninstall with `Uninstall.bat` or the Start Menu **Uninstall FRIDA** shortcut. The console stays hidden. If FRIDA is open, the uninstaller asks before it closes the app and removes the program files. Settings under `%LOCALAPPDATA%\FRIDA` are kept.
 
 **Demo mode works immediately with no Flow account.** Live mode connects to your Autodesk Flow site via Autodesk ID browser sign-in (or an optional studio Script API key).
 
@@ -81,9 +81,14 @@ Desktop shortcut: **FRIDA.lnk** -> `launch.bat`, icon `assets\FRIDA.ico`.
 
 ### First-run settings
 
-1. Leave **Demo mode** enabled to explore FRIDA with sample Weapons / Environment / Items / Vehicles.
-2. Choose an **output root** (parent of `Fetch_<date>` folders, on any local or mounted drive).
-3. For live use: uncheck **Demo mode**, enter your Flow site URL, click **Sign in with Autodesk ID…** to authenticate in your browser (session token is stored in Windows Credential Manager — no manual login, email, or Personal Access Token required), then click **Save** and pick your **Project**. Studio admins can optionally switch Authentication to **Script API Key (Admin)**.
+A new install opens a four-step wizard before Preview:
+
+1. **Flow Web Path.** Enter the Flow site URL, sign in with Autodesk ID or a script API key, and use **Test Connection** to load projects and users. **Use Demo mode for now** skips credentials and uses sample data.
+2. **Project Categories.** Weapons, Environment, Items, and Vehicles start checked. Unchecked categories are left out of Preview. Characters stay excluded. Prop/Props map to Items only if you turn that on.
+3. **File Types.** Maya (`.mb`) and Substance (`.spp`) start checked. The choice is saved as `allowed_extensions`.
+4. **Project and User.** Pick the Flow project and reviewer (filled from the connection test, or from the Demo list) and the destination folder. **Finish** saves settings, marks setup complete, and opens Preview ready to fetch.
+
+Open the same wizard later from Settings with **Setup wizard...**. An older settings file that already has a project, reviewer, and destination is not sent through the wizard again. `--first-run` opens it anyway.
 
 ### Daily workflow
 

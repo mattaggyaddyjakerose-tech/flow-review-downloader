@@ -831,3 +831,30 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   destinations, Test Connection on Diagnostics, title/avatar/FETCH styling,
   and allowed extensions for standalone files and ZIP members.
 ================================================================================
+
+[after v20, not released - GUI install and first-run wizard]
+- Version stays 1.0.10. This note is the working change, not a published release.
+- Install.bat starts powershell with -STA and -WindowStyle Hidden, then exits.
+  It does not print "Installing like a normal Windows program" and it does
+  not pause. The only window is the FRIDA dialog.
+- The dialog shows assets\FRIDA.png and the question "Install FRIDA".
+  YES continues. NO closes without installing.
+- The next page offers the default folder (%LOCALAPPDATA%\Programs\FRIDA),
+  Browse..., Back, Cancel, and Install.
+- A ProgressBar then reports Checking Python, Copying application files,
+  Setting up virtual environment, Installing dependencies, Creating Start
+  Menu and Desktop shortcuts, and Registering the uninstaller.
+- The installer no longer writes a finished Demo settings.json. A missing
+  settings file launches FRIDA with --first-run. A migrated settings file
+  launches normally.
+- The first-run wizard (first_run.py) has four steps: Flow Web Path
+  (Autodesk ID or script key, Test Connection, or Demo mode), Project
+  Categories (enabled_categories: Weapons, Environment, Items, Vehicles),
+  File Types (allowed_extensions, .mb and .spp checked), and Project and
+  User plus a destination folder. Finish sets first_run_complete and opens
+  Preview. Settings has "Setup wizard..." to open it again.
+- An older settings file with a project, reviewer, and destination does not
+  enter the wizard. --first-run forces it.
+- Unchecked categories are excluded by filters.resolve_category() with
+  reason "Category not selected" and are dropped from the preview listing.
+================================================================================

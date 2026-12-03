@@ -66,6 +66,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Force demo/mock mode for this session",
     )
     parser.add_argument(
+        "--first-run",
+        action="store_true",
+        help="Open the first-run setup wizard even when settings already exist",
+    )
+    parser.add_argument(
         "--diagnose",
         action="store_true",
         help="Print read-only schema/project diagnostics and exit",
@@ -118,9 +123,10 @@ def main(argv: list[str] | None = None) -> int:
         save_settings(settings, app_data)
 
     # Launch the desktop Tkinter interface (blocks until main window closes).
+    # --first-run opens the setup wizard. A fresh settings file opens it too.
     from .ui import run_app
 
-    run_app(app_data_dir=app_data)
+    run_app(app_data_dir=app_data, force_first_run=bool(args.first_run))
     return 0
 
 

@@ -1,0 +1,283 @@
+"""First-run wizard, category filtering, and the Windows GUI installer.
+
+Purpose:
+    Proves a fresh settings file should open setup, a configured upgrade
+    should not, and the wizard persists Flow/Demo choices, project categories,
+    file types, project, reviewer, and destination. Also checks the hidden
+    Install.bat launch and the standalone package copy of the app.
+
+Connections:
+    - Exercises settings.should_run_first_run, filters.resolve_category,
+      review_query.ReviewQueryService, first_run.FirstRunWizard, and the
+      text of standalone/FRIDA/Install.bat and app/scripts/Install.ps1.
+"""
+
+from __future__ import annotations
+
+import json
+import tkinter as tk
+from datetime import date
+from pathlib import Path
+
+from flow_review_downloader.filters import FilterConfig, filter_source_files
+from flow_review_downloader.mock_flow_client import MockFlowClient
+from flow_review_downloader.models import AssetRef, SourceFile, SourceKind, VersionRef
+from flow_review_downloader.review_query import ReviewQueryService
+from flow_review_downloader.settings import (
+    AppSettings,
+    load_settings,
+    save_settings,
+    should_run_first_run,
+)
+
+REPO = Path(__file__).resolve().parent.parent
+PACKAGE = REPO / "standalone" / "FRIDA"
+
+
+def _src(filename: str, category: str, sid: str) -> SourceFile:
+    return SourceFile(
+        source_id=sid,
+        asset=AssetRef(id=1, code="A", name="A", category=category),
+        version=VersionRef(id=2, code="v001", name="v001"),
+        filename=filename,
+        kind=SourceKind.DIRECT,
+    )
+
+
+# A blank settings object is a first run. A saved project/reviewer/folder is not.
+def test_first_run_is_skipped_for_configured_settings(tmp_path: Path):
+    assert should_run_first_run(AppSettings()) is True
+    assert should_run_first_run(AppSettings(first_run_complete=True)) is False
+
+    ready = AppSettings(
+        demo_mode=True,
+        auth_method="mock",
+        project_id=1001,
+        project_name="Demo Game",
+        reviewer_id=42,
+        reviewer_name="Alex Reviewer",
+        output_root=r"D:\Reviews",
+    )
+    assert should_run_first_run(ready) is False
+    assert should_run_first_run(ready, forced=True) is True
+
+    legacy = {
+        "demo_mode": True,
+        "auth_method": "mock",
+        "project_id": 1001,
+        "project_name": "Demo Game",
+        "reviewer_id": 42,
+        "reviewer_name": "Alex Reviewer",
+        "output_root": r"D:\Reviews",
+    }
+    (tmp_path / "settings.json").write_text(json.dumps(legacy), encoding="utf-8")
+    loaded = load_settings(tmp_path)
+    assert loaded.first_run_complete is False
+    assert loaded.enabled_categories == ["Weapons", "Environment", "Items", "Vehicles"]
+    assert loaded.allowed_extensions == [".mb", ".spp"]
+    assert should_run_first_run(loaded) is False
+
+
+# Unchecked categories stay out of the preview list and are named in the log.
+def test_disabled_category_is_excluded_from_preview(tmp_path: Path):
+    kept, excluded = filter_source_files(
+        [_src("gun.mb", "Weapons", "1"), _src("tank.mb", "Vehicles", "2")],
+        FilterConfig(enabled_categories=("Weapons",)),
+    )
+    assert [item.filename for item in kept] == ["gun.mb"]
+    assert excluded[0].reason == "Category not selected: Vehicles"
+
+    settings = AppSettings(
+        demo_mode=True,
+        output_root=str(tmp_path / "out"),
+        enabled_categories=["Weapons", "Items"],
+        include_overdue=False,
+    )
+    client = MockFlowClient(settings, fixture_root=tmp_path / "fixtures")
+    result = ReviewQueryService(client, settings).run(
+        client.get_project(1001),
+        client.connect(),
+        date.today(),
+        Path(settings.output_root),
+    )
+    assert {item.asset.category for item in result.files} <= {"Weapons", "Items"}
+    assert "Vehicles" not in {item.asset.category for item in result.files}
+    assert "Environment" not in {item.asset.category for item in result.files}
+    assert any(record.reason.startswith("Category not selected:") for record in result.exclusions)
+
+
+# The wizard walks Flow, categories, file types, and project/user, then saves.
+def test_wizard_demo_path_persists_choices_and_finishes(tmp_path: Path):
+    from flow_review_downloader.first_run import FirstRunWizard
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        wizard = FirstRunWizard(root, AppSettings(), tmp_path)
+        root.update()
+        assert wizard.step == 0
+        assert wizard.demo_var.get() is False
+        assert "Flow Web Path" in wizard.step_var.get()
+        wizard.go_next()
+        assert wizard.step == 0
+        assert "Demo mode" in wizard.message_var.get()
+
+        wizard.demo_var.set(True)
+        wizard._sync_flow_controls()
+        wizard.test_btn.invoke()
+        root.update()
+        assert wizard._projects
+        assert "DEMO MODE" in wizard.connection_var.get()
+
+        wizard.go_next()
+        assert wizard.step == 1
+        assert [name for name, var in wizard._cat_vars.items() if var.get()] == [
+            "Weapons",
+            "Environment",
+            "Items",
+            "Vehicles",
+        ]
+        wizard._cat_vars["Vehicles"].set(False)
+        wizard.go_back()
+        assert wizard.step == 0
+        wizard.go_next()
+        wizard.go_next()
+        assert wizard.step == 2
+        assert wizard._ext_vars[".mb"].get() is True
+        assert wizard._ext_vars[".spp"].get() is True
+        assert wizard._ext_vars[".ma"].get() is False
+        wizard._ext_vars[".png"].set(True)
+
+        wizard.go_next()
+        assert wizard.step == 3
+        assert "Demo Game" in wizard.project_combo.cget("values")
+        assert any("Alex Reviewer" in label for label in wizard.reviewer_combo.cget("values"))
+        destination = tmp_path / "reviews"
+        wizard.dest_var.set(str(destination))
+        wizard.finish()
+        root.update()
+        assert not wizard.winfo_exists()
+
+        loaded = load_settings(tmp_path)
+        assert loaded.first_run_complete is True
+        assert loaded.demo_mode is True
+        assert loaded.auth_method == "mock"
+        assert loaded.project_id == 1001
+        assert loaded.project_name == "Demo Game"
+        assert loaded.reviewer_id == 42
+        assert loaded.reviewer_name == "Alex Reviewer"
+        assert loaded.enabled_categories == ["Weapons", "Environment", "Items"]
+        assert loaded.allowed_extensions == [".mb", ".spp", ".png"]
+        assert loaded.output_root == str(destination)
+        assert destination.is_dir()
+
+        again = AppSettings(
+            demo_mode=True,
+            project_id=loaded.project_id,
+            project_name=loaded.project_name,
+            reviewer_id=loaded.reviewer_id,
+            reviewer_name=loaded.reviewer_name,
+            output_root=loaded.output_root,
+            first_run_complete=True,
+        )
+        save_settings(again, tmp_path)
+        assert should_run_first_run(load_settings(tmp_path)) is False
+    finally:
+        root.destroy()
+
+
+# Building the main window does not pop the wizard. run_app() is what schedules it.
+def test_main_window_stays_on_settings_until_run_app_opens_the_wizard(tmp_path: Path):
+    from flow_review_downloader.ui import AppController
+
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        assert app.current_view == "settings"
+        titles = []
+        for child in root.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                titles.append(str(child.title()))
+        assert "Set up FRIDA" not in titles
+        assert "Setup wizard..." in _button_texts(app.settings_form)
+    finally:
+        root.destroy()
+
+
+def _button_texts(widget: tk.Misc) -> list[str]:
+    found = []
+
+    def walk(node: tk.Misc) -> None:
+        if node.winfo_class() in ("TButton", "Button"):
+            found.append(str(node.cget("text")))
+        for child in node.winfo_children():
+            walk(child)
+
+    walk(widget)
+    return found
+
+
+# Install.bat is a hidden GUI launch. The PowerShell script still has the old safeguards.
+def test_install_bat_opens_a_hidden_gui_installer():
+    install_bat = (PACKAGE / "Install.bat").read_text(encoding="ascii")
+    assert "WindowStyle Hidden" in install_bat
+    assert "-STA" in install_bat
+    assert r"app\scripts\Install.ps1" in install_bat
+    assert "Installing like a normal Windows program" not in install_bat
+    assert "pause" not in install_bat.lower()
+    assert "echo  FRIDA" not in install_bat
+
+    install_ps1 = (PACKAGE / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
+    for snippet in (
+        "Install FRIDA",
+        "YES",
+        "NO",
+        "Browse...",
+        "ProgressBar",
+        "Back",
+        "Cancel",
+        "Checking Python",
+        "Copying application files",
+        "Setting up virtual environment",
+        "Installing dependencies",
+        "Creating Start Menu and Desktop shortcuts",
+        "Registering the uninstaller",
+        "--first-run",
+        "setup.ini",
+        "PythonPath.txt",
+        "/XD .venv __pycache__ runtime scripts",
+        "$PayloadRoot",
+    ):
+        assert snippet in install_ps1
+    workflow = install_ps1.split("function Invoke-FridaInstall", 1)[1].split("function Prompt-ForPythonGui", 1)[0]
+    assert "project_name" not in workflow
+    assert "Demo Game" not in workflow
+
+
+# The standalone app tree matches the repo package and stays free of junk files.
+def test_standalone_app_matches_root_and_stays_clean():
+    root_pkg = REPO / "flow_review_downloader"
+    stand_pkg = PACKAGE / "app" / "flow_review_downloader"
+    root_names = sorted(path.name for path in root_pkg.glob("*.py"))
+    stand_names = sorted(path.name for path in stand_pkg.glob("*.py"))
+    assert root_names == stand_names
+    assert "first_run.py" in root_names
+    for name in root_names:
+        assert (root_pkg / name).read_bytes() == (stand_pkg / name).read_bytes()
+
+    junk = []
+    for path in PACKAGE.rglob("*"):
+        if not path.is_file() and path.name != "__pycache__":
+            if path.name == "__pycache__":
+                junk.append(str(path))
+            continue
+        if path.name == "__pycache__" or path.suffix == ".pyc":
+            junk.append(str(path))
+        if path.name in {"setup.ini", "PythonPath.txt"}:
+            junk.append(str(path))
+    assert junk == []

@@ -24,12 +24,22 @@ param()
 
 $ErrorActionPreference = "Stop"
 
-# Resolve package folders. This script lives in FRIDA\app\scripts.
+# Resolve folders. The package copy lives in FRIDA\app\scripts.
+# The installed copy lives beside the app files and is relaunched from %TEMP%
+# so Windows can delete the folder that contained this script.
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$PayloadRoot = Split-Path -Parent $ScriptDir
-$PackageRoot = Split-Path -Parent $PayloadRoot
-$InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FRIDA"
+$SiblingMain = Join-Path $ScriptDir "flow_review_downloader\main.py"
+if (Test-Path -LiteralPath $SiblingMain) {
+    $PayloadRoot = $ScriptDir
+    $PackageRoot = $ScriptDir
+    $InstallRoot = $ScriptDir
+} else {
+    $PayloadRoot = Split-Path -Parent $ScriptDir
+    $PackageRoot = Split-Path -Parent $PayloadRoot
+    $InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FRIDA"
+}
 $LegacyInstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
+$RecordedInstallFile = Join-Path $env:LOCALAPPDATA "FRIDA\install_path.txt"
 
 # Load WinForms once so every popup can share the same centered style.
 Add-Type -AssemblyName System.Windows.Forms
@@ -268,6 +278,19 @@ function Remove-InstallTree {
 
 # --- Main uninstall workflow -------------------------------------------------
 try {
+    # An installed copy sits inside the folder it deletes. Run a temp copy instead.
+    $selfPath = $MyInvocation.MyCommand.Path
+    $installPrefix = ""
+    if ($InstallRoot) { $installPrefix = $InstallRoot.TrimEnd('\') + '\' }
+    if ($selfPath -and $installPrefix -and $selfPath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $tempCopy = Join-Path $env:TEMP "FRIDA-Uninstall.ps1"
+        Copy-Item -LiteralPath $selfPath -Destination $tempCopy -Force
+        Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $tempCopy
+        )
+        exit 0
+    }
+
     $running = @(Get-FridaProcessIds)
     if ($running.Count -gt 0) {
         $choice = Show-RunningFridaPrompt
@@ -281,17 +304,35 @@ try {
 
     $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "FRIDA.lnk"
     $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FRIDA.lnk"
+    $uninstallLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall FRIDA.lnk"
     $legacyDesktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
     $legacyStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Flow Review Downloader.lnk"
-    foreach ($shortcut in @($desktop, $startMenu, $legacyDesktop, $legacyStartMenu)) {
+    foreach ($shortcut in @($desktop, $startMenu, $uninstallLink, $legacyDesktop, $legacyStartMenu)) {
         if (Test-Path -LiteralPath $shortcut) {
             Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
         }
     }
 
-    Remove-InstallTree $InstallRoot
-    if ($LegacyInstallRoot -ne $InstallRoot) {
-        Remove-InstallTree $LegacyInstallRoot
+    $recorded = ""
+    if (Test-Path -LiteralPath $RecordedInstallFile) {
+        $recorded = [string](Get-Content -LiteralPath $RecordedInstallFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $recorded = $recorded.Trim()
+    }
+    $roots = New-Object System.Collections.Generic.List[string]
+    foreach ($dir in @($InstallRoot, $LegacyInstallRoot, $recorded)) {
+        if (-not $dir) { continue }
+        $key = $dir.TrimEnd('\').ToLower()
+        $already = $false
+        foreach ($seen in $roots) {
+            if ($seen.TrimEnd('\').ToLower() -eq $key) { $already = $true }
+        }
+        if (-not $already) { [void]$roots.Add($dir) }
+    }
+    foreach ($dir in $roots) {
+        Remove-InstallTree $dir
+    }
+    if (Test-Path -LiteralPath $RecordedInstallFile) {
+        Remove-Item -LiteralPath $RecordedInstallFile -Force -ErrorAction SilentlyContinue
     }
 
     Show-FridaNotice -Message "FRIDA UNINSTALLED!" -Title "FRIDA" -ButtonText "Close"

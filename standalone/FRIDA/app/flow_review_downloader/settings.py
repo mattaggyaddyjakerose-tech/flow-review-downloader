@@ -30,7 +30,10 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from . import APP_DATA_DIRNAME, APP_NAME, LEGACY_APP_DATA_DIRNAME
-from .filters import DEFAULT_CATEGORY_ALIASES
+from .filters import CANONICAL_ALLOWED, DEFAULT_CATEGORY_ALIASES
+
+# Display order for the four asset categories a reviewer can opt into.
+CANONICAL_CATEGORY_ORDER = ("Weapons", "Environment", "Items", "Vehicles")
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +108,13 @@ class AppSettings:
     custom_avatar_path: str = ""
     # Payload suffixes included in Preview. Missing keys keep the .mb/.spp default.
     allowed_extensions: list[str] = field(default_factory=lambda: [".mb", ".spp"])
+    # Asset categories included in Preview. Missing keys keep all four canonical ones.
+    # Characters stay excluded in filters.py even if a caller lists them here.
+    enabled_categories: list[str] = field(
+        default_factory=lambda: list(CANONICAL_CATEGORY_ORDER)
+    )
+    # True after the first-run wizard finishes. Older settings files omit the key.
+    first_run_complete: bool = False
 
     # Serialize settings and nested QueueMapping into a JSON-safe dictionary.
     def to_dict(self) -> dict[str, Any]:
@@ -129,6 +139,14 @@ class AppSettings:
             settings.allowed_extensions = normalize_allowed_extensions(filtered["allowed_extensions"])
         else:
             settings.allowed_extensions = [".mb", ".spp"]
+        if "enabled_categories" in filtered:
+            settings.enabled_categories = normalize_enabled_categories(filtered["enabled_categories"])
+        else:
+            settings.enabled_categories = list(CANONICAL_CATEGORY_ORDER)
+        if "first_run_complete" in filtered:
+            settings.first_run_complete = bool(filtered["first_run_complete"])
+        else:
+            settings.first_run_complete = False
         return settings
 
 
@@ -167,6 +185,50 @@ def normalize_extension_token(token: str) -> str:
     if body == "zip" or body in _BLOCKED_EXTENSION_TOKENS:
         return ""
     return "." + body
+
+
+# Keep only canonical asset categories, in Weapons / Environment / Items / Vehicles order.
+def normalize_enabled_categories(values) -> list[str]:
+    if values is None:
+        return list(CANONICAL_CATEGORY_ORDER)
+    items = values if isinstance(values, (list, tuple)) else [values]
+    found: set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        label = " ".join(str(item).strip().lower().replace("_", " ").replace("-", " ").split())
+        for canonical in CANONICAL_CATEGORY_ORDER:
+            if label == canonical.lower() and canonical in CANONICAL_ALLOWED:
+                found.add(canonical)
+    return [name for name in CANONICAL_CATEGORY_ORDER if name in found]
+
+
+# True when a saved file already has a destination, a project, and a reviewer.
+# References: should_run_first_run().
+def settings_look_configured(settings: AppSettings) -> bool:
+    has_project = settings.project_id is not None or bool((settings.project_name or "").strip())
+    has_output = bool((settings.output_root or "").strip())
+    has_reviewer = settings.reviewer_id is not None or bool((settings.reviewer_name or "").strip())
+    if has_output and has_project and has_reviewer:
+        return True
+    if (not settings.demo_mode) and bool((settings.site_url or "").strip()) and has_project and has_reviewer:
+        return True
+    return False
+
+
+# Decide whether startup should open the first-run wizard.
+# A forced launch (--first-run) always opens it. A finished wizard does not.
+# An older configured settings file (no first_run_complete key, but project,
+# reviewer, and destination already saved) is an upgrade and is left alone.
+# References: ui.run_app(), main.main().
+def should_run_first_run(settings: AppSettings, *, forced: bool = False) -> bool:
+    if forced:
+        return True
+    if settings.first_run_complete:
+        return False
+    if settings_look_configured(settings):
+        return False
+    return True
 
 
 # Normalize a stored list or a comma-separated custom field into unique dotted suffixes.

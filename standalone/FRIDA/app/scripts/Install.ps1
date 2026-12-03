@@ -1,16 +1,18 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-click Windows installer for FRIDA - Flow Review Item Download Assistant (v20).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v20).
 
 .DESCRIPTION
   Purpose:
-    Installs FRIDA (Flow Review Item Download Assistant) into
-    %LOCALAPPDATA%\Programs\FRIDA using an existing workstation Python 3.11+
-    interpreter (including 3.14), creates a private .venv, installs pinned
-    dependencies, writes a .pth bridge, transparently migrates existing
-    FlowReviewDownloader settings/profile, creates FRIDA Desktop and Start
-    Menu shortcuts with assets\FRIDA.ico, and launches FRIDA.
+    Shows a native dialog: Install FRIDA, YES or NO, then a folder picker
+    (default %LOCALAPPDATA%\Programs\FRIDA) and a progress bar. Installs
+    FRIDA with an existing workstation Python 3.11+ interpreter (including
+    3.14), creates a private .venv, installs pinned dependencies, writes a
+    .pth bridge, transparently migrates existing FlowReviewDownloader
+    settings/profile, creates FRIDA Desktop and Start Menu shortcuts with
+    assets\FRIDA.ico, registers an uninstaller, and launches FRIDA.
+    Pass -Console to keep the older text-only path (no dialog).
 
   Connections:
     - Invoked by standalone/FRIDA/Install.bat via app\scripts\Install.ps1.
@@ -27,7 +29,9 @@
 [CmdletBinding()]
 param(
     [string]$PythonExe = "",
-    [switch]$NoLaunch
+    [string]$Destination = "",
+    [switch]$NoLaunch,
+    [switch]$Console
 )
 
 # Configure strict error handling and compute package, payload, and target install paths.
@@ -37,6 +41,9 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PayloadRoot = Split-Path -Parent $ScriptDir
 $PackageRoot = Split-Path -Parent $PayloadRoot
 $InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FRIDA"
+if ($Destination) { $InstallRoot = $Destination }
+$script:OnProgress = $null
+$script:InstallRunning = $false
 $LegacyInstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
 $IconPath = Join-Path $InstallRoot "assets\FRIDA.ico"
 $Launcher = Join-Path $InstallRoot "launch.bat"
@@ -396,6 +403,9 @@ function Browse-ForPython {
 
 # Interactively prompt the user to paste or browse for python.exe and persist a valid pick to app\setup.ini.
 function Prompt-ForPython {
+    if (-not $Console) {
+        return (Prompt-ForPythonGui)
+    }
     Write-Host ""
     Write-Host "  Could not auto-select a usable Python (need 3.11+ with tkinter)."
     Write-Host "  3.12 / 3.13 / 3.14 are all fine. Point Install at python.exe."
@@ -576,8 +586,18 @@ function New-AppShortcut {
     $sc.Save()
 }
 
+# Report a real install step to the console and, when the GUI is up, the progress dialog.
+function Report-InstallProgress {
+    param([int]$Percent, [string]$Message)
+    Write-Info $Message
+    if ($script:OnProgress) {
+        & $script:OnProgress $Percent $Message
+    }
+}
+
 # --- Main install workflow ---------------------------------------------------
-# Print banner, validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
+# Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
+function Invoke-FridaInstall {
 Write-Host ""
 Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v20)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
@@ -585,6 +605,7 @@ Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
 Write-Host ""
 
+Report-InstallProgress 2 "Checking the FRIDA package"
 if (-not (Test-Path (Join-Path $PayloadRoot "flow_review_downloader\main.py"))) {
     throw "Corrupt package: flow_review_downloader missing under app\"
 }
@@ -594,6 +615,7 @@ if (-not (Test-Path (Join-Path $PayloadRoot "assets\FRIDA.ico"))) {
 
 New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
+Report-InstallProgress 8 "Checking Python"
 $python = Ensure-Python
 Write-Ok ("Using Python: " + $python)
 $verProbe = Invoke-PythonCapture -Exe $python -Code "import sys; print(sys.version.split()[0])"
@@ -603,6 +625,7 @@ if ($verProbe.ExitCode -eq 0 -and $verProbe.StdOut) {
     Write-Warn "Could not print interpreter version (continuing)."
 }
 
+Report-InstallProgress 30 "Copying application files"
 Copy-Payload
 
 $launchBat = @'
@@ -637,7 +660,7 @@ endlocal
 '@
 Set-Content -Path $Launcher -Value $launchBat -Encoding ASCII
 
-Write-Info "Creating private app virtual environment (.venv) from your Python..."
+Report-InstallProgress 45 "Setting up virtual environment"
 $venvDir = Join-Path $InstallRoot ".venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
 $pythonUsedFile = Join-Path $InstallRoot "python_used.txt"
@@ -660,7 +683,7 @@ if (-not (Test-Path $venvPython)) {
     throw "Failed to create .venv from the selected Python."
 }
 
-Write-Info "Installing required libraries (first time may take a minute)..."
+Report-InstallProgress 60 "Installing dependencies"
 & $venvPython -m pip install --upgrade pip | Out-Null
 & $venvPython -m pip install -r (Join-Path $InstallRoot "requirements.txt")
 if ($LASTEXITCODE -ne 0) {
@@ -675,6 +698,7 @@ if (-not (Test-Path -LiteralPath $siteDir)) {
 }
 Set-Content -LiteralPath (Join-Path $siteDir "flow_review_downloader.pth") -Value $InstallRoot -Encoding ASCII
 
+Report-InstallProgress 78 "Verifying the FRIDA runtime"
 # Never use powershell -c quoting for this check; run a temp script.
 # Insert InstallRoot explicitly - running a temp .py puts %TEMP% on sys.path[0], not cwd.
 $appPathForPy = $InstallRoot -replace '\\', '/'
@@ -721,23 +745,8 @@ if ((-not (Test-Path $settingsPath)) -and (Test-Path $legacySettingsPath)) {
     Write-Ok "Migrated existing settings from previous Flow Review Downloader install"
 }
 
-if (-not (Test-Path $settingsPath)) {
-    $defaultOut = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "FlowReviews"
-    New-Item -ItemType Directory -Force -Path $defaultOut | Out-Null
-    $settingsObj = [ordered]@{
-        demo_mode       = $true
-        auth_method     = "mock"
-        output_root     = $defaultOut
-        project_id      = 1001
-        project_name    = "Demo Game"
-        reviewer_id     = 42
-        reviewer_name   = "Alex Reviewer"
-        include_overdue = $true
-        timezone        = "local"
-    }
-    $settingsObj | ConvertTo-Json -Depth 5 | Set-Content -Path $settingsPath -Encoding ASCII
-    Write-Info ("Default output folder: " + $defaultOut)
-}
+# A missing settings.json is left for the first-run wizard. Do not invent a
+# finished Demo setup here, or an upgrade and a fresh install look the same.
 
 # Remember selected interpreter for support/debug
 Set-Content -Path (Join-Path $InstallRoot "python_used.txt") -Value $python -Encoding ASCII
@@ -758,6 +767,7 @@ if ((Test-Path $LegacyInstallRoot) -and ($LegacyInstallRoot -ne $InstallRoot)) {
     } catch {}
 }
 
+Report-InstallProgress 88 "Creating Start Menu and Desktop shortcuts"
 $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "FRIDA.lnk"
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\FRIDA.lnk"
 $venvPythonw = Join-Path $venvDir "Scripts\pythonw.exe"
@@ -770,6 +780,21 @@ New-AppShortcut -ShortcutPath $startMenu -Target $shortcutTarget -Arguments "-m 
 Write-Ok "FRIDA Desktop shortcut created"
 Write-Ok "FRIDA Start Menu shortcut created"
 
+Report-InstallProgress 94 "Registering the uninstaller"
+Copy-Item -LiteralPath (Join-Path $ScriptDir "Uninstall.ps1") -Destination (Join-Path $InstallRoot "Uninstall.ps1") -Force
+$installedUninstallBat = @'
+@echo off
+REM Launch the installed FRIDA uninstaller with no console window.
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Uninstall.ps1"
+exit /b 0
+'@
+Set-Content -Path (Join-Path $InstallRoot "Uninstall.bat") -Value $installedUninstallBat -Encoding ASCII
+Set-Content -Path (Join-Path $appData "install_path.txt") -Value $InstallRoot -Encoding ASCII
+$uninstallLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall FRIDA.lnk"
+$powerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$uninstallArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ + (Join-Path $InstallRoot "Uninstall.ps1") + """"
+New-AppShortcut -ShortcutPath $uninstallLink -Target $powerShellExe -Arguments $uninstallArgs -WorkDir $InstallRoot -Icon $IconPath
+
 $stamp = Get-Date -Format o
 Set-Content -Path (Join-Path $InstallRoot "INSTALLED.txt") -Value ("Installed: " + $stamp + "`r`nPackage: " + $PackageRoot + "`r`nPython: " + $python) -Encoding ASCII
 
@@ -779,7 +804,338 @@ Write-Host "  Launch from the Desktop shortcut: FRIDA"
 Write-Host ("  Program files: " + $InstallRoot)
 Write-Host ""
 
+Report-InstallProgress 100 "Installation complete"
 if (-not $NoLaunch) {
     Write-Info "Starting FRIDA..."
-    Start-Process -FilePath $Launcher -WorkingDirectory $InstallRoot
+    $launchArgs = @()
+    if (-not (Test-Path -LiteralPath $settingsPath)) {
+        $launchArgs = @("--first-run")
+    }
+    Start-Process -FilePath $Launcher -ArgumentList $launchArgs -WorkingDirectory $InstallRoot
 }
+}
+
+# Ask for python.exe with a small dialog. Hidden installs have no console for Read-Host.
+function Prompt-ForPythonGui {
+    Add-Type -AssemblyName System.Windows.Forms | Out-Null
+    Add-Type -AssemblyName System.Drawing | Out-Null
+    while ($true) {
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = "FRIDA"
+        $form.StartPosition = "CenterScreen"
+        $form.FormBorderStyle = "FixedDialog"
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.TopMost = $true
+        $form.ClientSize = New-Object System.Drawing.Size(560, 200)
+        $form.Font = New-Object System.Drawing.Font("Segoe UI", 10)
+        $label = New-Object System.Windows.Forms.Label
+        $label.Text = "FRIDA needs Python 3.11 or newer with tkinter. Choose python.exe."
+        $label.AutoSize = $false
+        $label.Size = New-Object System.Drawing.Size(520, 40)
+        $label.Location = New-Object System.Drawing.Point(20, 16)
+        $form.Controls.Add($label)
+        $box = New-Object System.Windows.Forms.TextBox
+        $box.Size = New-Object System.Drawing.Size(400, 24)
+        $box.Location = New-Object System.Drawing.Point(20, 68)
+        $script:PythonPickBox = $box
+        $form.Controls.Add($box)
+        $browse = New-Object System.Windows.Forms.Button
+        $browse.Text = "Browse..."
+        $browse.Size = New-Object System.Drawing.Size(100, 28)
+        $browse.Location = New-Object System.Drawing.Point(430, 66)
+        $browse.Add_Click({
+            $dlg = New-Object System.Windows.Forms.OpenFileDialog
+            $dlg.Filter = "Python executable (python.exe)|python.exe|All files (*.*)|*.*"
+            $dlg.Title = "Select python.exe for FRIDA"
+            $dlg.CheckFileExists = $true
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $script:PythonPickBox.Text = $dlg.FileName
+            }
+        })
+        $form.Controls.Add($browse)
+        $ok = New-Object System.Windows.Forms.Button
+        $ok.Text = "OK"
+        $ok.Size = New-Object System.Drawing.Size(100, 32)
+        $ok.Location = New-Object System.Drawing.Point(320, 140)
+        $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $form.Controls.Add($ok)
+        $cancel = New-Object System.Windows.Forms.Button
+        $cancel.Text = "Cancel"
+        $cancel.Size = New-Object System.Drawing.Size(100, 32)
+        $cancel.Location = New-Object System.Drawing.Point(430, 140)
+        $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $form.Controls.Add($cancel)
+        $form.AcceptButton = $ok
+        $form.CancelButton = $cancel
+        $answer = $form.ShowDialog()
+        $pickedText = $box.Text
+        $form.Dispose()
+        if ($answer -ne [System.Windows.Forms.DialogResult]::OK) {
+            throw "Install cancelled."
+        }
+        $picked = Resolve-PythonCandidate $pickedText
+        if (-not $picked) {
+            [System.Windows.Forms.MessageBox]::Show("No file selected. Try again.", "FRIDA") | Out-Null
+            continue
+        }
+        try {
+            $usable = Assert-UsablePython $picked
+            Set-Content -Path $SetupIniFile -Value ("python_exe = " + $usable) -Encoding ASCII
+            return $usable
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "FRIDA") | Out-Null
+        }
+    }
+}
+
+# Native installer dialog: welcome, folder, then a real progress bar.
+function Show-FridaInstaller {
+    Add-Type -AssemblyName System.Windows.Forms | Out-Null
+    Add-Type -AssemblyName System.Drawing | Out-Null
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "FRIDA"
+    $form.StartPosition = "CenterScreen"
+    $form.FormBorderStyle = "FixedDialog"
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+    $form.ClientSize = New-Object System.Drawing.Size(560, 400)
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 10)
+    $iconPath = Join-Path $PayloadRoot "assets\FRIDA.ico"
+    if (Test-Path -LiteralPath $iconPath) {
+        try { $form.Icon = New-Object System.Drawing.Icon($iconPath) } catch {}
+    }
+
+    $welcome = New-Object System.Windows.Forms.Panel
+    $welcome.Dock = "Fill"
+    $form.Controls.Add($welcome)
+
+    $picture = New-Object System.Windows.Forms.PictureBox
+    $picture.Size = New-Object System.Drawing.Size(150, 150)
+    $picture.Location = New-Object System.Drawing.Point(24, 28)
+    $picture.SizeMode = "Zoom"
+    $pngPath = Join-Path $PayloadRoot "assets\FRIDA.png"
+    $script:WelcomeImage = $null
+    if (Test-Path -LiteralPath $pngPath) {
+        try {
+            $raw = [System.Drawing.Image]::FromFile($pngPath)
+            $script:WelcomeImage = New-Object System.Drawing.Bitmap($raw)
+            $raw.Dispose()
+            $picture.Image = $script:WelcomeImage
+        } catch {}
+    }
+    $welcome.Controls.Add($picture)
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = "Install FRIDA"
+    $title.Font = New-Object System.Drawing.Font("Segoe UI", 18, [System.Drawing.FontStyle]::Bold)
+    $title.AutoSize = $true
+    $title.Location = New-Object System.Drawing.Point(196, 48)
+    $welcome.Controls.Add($title)
+
+    $subtitle = New-Object System.Windows.Forms.Label
+    $subtitle.Text = "Flow Review Item Download Assistant"
+    $subtitle.AutoSize = $true
+    $subtitle.Location = New-Object System.Drawing.Point(198, 92)
+    $welcome.Controls.Add($subtitle)
+
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = "YES installs FRIDA. NO closes this window."
+    $hint.AutoSize = $true
+    $hint.Location = New-Object System.Drawing.Point(198, 128)
+    $welcome.Controls.Add($hint)
+
+    $yes = New-Object System.Windows.Forms.Button
+    $yes.Text = "YES"
+    $yes.Size = New-Object System.Drawing.Size(120, 36)
+    $yes.Location = New-Object System.Drawing.Point(198, 180)
+    $welcome.Controls.Add($yes)
+
+    $no = New-Object System.Windows.Forms.Button
+    $no.Text = "NO"
+    $no.Size = New-Object System.Drawing.Size(120, 36)
+    $no.Location = New-Object System.Drawing.Point(334, 180)
+    $welcome.Controls.Add($no)
+
+    $location = New-Object System.Windows.Forms.Panel
+    $location.Dock = "Fill"
+    $location.Visible = $false
+    $form.Controls.Add($location)
+
+    $locLabel = New-Object System.Windows.Forms.Label
+    $locLabel.Text = "Choose where to install FRIDA"
+    $locLabel.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $locLabel.AutoSize = $true
+    $locLabel.Location = New-Object System.Drawing.Point(24, 28)
+    $location.Controls.Add($locLabel)
+
+    $pathBox = New-Object System.Windows.Forms.TextBox
+    $pathBox.Size = New-Object System.Drawing.Size(390, 24)
+    $pathBox.Location = New-Object System.Drawing.Point(24, 72)
+    $pathBox.Text = $InstallRoot
+    $script:PathBox = $pathBox
+    $script:WelcomePanel = $welcome
+    $script:LocationPanel = $location
+    $location.Controls.Add($pathBox)
+
+    $browseFolder = New-Object System.Windows.Forms.Button
+    $browseFolder.Text = "Browse..."
+    $browseFolder.Size = New-Object System.Drawing.Size(100, 28)
+    $browseFolder.Location = New-Object System.Drawing.Point(424, 70)
+    $browseFolder.Add_Click({
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = "Choose where to install FRIDA"
+        if ($script:PathBox.Text -and (Test-Path -LiteralPath $script:PathBox.Text)) {
+            $dlg.SelectedPath = $script:PathBox.Text
+        }
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $script:PathBox.Text = $dlg.SelectedPath
+        }
+    })
+    $location.Controls.Add($browseFolder)
+
+    $back = New-Object System.Windows.Forms.Button
+    $back.Text = "Back"
+    $back.Size = New-Object System.Drawing.Size(100, 32)
+    $back.Location = New-Object System.Drawing.Point(24, 340)
+    $location.Controls.Add($back)
+
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = "Cancel"
+    $cancel.Size = New-Object System.Drawing.Size(100, 32)
+    $cancel.Location = New-Object System.Drawing.Point(320, 340)
+    $location.Controls.Add($cancel)
+
+    $install = New-Object System.Windows.Forms.Button
+    $install.Text = "Install"
+    $install.Size = New-Object System.Drawing.Size(100, 32)
+    $install.Location = New-Object System.Drawing.Point(430, 340)
+    $location.Controls.Add($install)
+
+    $progress = New-Object System.Windows.Forms.Panel
+    $progress.Dock = "Fill"
+    $progress.Visible = $false
+    $form.Controls.Add($progress)
+
+    $script:ProgressLabel = New-Object System.Windows.Forms.Label
+    $script:ProgressLabel.Text = "Preparing..."
+    $script:ProgressLabel.AutoSize = $false
+    $script:ProgressLabel.Size = New-Object System.Drawing.Size(510, 28)
+    $script:ProgressLabel.Location = New-Object System.Drawing.Point(24, 24)
+    $progress.Controls.Add($script:ProgressLabel)
+
+    $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
+    $script:ProgressBar.Minimum = 0
+    $script:ProgressBar.Maximum = 100
+    $script:ProgressBar.Value = 0
+    $script:ProgressBar.Size = New-Object System.Drawing.Size(510, 24)
+    $script:ProgressBar.Location = New-Object System.Drawing.Point(24, 60)
+    $script:ProgressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+    $progress.Controls.Add($script:ProgressBar)
+
+    $script:ProgressLog = New-Object System.Windows.Forms.TextBox
+    $script:ProgressLog.Multiline = $true
+    $script:ProgressLog.ReadOnly = $true
+    $script:ProgressLog.ScrollBars = "Vertical"
+    $script:ProgressLog.Size = New-Object System.Drawing.Size(510, 230)
+    $script:ProgressLog.Location = New-Object System.Drawing.Point(24, 96)
+    $progress.Controls.Add($script:ProgressLog)
+
+    $closeBtn = New-Object System.Windows.Forms.Button
+    $closeBtn.Text = "Close"
+    $closeBtn.Size = New-Object System.Drawing.Size(100, 32)
+    $closeBtn.Location = New-Object System.Drawing.Point(430, 340)
+    $closeBtn.Enabled = $false
+    $progress.Controls.Add($closeBtn)
+    $script:ProgressPanel = $progress
+    $script:InstallButton = $install
+    $script:BackButton = $back
+    $script:CancelButton = $cancel
+    $script:CloseButton = $closeBtn
+    $script:InstallerForm = $form
+
+    $script:OnProgress = {
+        param($percent, $message)
+        $value = [int]$percent
+        if ($value -lt 0) { $value = 0 }
+        if ($value -gt 100) { $value = 100 }
+        $script:ProgressBar.Value = $value
+        $script:ProgressLabel.Text = [string]$message
+        $script:ProgressLog.AppendText([string]$message + [Environment]::NewLine)
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
+    $yes.Add_Click({
+        $script:WelcomePanel.Visible = $false
+        $script:LocationPanel.Visible = $true
+        $script:LocationPanel.BringToFront()
+    })
+    $no.Add_Click({ $script:InstallerForm.Close() })
+    $back.Add_Click({
+        $script:LocationPanel.Visible = $false
+        $script:WelcomePanel.Visible = $true
+        $script:WelcomePanel.BringToFront()
+    })
+    $cancel.Add_Click({ $script:InstallerForm.Close() })
+    $closeBtn.Add_Click({ $script:InstallerForm.Close() })
+    $form.Add_FormClosing({
+        if ($script:InstallRunning) { $_.Cancel = $true }
+    })
+    $install.Add_Click({
+        $chosen = $script:PathBox.Text.Trim().Trim('"')
+        if (-not $chosen) {
+            [System.Windows.Forms.MessageBox]::Show("Choose a folder.", "FRIDA") | Out-Null
+            return
+        }
+        try { $full = [System.IO.Path]::GetFullPath($chosen) } catch {
+            [System.Windows.Forms.MessageBox]::Show("That folder path is not valid.", "FRIDA") | Out-Null
+            return
+        }
+        $packageFull = ""
+        $payloadFull = ""
+        try { $packageFull = [System.IO.Path]::GetFullPath($PackageRoot) } catch {}
+        try { $payloadFull = [System.IO.Path]::GetFullPath($PayloadRoot) } catch {}
+        if (($packageFull -and ($full.TrimEnd('\') -eq $packageFull.TrimEnd('\'))) -or ($payloadFull -and ($full.TrimEnd('\') -eq $payloadFull.TrimEnd('\')))) {
+            [System.Windows.Forms.MessageBox]::Show("Choose a different folder. That path is the extracted package.", "FRIDA") | Out-Null
+            return
+        }
+        $script:InstallRoot = $full
+        $script:InstallRunning = $true
+        $script:InstallButton.Enabled = $false
+        $script:BackButton.Enabled = $false
+        $script:CancelButton.Enabled = $false
+        $script:LocationPanel.Visible = $false
+        $script:ProgressPanel.Visible = $true
+        $script:ProgressPanel.BringToFront()
+        $script:InstallFailed = $false
+        try {
+            Invoke-FridaInstall
+        } catch {
+            $script:InstallFailed = $true
+            $detail = $_.Exception.Message
+            if (-not $detail) { $detail = "Install failed." }
+            $script:ProgressLabel.Text = $detail
+            $script:ProgressLog.AppendText($detail + [Environment]::NewLine)
+            [System.Windows.Forms.MessageBox]::Show($detail, "FRIDA") | Out-Null
+        } finally {
+            $script:InstallRunning = $false
+            $script:CloseButton.Enabled = $true
+        }
+        if (-not $script:InstallFailed) { $script:InstallerForm.Close() }
+    })
+
+    $welcome.BringToFront()
+    [void]$form.ShowDialog()
+    if ($script:WelcomeImage) { $script:WelcomeImage.Dispose() }
+    $form.Dispose()
+}
+
+if ($Console) {
+    Invoke-FridaInstall
+    exit 0
+}
+Show-FridaInstaller
+exit 0
