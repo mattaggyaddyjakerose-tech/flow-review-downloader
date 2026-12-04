@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 from .archive_service import (
     ArchiveError,
     ArchiveLimits,
+    archive_download_block_reason,
     copy_archive_to_staging,
     extract_selected_members,
 )
@@ -294,6 +295,26 @@ class DownloadManager:
                 continue
 
             archive_src = plan.archives_needed.get(archive_id) or members[0].source
+            # A custom cap is decided from the known size before any bytes are fetched.
+            block = archive_download_block_reason(
+                archive_src.size_bytes,
+                self.settings.max_archive_bytes,
+                archive_src.filename,
+            )
+            if block:
+                emit(archive_src.filename, TransferStatus.FAILED, 0, archive_src.size_bytes, block)
+                for item in members:
+                    emit(item.destination_name, TransferStatus.FAILED, 0, None, block)
+                    outcomes.append(
+                        ItemOutcome(
+                            source_id=item.source.source_id,
+                            filename=item.destination_name,
+                            final_path=None,
+                            status=TransferStatus.FAILED,
+                            message=block,
+                        )
+                    )
+                continue
             try:
                 archive_path = inspected.get(archive_id)
                 if archive_path is None or not Path(archive_path).is_file():

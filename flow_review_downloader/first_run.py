@@ -144,6 +144,10 @@ def probe_flow_connection(settings: AppSettings, secret: str = "") -> FlowDirect
         reviewers = list(client.list_reviewers())
     except Exception as exc:
         return FlowDirectory(ok=False, message=str(exc), reviewer=reviewer)
+    # The signed-in HumanUser stays selectable even when a page cap omitted them.
+    if reviewer is not None and all(existing.id != reviewer.id for existing in reviewers):
+        reviewers.append(reviewer)
+        reviewers.sort(key=lambda person: (person.name or "").casefold())
     return FlowDirectory(
         ok=True,
         message=message,
@@ -271,6 +275,7 @@ class FirstRunWizard(tk.Toplevel):
         settings: AppSettings,
         app_data_dir: Optional[Path] = None,
         on_finished: Optional[Callable[[AppSettings], None]] = None,
+        reset_saved_identity: bool = False,
     ) -> None:
         super().__init__(master)
         self.title("Set up FRIDA")
@@ -279,14 +284,21 @@ class FirstRunWizard(tk.Toplevel):
         self._on_finished = on_finished
         self._result: Optional[AppSettings] = None
         self.step = 0
+        # --first-run must not offer the previous install's project and user.
+        self._reset_saved_identity = bool(reset_saved_identity)
         self._projects: list[ProjectInfo] = []
         self._reviewers: list[ReviewerInfo] = []
         self._project_by_label: dict[str, ProjectInfo] = {}
         self._reviewer_by_label: dict[str, ReviewerInfo] = {}
-        self._project_id: Optional[int] = settings.project_id
-        self._reviewer_id: Optional[int] = settings.reviewer_id
+        self._directory_key = ""
+        self._directory_reviewer: Optional[ReviewerInfo] = None
+        self._project_id: Optional[int] = None if self._reset_saved_identity else settings.project_id
+        self._reviewer_id: Optional[int] = None if self._reset_saved_identity else settings.reviewer_id
         self._user_login = settings.user_login or ""
         self._signed_in_name = settings.signed_in_user_name or ""
+        # Kept apart from the reviewer combo so picking a user does not rename the signed-in person.
+        self._session_login = self._user_login
+        self._session_name = self._signed_in_name
         self._avatar_photo = None
 
         from .ui import apply_window_icon, center_window
@@ -356,8 +368,8 @@ class FirstRunWizard(tk.Toplevel):
         ttk.Label(
             frame,
             text=(
-                "Enter the Flow site you review on. Test Connection loads projects and "
-                "users for the last step. Skip credentials for now with Demo mode."
+                "Enter the Flow site you review on. The last step loads that site's "
+                "projects and active users. Skip credentials for now with Demo mode."
             ),
             wraplength=560,
         ).pack(anchor=tk.W, pady=(0, 8))
@@ -562,7 +574,8 @@ class FirstRunWizard(tk.Toplevel):
             frame,
             text=(
                 "Choose the Flow project and the user (reviewer) FRIDA should fetch for. "
-                "Lists come from Test Connection or from Demo mode. You can also type a name."
+                "The lists are this site's projects and every active Flow user. "
+                "A fresh setup selects your signed-in name when Flow returns it."
             ),
             wraplength=560,
         ).pack(anchor=tk.W, pady=(0, 8))
@@ -570,7 +583,8 @@ class FirstRunWizard(tk.Toplevel):
         project_row = ttk.Frame(frame)
         project_row.pack(fill=tk.X, pady=3)
         ttk.Label(project_row, text="Project:", width=14).pack(side=tk.LEFT)
-        self.project_var = tk.StringVar(value=self._base.project_name or "")
+        saved_project = "" if self._reset_saved_identity else (self._base.project_name or "")
+        self.project_var = tk.StringVar(value=saved_project)
         self.project_combo = ttk.Combobox(project_row, textvariable=self.project_var)
         self.project_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.project_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_project_selected())
@@ -578,7 +592,8 @@ class FirstRunWizard(tk.Toplevel):
         user_row = ttk.Frame(frame)
         user_row.pack(fill=tk.X, pady=3)
         ttk.Label(user_row, text="User:", width=14).pack(side=tk.LEFT)
-        self.reviewer_var = tk.StringVar(value=self._base.reviewer_name or "")
+        saved_user = "" if self._reset_saved_identity else (self._base.reviewer_name or "")
+        self.reviewer_var = tk.StringVar(value=saved_user)
         self.reviewer_combo = ttk.Combobox(user_row, textvariable=self.reviewer_var)
         self.reviewer_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.reviewer_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_reviewer_from_combo())
@@ -649,6 +664,10 @@ class FirstRunWizard(tk.Toplevel):
             clear_session_token(site)
         self._signed_in_name = ""
         self._user_login = ""
+        self._session_login = ""
+        self._session_name = ""
+        self._directory_key = ""
+        self._directory_reviewer = None
         self._sync_flow_controls()
         self.connection_var.set("Signed out")
 
@@ -809,10 +828,14 @@ class FirstRunWizard(tk.Toplevel):
         self._signed_in_name = (
             matched.name if matched and matched.name else result.user_login
         ) or ""
+        self._session_login = self._user_login
+        self._session_name = self._signed_in_name
+        # A new sign-in must reload projects and users for this site, not keep one name.
+        self._directory_key = ""
         if matched is not None:
-            self._reviewer_id = matched.id
-            self._reviewers = [matched]
-            self.reviewer_var.set(matched.name or self._signed_in_name)
+            self._directory_reviewer = matched
+            if self._reset_saved_identity or not self.reviewer_var.get().strip():
+                self.reviewer_var.set(matched.name or self._signed_in_name)
         self.demo_var.set(False)
         self.auth_var.set("session")
         self._sync_flow_controls()
@@ -841,6 +864,8 @@ class FirstRunWizard(tk.Toplevel):
             return
         self._projects = list(directory.projects)
         self._reviewers = list(directory.reviewers)
+        self._directory_reviewer = directory.reviewer
+        self._directory_key = self._directory_cache_key(choices)
         self._refresh_category_grid()
         if directory.reviewer is not None and self._reviewer_id is None:
             self._reviewer_id = directory.reviewer.id
@@ -850,26 +875,106 @@ class FirstRunWizard(tk.Toplevel):
                 self.reviewer_var.set(directory.reviewer.name)
         self.message_var.set("")
 
+    # Site plus auth method. Demo mode is its own bucket so a sample list is not reused live.
+    def _directory_cache_key(self, choices: FirstRunChoices) -> str:
+        if choices.demo_mode:
+            return "demo"
+        site = (choices.site_url or "").strip().rstrip("/").lower()
+        method = (choices.auth_method or "session").strip().lower()
+        return site + "|" + method
+
+    # True when Step 4 can ask Flow (or Demo mode) for projects and users.
+    def _live_directory_ready(self, choices: FirstRunChoices) -> bool:
+        if choices.demo_mode:
+            return True
+        if not (choices.site_url or "").strip():
+            return False
+        method = (choices.auth_method or "session").strip().lower()
+        if method == "script":
+            return bool((choices.script_name or "").strip() and (choices.script_key or "").strip())
+        return has_session_token(choices.site_url)
+
+    # Load projects and active users once per site. A first-run probe drops the saved reviewer id
+    # so Flow resolves the signed-in HumanUser instead of the previous install.
+    def _ensure_flow_directory(self, choices: FirstRunChoices) -> None:
+        key = self._directory_cache_key(choices)
+        if self._directory_key == key and self._projects:
+            return
+        if not self._live_directory_ready(choices):
+            if self._directory_key and self._directory_key != key:
+                self._projects = []
+                self._reviewers = []
+                self._directory_reviewer = None
+                self._directory_key = ""
+            return
+        self.connection_var.set("Loading projects and users...")
+        self.update_idletasks()
+        probe_settings = build_first_run_settings(self._base, choices)
+        probe_settings.first_run_complete = False
+        if self._reset_saved_identity:
+            probe_settings.project_id = None
+            probe_settings.project_name = ""
+            probe_settings.reviewer_id = None
+            probe_settings.reviewer_name = ""
+        directory = probe_flow_connection(probe_settings, choices.script_key)
+        self.connection_var.set(directory.message)
+        if not directory.ok:
+            self.message_var.set(directory.message)
+            self._directory_key = ""
+            return
+        self._projects = list(directory.projects)
+        self._reviewers = list(directory.reviewers)
+        self._directory_reviewer = directory.reviewer
+        self._directory_key = key
+        self.message_var.set("")
+
+    # The signed-in person when they appear in the loaded user list.
+    def _signed_in_reviewer(self) -> Optional[ReviewerInfo]:
+        if self._directory_reviewer is not None:
+            for reviewer in self._reviewers:
+                if reviewer.id == self._directory_reviewer.id:
+                    return reviewer
+        login = (self._session_login or "").strip().casefold()
+        name = (self._session_name or "").strip().casefold()
+        if login:
+            for reviewer in self._reviewers:
+                if (reviewer.login or "").strip().casefold() == login:
+                    return reviewer
+        if name:
+            for reviewer in self._reviewers:
+                if (reviewer.name or "").strip().casefold() == name:
+                    return reviewer
+        return None
+
     # Fill the project and user lists when the last step opens.
     def _populate_project_step(self) -> None:
+        if self._reset_saved_identity:
+            self.project_var.set("")
+            self.reviewer_var.set("")
+            self._project_id = None
+            self._reviewer_id = None
         choices = self.collect_choices()
-        if choices.demo_mode:
-            probe_settings = build_first_run_settings(self._base, choices)
-            directory = probe_flow_connection(probe_settings, "")
-            if directory.ok:
-                self._projects = list(directory.projects)
-                self._reviewers = list(directory.reviewers)
-                self.connection_var.set(directory.message)
+        self._ensure_flow_directory(choices)
         self._fill_combos()
-        # Demo mode should land on a real sample project, not a typed live name.
-        if choices.demo_mode and self._projects and self.project_var.get().strip() not in self._project_by_label:
-            self.project_var.set(self._project_label(self._projects[0]))
-        elif not self.project_var.get().strip() and self._projects:
-            self.project_var.set(self._project_label(self._projects[0]))
-        if choices.demo_mode and self._reviewers and self.reviewer_var.get().strip() not in self._reviewer_by_label:
-            self.reviewer_var.set(self._reviewer_label(self._reviewers[0]))
-        elif not self.reviewer_var.get().strip() and self._reviewers:
-            self.reviewer_var.set(self._reviewer_label(self._reviewers[0]))
+        if self._reset_saved_identity:
+            # Leave the project blank so the previous install cannot pre-select it.
+            # Select the signed-in user when that person is in the live list.
+            chosen = self._signed_in_reviewer()
+            if chosen is not None:
+                self.reviewer_var.set(self._reviewer_label(chosen))
+        else:
+            # Demo mode should land on a real sample project, not a typed live name.
+            if choices.demo_mode and self._projects and self.project_var.get().strip() not in self._project_by_label:
+                self.project_var.set(self._project_label(self._projects[0]))
+            elif not self.project_var.get().strip() and self._projects:
+                self.project_var.set(self._project_label(self._projects[0]))
+            if choices.demo_mode and self._reviewers and self.reviewer_var.get().strip() not in self._reviewer_by_label:
+                self.reviewer_var.set(self._reviewer_label(self._reviewers[0]))
+            elif not self.reviewer_var.get().strip() and self._reviewers:
+                preferred = self._signed_in_reviewer()
+                self.reviewer_var.set(
+                    self._reviewer_label(preferred if preferred is not None else self._reviewers[0])
+                )
         if not self.dest_var.get().strip():
             self.dest_var.set(default_output_root())
         self._sync_project_from_combo()
@@ -920,10 +1025,11 @@ class FirstRunWizard(tk.Toplevel):
             if label and label == (project.name or ""):
                 self._project_id = project.id
                 return
-        saved_name = (self._base.project_name or "").strip()
-        if label and label == saved_name and self._base.project_id is not None:
-            self._project_id = self._base.project_id
-            return
+        if not self._reset_saved_identity:
+            saved_name = (self._base.project_name or "").strip()
+            if label and label == saved_name and self._base.project_id is not None:
+                self._project_id = self._base.project_id
+                return
         self._project_id = None
 
     # Keep the numeric id when the typed text matches a fetched reviewer.
@@ -939,15 +1045,12 @@ class FirstRunWizard(tk.Toplevel):
                     break
         if reviewer is not None:
             self._reviewer_id = reviewer.id
-            if reviewer.login:
-                self._user_login = reviewer.login
-            if reviewer.name:
-                self._signed_in_name = reviewer.name
             return
-        saved_name = (self._base.reviewer_name or "").strip()
-        if label and label == saved_name and self._base.reviewer_id is not None:
-            self._reviewer_id = self._base.reviewer_id
-            return
+        if not self._reset_saved_identity:
+            saved_name = (self._base.reviewer_name or "").strip()
+            if label and label == saved_name and self._base.reviewer_id is not None:
+                self._reviewer_id = self._base.reviewer_id
+                return
         self._reviewer_id = None
 
     # Folder picker for the destination parent.

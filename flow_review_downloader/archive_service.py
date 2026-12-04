@@ -35,6 +35,7 @@ from urllib.parse import urlparse
 
 from .filters import is_allowed_payload_filename, zip_member_safe_name
 from .paths import available_disk_bytes
+from .settings import effective_max_archive_bytes
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,8 @@ class ZipMemberInfo:
 # Safety caps against oversized archives and decompression bombs (populated from settings.AppSettings).
 @dataclass
 class ArchiveLimits:
-    max_archive_bytes: int = 2 * 1024 * 1024 * 1024
+    # 0 means the compressed archive may be any size, including multi-GB ZIP64.
+    max_archive_bytes: int = 0
     max_members: int = 5000
     max_decompressed_bytes: int = 8 * 1024 * 1024 * 1024
     max_compression_ratio: float = 100.0
@@ -465,10 +467,9 @@ def extract_selected_members(
         raise ArchiveError(f"Archive missing: {archive}")
 
     archive_size = archive.stat().st_size
-    if archive_size > limits.max_archive_bytes:
-        raise ArchiveError(
-            f"Archive size {archive_size} exceeds limit {limits.max_archive_bytes}"
-        )
+    block = archive_download_block_reason(archive_size, limits.max_archive_bytes, archive.name)
+    if block:
+        raise ArchiveError(block)
 
     free = available_disk_bytes(destination_dir)
     if free is not None and free < min(archive_size, 64 * 1024 * 1024):
@@ -551,7 +552,29 @@ def _open_zip(archive: Path | BinaryIO | bytes) -> tuple[zipfile.ZipFile, bool]:
     return zipfile.ZipFile(archive, "r"), False
 
 
-# Stream an archive into the AppData staging folder while enforcing a hard byte limit.
+# Why a known archive must not be fetched, or "" when the size is allowed.
+# A missing size, 0, or the retired 2 GiB default does not block the download.
+def archive_download_block_reason(
+    size: Optional[int],
+    limit: Optional[int],
+    filename: str = "archive",
+) -> str:
+    cap = effective_max_archive_bytes(limit)
+    if cap <= 0 or size is None:
+        return ""
+    try:
+        known = int(size)
+    except (TypeError, ValueError):
+        return ""
+    if known <= cap:
+        return ""
+    return (
+        f"{filename} is {known} bytes, over the configured limit of {cap} bytes. "
+        "The download was not started."
+    )
+
+
+# Stream an archive into the AppData staging folder. A positive cap is checked first.
 def copy_archive_to_staging(
     source: Path | BinaryIO,
     staging_path: Path,
@@ -560,7 +583,10 @@ def copy_archive_to_staging(
     progress: Optional[Callable[[int, Optional[int]], None]] = None,
     expected_size: Optional[int] = None,
 ) -> Path:
-    """Stream an archive into staging with a hard byte cap."""
+    """Stream an archive into staging. 0 or a missing cap means no size limit."""
+    block = archive_download_block_reason(expected_size, max_bytes, staging_path.name)
+    if block:
+        raise ArchiveError(block)
     staging_path.parent.mkdir(parents=True, exist_ok=True)
     partial = staging_path.with_suffix(staging_path.suffix + ".partial")
     if partial.exists():
@@ -583,8 +609,12 @@ def copy_archive_to_staging(
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > max_bytes:
-                        raise ArchiveError("Archive exceeds configured size limit")
+                    cap = effective_max_archive_bytes(max_bytes)
+                    if cap > 0 and total > cap:
+                        raise ArchiveError(
+                            f"Archive exceeds the configured limit of {cap} bytes. "
+                            "The transfer was stopped."
+                        )
                     out.write(chunk)
                     if progress:
                         progress(total, expected_size)

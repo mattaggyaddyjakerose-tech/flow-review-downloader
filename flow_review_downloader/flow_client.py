@@ -673,7 +673,9 @@ class LiveFlowClient(FlowClient):
         assert self._reviewer is not None
         return self._reviewer
 
-    # Query active Flow HumanUsers (up to 200) for the Reviewer picker dialog.
+    # Query every active Flow HumanUser for the setup wizard and Reviewer picker.
+    # A typed search stays on one page. The full list is paged so a signed-in
+    # name past the first 200 people is still offered.
     def list_reviewers(self, query: str = "") -> list[ReviewerInfo]:
         sg = self._require()
         q = (query or "").strip()
@@ -691,16 +693,24 @@ class LiveFlowClient(FlowClient):
                     },
                 ],
             }
+            rows = sg.find(
+                "HumanUser",
+                filters,
+                ["id", "name", "login"],
+                order=[{"field_name": "name", "direction": "asc"}],
+                limit=200,
+            )
         else:
             filters = [["sg_status_list", "is", "act"]]
-        rows = sg.find(
-            "HumanUser",
-            filters,
-            ["id", "name", "login"],
-            order=[{"field_name": "name", "direction": "asc"}],
-            limit=200,
-        )
-        return [
+            rows = self._sg_find_all(
+                sg,
+                "HumanUser",
+                filters,
+                ["id", "name", "login"],
+                page_size=200,
+                max_pages=50,
+            )
+        people = [
             ReviewerInfo(
                 id=r["id"],
                 name=r.get("name") or str(r["id"]),
@@ -708,6 +718,8 @@ class LiveFlowClient(FlowClient):
             )
             for r in rows
         ]
+        people.sort(key=lambda person: (person.name or "").casefold())
+        return people
 
     # Cache and return schema_field_read(entity_type) metadata so repeated scans avoid redundant RPCs.
     def _entity_fields(self, sg: Any, entity_type: str) -> dict[str, Any]:

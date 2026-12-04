@@ -1050,6 +1050,8 @@ class _TransferRowWidget:
         is_archive: bool = False,
     ) -> None:
         self.is_archive = is_archive
+        # Parent ZIP filename for an extracted file. An archive row stores its own filename.
+        self.archive_name = ""
         self.fraction: float = 0.0
         self.status: TransferStatus = TransferStatus.PENDING
         self._indeterminate = False
@@ -1221,6 +1223,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.mgr: Optional[DownloadManager] = None
         self._summary: Optional[DownloadSummary] = None
         self._file_rows: list[_TransferRowWidget] = []
+        self._archive_rows: list[_TransferRowWidget] = []
         self._rows_by_key: dict[str, _TransferRowWidget] = {}
         self._rows_by_source_id: dict[str, _TransferRowWidget] = {}
         self._done_flag = False
@@ -1313,6 +1316,8 @@ class EmbeddedDownloadsPanel(ttk.Frame):
                 total_bytes=arch.size_bytes,
                 is_archive=True,
             )
+            row.archive_name = arch.filename
+            self._archive_rows.append(row)
             self._rows_by_key[arch.filename] = row
 
         for item in plan.items:
@@ -1336,6 +1341,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
                 total_bytes=src.size_bytes,
                 is_archive=False,
             )
+            row.archive_name = src.archive_filename or ""
             self._file_rows.append(row)
             self._rows_by_source_id[src.source_id] = row
             self._rows_by_key[item.destination_name] = row
@@ -1349,6 +1355,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         for row in list(self._rows_by_key.values()):
             row.destroy()
         self._file_rows = []
+        self._archive_rows = []
         self._rows_by_key = {}
         self._rows_by_source_id = {}
         for child in list(self._inner.winfo_children()):
@@ -1481,7 +1488,6 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         except tk.TclError:
             pass
         self.pb.configure(mode="determinate", maximum=100)
-        self.pb["value"] = 100
         self.current_var.set("Finished" if summary.failed_count == 0 else "Finished with errors")
         self.status_var.set(
             f"Saved {summary.success_count}/{summary.selected_count}; failed {summary.failed_count}"
@@ -1503,6 +1509,8 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             pass
         self.current_var.set("Download failed")
         self.status_var.set(str(exc))
+        self.total_progress_var.set("Download failed")
+        self.total_progress_lbl.configure(foreground="#b42318")
         self._cancel_btn.pack_forget()
         self._notify_open_state()
 
@@ -1512,37 +1520,63 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         if self._on_open_state is not None:
             self._on_open_state(enabled)
 
-    # Sum every file row. Archive rows are temporary and are not part of the total.
+    # Network bytes for the total bar: each ZIP once, plus direct files.
+    # Members of a counted archive are not added again.
     def _file_byte_totals(self) -> tuple[int, int, bool]:
         done = 0
         total = 0
         known = True
+        archive_names = {row.archive_name for row in self._archive_rows if row.archive_name}
+        counted: list[_TransferRowWidget] = list(self._archive_rows)
         for row in self._file_rows:
-            done += max(0, int(row.bytes_done or 0))
-            if row.bytes_total and row.bytes_total > 0:
-                total += int(row.bytes_total)
+            if row.archive_name and row.archive_name in archive_names:
+                continue
+            counted.append(row)
+        if not counted:
+            counted = list(self._file_rows)
+        for row in counted:
+            row_done = max(0, int(row.bytes_done or 0))
+            row_total = int(row.bytes_total or 0)
+            if row.status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT):
+                shown = row_done if row_done > 0 else row_total
+                done += shown
+                if shown > 0:
+                    total += shown if row_total <= 0 else max(row_total, shown)
+                else:
+                    known = False
+                continue
+            done += row_done
+            if row_total > 0:
+                total += row_total
             else:
                 known = False
         return done, total, known
 
-    # Paint the total bar with the same byte string the file rows use.
+    # True when every selected file and every archive transfer has finished successfully.
+    def _transfers_finished(self) -> bool:
+        if not self._file_rows:
+            return False
+        success = (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT)
+        if any(row.status not in success for row in self._file_rows):
+            return False
+        if any(row.status not in success for row in self._archive_rows):
+            return False
+        return True
+
+    # Paint the total bar from live transfer bytes, including each ZIP as it streams.
     def _refresh_total_readout(self) -> None:
         rows = list(self._file_rows)
-        if not rows:
+        if not rows and not self._archive_rows:
             self.total_progress_var.set("")
             self.total_progress_lbl.configure(foreground="#444444")
             return
         done, total, known = self._file_byte_totals()
-        all_success = all(
-            row.status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT) for row in rows
-        )
+        all_success = self._transfers_finished()
+        if self._done_flag and not all_success:
+            self._show_terminal_total(done, total, known)
+            return
         if all_success:
-            shown = 0
-            for row in rows:
-                if row.bytes_done > 0:
-                    shown += int(row.bytes_done)
-                elif row.bytes_total:
-                    shown += int(row.bytes_total)
+            shown = done if done > 0 else total
             label = "Complete" if shown <= 0 else f"Complete ({_fmt_size(shown)})"
             self.total_progress_var.set(label)
             self.total_progress_lbl.configure(foreground="#146c43")
@@ -1554,6 +1588,9 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             return
         if known and total > 0:
             frac = max(0.0, min(1.0, done / total))
+            # Stay under 100 until every file and archive has actually finished.
+            if frac >= 1.0 and not all_success:
+                frac = 0.99
             pct = int(round(frac * 100))
             self.total_progress_var.set(f"Downloading  {_fmt_size(done)} / {_fmt_size(total)} ({pct}%)")
             self.total_progress_lbl.configure(foreground="#1d4ed8")
@@ -1568,6 +1605,42 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         else:
             self.total_progress_var.set("Downloading")
         self.total_progress_lbl.configure(foreground="#1d4ed8")
+
+    # Finished, failed, or cancelled batches must not keep a blue "Downloading" total.
+    def _show_terminal_total(self, done: int, total: int, known: bool) -> None:
+        summary = self._summary
+        failed = summary.failed_count if summary is not None else 0
+        cancelled = 0
+        if summary is not None:
+            cancelled = sum(1 for outcome in summary.outcomes if outcome.status == TransferStatus.CANCELLED)
+        if failed:
+            title = "Finished with errors"
+            color = "#b42318"
+        elif cancelled:
+            title = "Cancelled"
+            color = "#8a6d3b"
+        elif summary is None:
+            title = "Download failed"
+            color = "#b42318"
+        else:
+            title = "Finished"
+            color = "#8a6d3b"
+        pct = 0
+        if known and total > 0:
+            frac = max(0.0, min(1.0, done / total))
+            pct = int(round(frac * 100))
+            text = f"{title}  {_fmt_size(done)} / {_fmt_size(total)}"
+        elif done > 0:
+            text = f"{title}  ({_fmt_size(done)})"
+        else:
+            text = title
+        self.total_progress_var.set(text)
+        self.total_progress_lbl.configure(foreground=color)
+        try:
+            self.pb.configure(mode="determinate", maximum=100)
+            self.pb["value"] = pct
+        except tk.TclError:
+            pass
 
     # Inset the total header and bar so they share the file bars' left and right edges.
     def _align_total_bar(self, _event=None) -> None:
@@ -3195,7 +3268,7 @@ class AppController:
         return True
 
     # Open the first-run wizard on top of this window. Finish returns to Preview.
-    def open_first_run_wizard(self) -> None:
+    def open_first_run_wizard(self, *, reset_saved_identity: bool = False) -> None:
         from .first_run import FirstRunWizard
 
         existing = getattr(self, "_first_run_wizard", None)
@@ -3211,6 +3284,7 @@ class AppController:
             self.settings,
             self.app_data_dir,
             on_finished=self._on_first_run_finished,
+            reset_saved_identity=reset_saved_identity,
         )
         self._first_run_wizard = wizard
         try:
@@ -3911,6 +3985,8 @@ def run_app(app_data_dir: Optional[Path] = None, *, force_first_run: bool = Fals
     # Tests build AppController directly. Only the real desktop entry opens the wizard,
     # and only when setup is unfinished or the user passed --first-run.
     if should_run_first_run(app.settings, forced=force_first_run):
-        root.after(50, app.open_first_run_wizard)
+        # Install always passes --first-run. Do not pre-select the previous
+        # project and user; Step 4 loads the live lists and prefers the signed-in name.
+        root.after(50, lambda: app.open_first_run_wizard(reset_saved_identity=True))
     root.after(300, lambda: (apply_window_icon(root), hide_titlebar_icon(root)))
     root.mainloop()

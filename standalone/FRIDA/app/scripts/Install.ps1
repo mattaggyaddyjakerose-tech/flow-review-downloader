@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v25).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v26).
 
 .DESCRIPTION
   Purpose:
@@ -755,7 +755,7 @@ function Report-InstallProgress {
 # Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 function Invoke-FridaInstall {
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v25)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v26)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -907,6 +907,9 @@ if ((-not (Test-Path $settingsPath)) -and (Test-Path $legacySettingsPath)) {
 
 # A missing settings.json is left for the first-run wizard. Do not invent a
 # finished Demo setup here, or an upgrade and a fresh install look the same.
+# setup.ini only records python_exe. Project and user live in settings.json,
+# which is kept on reinstall. --first-run ignores that saved project and user
+# and loads the live Flow lists instead.
 
 # Remember selected interpreter for support/debug
 Set-Content -LiteralPath (Join-Path $InstallRoot "python_used.txt") -Value $python -Encoding ASCII
@@ -981,7 +984,7 @@ $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallString = """" + $wscriptExe + """ " + $uninstallArgs
 New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "FRIDA" -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.15" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.16" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "FRIDA" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallRoot -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null

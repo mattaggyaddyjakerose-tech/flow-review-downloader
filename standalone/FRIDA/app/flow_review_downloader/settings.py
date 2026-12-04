@@ -89,7 +89,8 @@ class AppSettings:
     include_overdue: bool = True
     demo_mode: bool = True
     skip_unresolved_zips: bool = False
-    max_archive_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB
+    # 0 means no archive or file size cap. The old built-in 2 GiB default is not a limit.
+    max_archive_bytes: int = 0
     max_archive_members: int = 5000
     max_decompressed_bytes: int = 8 * 1024 * 1024 * 1024
     max_compression_ratio: float = 100.0
@@ -158,7 +159,26 @@ class AppSettings:
             settings.first_run_complete = bool(filtered["first_run_complete"])
         else:
             settings.first_run_complete = False
+        # v24 and earlier saved the built-in 2 GiB cap into every settings file.
+        settings.max_archive_bytes = effective_max_archive_bytes(settings.max_archive_bytes)
         return settings
+
+
+# The cap FRIDA used to write into settings.json without the user choosing it.
+LEGACY_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+# 0, a negative value, and the old 2 GiB default mean "do not limit file size".
+def effective_max_archive_bytes(limit: Optional[int]) -> int:
+    if limit is None:
+        return 0
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0 or value == LEGACY_MAX_ARCHIVE_BYTES:
+        return 0
+    return value
 
 
 # Checkbox extensions shown on the Exclusions tab. Only .mb and .spp start checked.
