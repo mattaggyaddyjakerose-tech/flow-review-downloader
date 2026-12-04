@@ -19,12 +19,16 @@ Purpose:
     Refresh re-queries Flow. A review date still following "today" rolls
     forward after midnight, and the Flow client drops its cached session
     before the scan so a long-lived window matches a restart.
-    The header holds the view buttons on the right. The LIVE/DEMO badge is
-    centered on the bottom status row, beside the preview summary. Preview's
-    right side is Settings. Settings' right side is Preview and Save & Preview.
+    The header holds a bold FRIDA title on the left and the view buttons on
+    the right. The LIVE/DEMO badge is centered on the bottom status row,
+    beside the preview summary. Preview's right side is Settings, FETCH!,
+    and Open review folder in one shared-width stack, flush with the table.
+    Settings' right side is Preview and Save & Preview.
     The window title has no version number.
-    Preview stacks Project, Reviewer, Today, and search beside a square
-    avatar, with a large FETCH! button on the right. Settings has no banner.
+    Preview stacks Project, Reviewer, Today, and a Search box beside a square
+    avatar. Column headers carry a left-side sort indicator. The Downloads
+    pane title is bold DOWNLOADS, and its total bar lines up with the file bars.
+    Settings has no banner.
 
 Connections:
     - Launched by `main.py` via `run_app()`.
@@ -117,6 +121,17 @@ SPI_GETWORKAREA = 0x0030
 
 # Title-bar text. The version stays in Diagnostics, not in this string.
 WINDOW_TITLE = "FRIDA - Flow Review Item Download Assistant"
+
+# In-window header. FRIDA is bold; the rest stays regular weight on the same line.
+WINDOW_TITLE_MARK = "FRIDA"
+WINDOW_TITLE_REST = " - Flow Review Item Download Assistant"
+
+# Empty Preview search box. This word is a hint only and is never a filter query.
+SEARCH_PLACEHOLDER = "Search"
+SEARCH_PLACEHOLDER_FG = "#888888"
+
+# Downloads LabelFrame title. Bold and all caps.
+DOWNLOADS_HEADING = "DOWNLOADS"
 
 # Square Preview avatar. Custom files are copied into AppData under this name.
 AVATAR_SIZE = 112
@@ -443,6 +458,70 @@ def is_auto_preview_ready(settings: AppSettings, *, session_present: bool = Fals
     if method == "script":
         return bool((settings.script_name or "").strip())
     return bool(session_present)
+
+
+# Copy a Treeview heading layout and pin Treeheading.image to the left.
+# Windows vista puts the heading image on the right unless this side is set.
+def _heading_layout_image_left(layout: list) -> list:
+    def walk(items: list) -> list:
+        rewritten = []
+        for item in items:
+            name, opts = item[0], dict(item[1])
+            children = opts.get("children")
+            if children:
+                opts["children"] = walk(children)
+            if "image" in str(name).lower():
+                opts["side"] = "left"
+            rewritten.append((name, opts))
+        return rewritten
+
+    return walk(layout)
+
+
+# Install a Treeview style whose heading image sits on the far left.
+# The cell and border elements stay so column rules and resize handles remain.
+def install_left_sort_heading(style: ttk.Style) -> str:
+    style_name = "Frida.Treeview"
+    base = style.layout("Treeview.Heading")
+    style.layout(style_name, style.layout("Treeview"))
+    style.layout(f"{style_name}.Heading", _heading_layout_image_left(base))
+    return style_name
+
+
+# Crisp up / down / both triangles for the Preview column headers.
+def make_sort_icons() -> dict[str, tk.PhotoImage]:
+    from PIL import Image, ImageDraw, ImageTk
+
+    def icon(kind: str) -> tk.PhotoImage:
+        img = Image.new("RGBA", (11, 13), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        ink = (35, 35, 35, 255)
+        mute = (110, 110, 110, 255)
+        if kind == "asc":
+            draw.polygon([(5, 1), (10, 11), (0, 11)], fill=ink)
+        elif kind == "desc":
+            draw.polygon([(0, 1), (10, 1), (5, 11)], fill=ink)
+        else:
+            draw.polygon([(5, 0), (9, 5), (1, 5)], fill=mute)
+            draw.polygon([(1, 7), (9, 7), (5, 12)], fill=mute)
+        return ImageTk.PhotoImage(img)
+
+    return {"none": icon("none"), "asc": icon("asc"), "desc": icon("desc")}
+
+
+# Read a pack/grid padx value as (left, right) pixels.
+def _pad_pair(value) -> tuple[int, int]:
+    if value is None or value == "":
+        return (0, 0)
+    if isinstance(value, (tuple, list)):
+        parts = [int(float(part)) for part in value]
+    else:
+        parts = [int(float(part)) for part in str(value).split()]
+    if not parts:
+        return (0, 0)
+    if len(parts) == 1:
+        return (parts[0], parts[0])
+    return (parts[0], parts[1])
 
 
 # Format a byte count as a compact human-readable label (B / KB / MB / GB), or an em dash when unknown.
@@ -1029,6 +1108,8 @@ class _TransferRowWidget:
             self._known_total: Optional[int] = total_bytes
         else:
             self._known_total = None
+        self.bytes_done = 0
+        self.bytes_total = self._known_total
 
     # Stop animated indeterminate mode before switching the row's Progressbar back to a percentage.
     def _stop_indeterminate(self) -> None:
@@ -1048,12 +1129,18 @@ class _TransferRowWidget:
         eff_total = total if (total is not None and total > 0) else self._known_total
         if eff_total and eff_total > 0:
             self._known_total = eff_total
+            self.bytes_total = eff_total
+        self.bytes_done = max(0, int(done or 0))
 
         if status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT):
             self._stop_indeterminate()
             self.fraction = 1.0
             self.pb["value"] = 100
-            size_txt = _fmt_size(done if done > 0 else self._known_total)
+            shown = self.bytes_done if self.bytes_done > 0 else (self._known_total or 0)
+            self.bytes_done = shown
+            if self.bytes_total is None and shown > 0:
+                self.bytes_total = shown
+            size_txt = _fmt_size(shown if shown > 0 else None)
             if status == TransferStatus.ALREADY_PRESENT:
                 label = "Already present" if size_txt == "\u2014" else f"Already present ({size_txt})"
             else:
@@ -1125,9 +1212,12 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         master: tk.Misc,
         *,
         on_file_event: Optional[Callable[[str, TransferStatus], None]] = None,
+        on_open_state: Optional[Callable[[bool], None]] = None,
     ) -> None:
         super().__init__(master, padding=(8, 6, 8, 6))
         self._on_file_event = on_file_event
+        self._on_open_state = on_open_state
+        self._aligning_totals = False
         self.mgr: Optional[DownloadManager] = None
         self._summary: Optional[DownloadSummary] = None
         self._file_rows: list[_TransferRowWidget] = []
@@ -1136,13 +1226,26 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self._done_flag = False
         self._running = False
 
-        header = ttk.Frame(self)
-        header.pack(fill=tk.X)
+        # Totals row and bar. Pad them at runtime so both edges match the file bars.
+        self._totals = ttk.Frame(self)
+        self._totals.pack(fill=tk.X)
+        top = ttk.Frame(self._totals)
+        top.pack(fill=tk.X)
+        top.columnconfigure(0, weight=1)
         self.current_var = tk.StringVar(value="Downloads")
+        ttk.Label(top, textvariable=self.current_var, font=("", 10, "bold")).grid(row=0, column=0, sticky="w")
+        self.total_progress_var = tk.StringVar(value="")
+        self.total_progress_lbl = ttk.Label(
+            top,
+            textvariable=self.total_progress_var,
+            font=("", 8),
+            foreground="#444444",
+            anchor=tk.E,
+        )
+        self.total_progress_lbl.grid(row=0, column=1, sticky="e")
         self.status_var = tk.StringVar(value="Ready. Check the files you want, then press FETCH.")
-        ttk.Label(header, textvariable=self.current_var, font=("", 10, "bold")).pack(anchor=tk.W)
-        ttk.Label(header, textvariable=self.status_var, foreground="#444444").pack(anchor=tk.W, pady=(2, 6))
-        self.pb = ttk.Progressbar(header, mode="determinate", maximum=100)
+        ttk.Label(self._totals, textvariable=self.status_var, foreground="#444444").pack(anchor=tk.W, pady=(2, 6))
+        self.pb = ttk.Progressbar(self._totals, mode="determinate", maximum=100)
         self.pb.pack(fill=tk.X)
 
         border = ttk.Frame(self, relief=tk.SUNKEN, borderwidth=1)
@@ -1152,6 +1255,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self._canvas.configure(yscrollcommand=self._scrollbar.set)
         self._scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._scrollbar.bind("<Configure>", self._align_total_bar, add="+")
         self._inner = ttk.Frame(self._canvas)
         self._canvas_window = self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
         self._inner.bind("<Configure>", self._on_inner_configure)
@@ -1163,7 +1267,6 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self._btn_frame = ttk.Frame(self)
         self._btn_frame.pack(fill=tk.X)
         self._cancel_btn = ttk.Button(self._btn_frame, text="Cancel", command=self._on_cancel)
-        self._open_btn = ttk.Button(self._btn_frame, text="Open review folder", command=self._open)
         self.show_ready()
 
     # Quiet state shown before the first FETCH and between passes once the pane is cleared.
@@ -1181,8 +1284,10 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             pass
         self.pb.configure(mode="determinate", maximum=100)
         self.pb["value"] = 0
+        self.total_progress_var.set("")
+        self.total_progress_lbl.configure(foreground="#444444")
         self._cancel_btn.pack_forget()
-        self._open_btn.pack_forget()
+        self._notify_open_state()
 
     # Replace the quiet state with one row per planned file (and parent archive) for a new FETCH pass.
     def begin(self, mgr: DownloadManager, plan: DownloadPlan) -> None:
@@ -1196,7 +1301,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.status_var.set(f"0 / {total_files} complete" if total_files else "Starting...")
         self.pb.configure(mode="determinate", maximum=100)
         self.pb["value"] = 0
-        self._open_btn.pack_forget()
+        self._notify_open_state()
         self._cancel_btn.configure(state=tk.NORMAL)
         self._cancel_btn.pack(side=tk.RIGHT)
 
@@ -1236,6 +1341,8 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             self._rows_by_key[item.destination_name] = row
             if src.filename not in self._rows_by_key:
                 self._rows_by_key[src.filename] = row
+        self._refresh_total_readout()
+        self._align_total_bar()
 
     # Destroy row widgets left by the previous FETCH pass.
     def _clear_rows(self) -> None:
@@ -1266,6 +1373,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
                 row.error_lbl.configure(wraplength=wrap)
         except tk.TclError:
             pass
+        self._align_total_bar()
 
     # Scroll the file list for Windows / macOS mouse wheels.
     def _on_mousewheel(self, event) -> None:
@@ -1316,9 +1424,8 @@ class EmbeddedDownloadsPanel(ttk.Frame):
                 TransferStatus.CANCELLED,
             )
         )
-        frac = sum(r.fraction for r in self._file_rows) / total
-        self.pb["value"] = min(100, int(round(frac * 100)))
         self.status_var.set(f"{done_count} / {total} complete")
+        self._refresh_total_readout()
 
     # Thread-safe progress callback. Marshals onto the Tk loop, then tells Preview a file landed.
     def on_progress(
@@ -1380,7 +1487,9 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             f"Saved {summary.success_count}/{summary.selected_count}; failed {summary.failed_count}"
         )
         self._cancel_btn.pack_forget()
-        self._open_btn.pack(side=tk.LEFT)
+        self._refresh_total_readout()
+        self._notify_open_state()
+        self._align_total_bar()
 
     # Surface an unexpected worker crash inside the pane (the main window stays open).
     def failed(self, exc: Exception) -> None:
@@ -1395,6 +1504,101 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.current_var.set("Download failed")
         self.status_var.set(str(exc))
         self._cancel_btn.pack_forget()
+        self._notify_open_state()
+
+    # Tell the Preview button whether a finished review folder can be opened.
+    def _notify_open_state(self) -> None:
+        enabled = self._summary is not None and bool(self._summary.destination_dir)
+        if self._on_open_state is not None:
+            self._on_open_state(enabled)
+
+    # Sum every file row. Archive rows are temporary and are not part of the total.
+    def _file_byte_totals(self) -> tuple[int, int, bool]:
+        done = 0
+        total = 0
+        known = True
+        for row in self._file_rows:
+            done += max(0, int(row.bytes_done or 0))
+            if row.bytes_total and row.bytes_total > 0:
+                total += int(row.bytes_total)
+            else:
+                known = False
+        return done, total, known
+
+    # Paint the total bar with the same byte string the file rows use.
+    def _refresh_total_readout(self) -> None:
+        rows = list(self._file_rows)
+        if not rows:
+            self.total_progress_var.set("")
+            self.total_progress_lbl.configure(foreground="#444444")
+            return
+        done, total, known = self._file_byte_totals()
+        all_success = all(
+            row.status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT) for row in rows
+        )
+        if all_success:
+            shown = 0
+            for row in rows:
+                if row.bytes_done > 0:
+                    shown += int(row.bytes_done)
+                elif row.bytes_total:
+                    shown += int(row.bytes_total)
+            label = "Complete" if shown <= 0 else f"Complete ({_fmt_size(shown)})"
+            self.total_progress_var.set(label)
+            self.total_progress_lbl.configure(foreground="#146c43")
+            try:
+                self.pb.configure(mode="determinate", maximum=100)
+                self.pb["value"] = 100
+            except tk.TclError:
+                pass
+            return
+        if known and total > 0:
+            frac = max(0.0, min(1.0, done / total))
+            pct = int(round(frac * 100))
+            self.total_progress_var.set(f"Downloading  {_fmt_size(done)} / {_fmt_size(total)} ({pct}%)")
+            self.total_progress_lbl.configure(foreground="#1d4ed8")
+            try:
+                self.pb.configure(mode="determinate", maximum=100)
+                self.pb["value"] = pct
+            except tk.TclError:
+                pass
+            return
+        if done > 0:
+            self.total_progress_var.set(f"Downloading  ({_fmt_size(done)})")
+        else:
+            self.total_progress_var.set("Downloading")
+        self.total_progress_lbl.configure(foreground="#1d4ed8")
+
+    # Inset the total header and bar so they share the file bars' left and right edges.
+    def _align_total_bar(self, _event=None) -> None:
+        if self._aligning_totals or not self.winfo_exists():
+            return
+        sample = None
+        for row in self._file_rows:
+            try:
+                if row.pb.winfo_ismapped() and row.pb.winfo_width() > 1:
+                    sample = row.pb
+                    break
+            except tk.TclError:
+                return
+        if sample is None:
+            return
+        self._aligning_totals = True
+        try:
+            self.update_idletasks()
+            target_left = sample.winfo_rootx()
+            target_right = target_left + sample.winfo_width()
+            current_left = self._totals.winfo_rootx()
+            current_right = current_left + self._totals.winfo_width()
+            left_pad, right_pad = _pad_pair(self._totals.pack_info().get("padx", 0))
+            new_left = max(0, left_pad + (target_left - current_left))
+            new_right = max(0, right_pad + (current_right - target_right))
+            if (new_left, new_right) != (left_pad, right_pad):
+                self._totals.pack_configure(padx=(new_left, new_right))
+        except tk.TclError:
+            pass
+        finally:
+            self._aligning_totals = False
 
     # Open the dated Fetch_<DDMonYYYY> folder in the system file manager.
     def _open(self) -> None:
@@ -2194,19 +2398,32 @@ class AppController:
         self.summary_var = tk.StringVar(value="")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._rebuild_tree())
+        self._search_placeholder = True
+        self._open_folder_ready = False
+        self._align_job = None
+        self._aligning = False
+        self._inspect_buttons: list[ttk.Button] = []
 
-        # The left and center columns stay empty so the nav buttons remain on the
-        # right. The LIVE/DEMO line lives on the bottom status row.
+        # Bold FRIDA title on the left. Nav buttons stay on the right.
+        # The LIVE/DEMO line lives on the bottom status row.
         self.header = ttk.Frame(self.root)
         self.header.pack(fill=tk.X, padx=8, pady=(8, 2))
-        self.header.columnconfigure(0, weight=1, uniform="header-side")
+        self.header.columnconfigure(0, weight=1)
         self.header.columnconfigure(1, weight=0)
-        self.header.columnconfigure(2, weight=1, uniform="header-side")
-        ttk.Frame(self.header).grid(row=0, column=0, sticky="w")
-        ttk.Frame(self.header).grid(row=0, column=1)
+        self.title_row = ttk.Frame(self.header)
+        self.title_row.grid(row=0, column=0, sticky="w")
+        self.title_frida = ttk.Label(self.title_row, text=WINDOW_TITLE_MARK, font=("", 13, "bold"))
+        self.title_frida.pack(side=tk.LEFT, anchor="s")
+        self.title_subtitle = ttk.Label(self.title_row, text=WINDOW_TITLE_REST, font=("", 13))
+        self.title_subtitle.pack(side=tk.LEFT, anchor="s")
         self.header_nav = ttk.Frame(self.header)
-        self.header_nav.grid(row=0, column=2, sticky="e")
-        self.nav_settings = ttk.Button(self.header_nav, text="Settings", command=lambda: self._show_view("settings"))
+        self.header_nav.grid(row=0, column=1, sticky="e")
+        self.settings_slot = ttk.Frame(self.header_nav)
+        self.settings_slot.columnconfigure(0, weight=1)
+        self.nav_settings = ttk.Button(
+            self.settings_slot, text="Settings", command=lambda: self._show_view("settings")
+        )
+        self.nav_settings.grid(row=0, column=0, sticky="ew")
         self.nav_preview = ttk.Button(self.header_nav, text="Preview", command=lambda: self._show_view("preview"))
         self.nav_save = ttk.Button(self.header_nav, text="Save & Preview", command=self._on_save_settings)
         self._sign_in_wanted = False
@@ -2242,11 +2459,15 @@ class AppController:
     # Preview view: avatar, stacked controls, FETCH!, sortable table, and Downloads.
     def _build_preview_view(self) -> None:
         banner = ttk.Frame(self.preview_view)
+        self.preview_banner = banner
         banner.pack(fill=tk.X, padx=8, pady=4)
         self.avatar_label = ttk.Label(banner)
         self.avatar_label.pack(side=tk.LEFT, anchor=tk.N, padx=(0, 10))
+        self.action_stack = ttk.Frame(banner)
+        self.action_stack.pack(side=tk.RIGHT, anchor=tk.N, padx=(12, 0))
+        self.action_stack.columnconfigure(0, weight=1)
         self.fetch_btn = tk.Button(
-            banner,
+            self.action_stack,
             text="FETCH!",
             command=self._download,
             font=("Segoe UI", 16, "bold"),
@@ -2262,7 +2483,14 @@ class AppController:
             cursor="hand2",
             state=tk.DISABLED,
         )
-        self.fetch_btn.pack(side=tk.RIGHT, anchor=tk.N, padx=(12, 0))
+        self.fetch_btn.grid(row=0, column=0, sticky="ew")
+        self.open_folder_btn = ttk.Button(
+            self.action_stack,
+            text="Open review folder",
+            command=self._open_review_folder,
+            state=tk.DISABLED,
+        )
+        self.open_folder_btn.grid(row=1, column=0, sticky="ew", pady=(6, 0))
 
         # Four rows. Column 0 is one width so Project, Reviewer, and Today line up.
         stack = ttk.Frame(banner)
@@ -2287,31 +2515,48 @@ class AppController:
 
         self.preview_tools = ttk.Frame(stack)
         self.preview_tools.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        ttk.Entry(self.preview_tools, textvariable=self.search_var, width=28).pack(side=tk.LEFT)
+        search_style = ttk.Style(self.root)
+        self._search_fg = search_style.lookup("TEntry", "foreground") or "#000000"
+        search_style.configure("SearchPlaceholder.TEntry", foreground=SEARCH_PLACEHOLDER_FG)
+        search_style.configure("SearchActive.TEntry", foreground=self._search_fg)
+        self.search_entry = ttk.Entry(self.preview_tools, width=28, style="SearchPlaceholder.TEntry")
+        self.search_entry.pack(side=tk.LEFT)
+        self.search_entry.insert(0, SEARCH_PLACEHOLDER)
+        self.search_entry.bind("<FocusIn>", self._on_search_focus_in)
+        self.search_entry.bind("<Key>", self._on_search_key)
+        self.search_entry.bind("<FocusOut>", self._on_search_focus_out)
         self.select_all_btn = ttk.Button(self.preview_tools, text="Select all", command=lambda: self._set_all(True))
         self.select_all_btn.pack(side=tk.LEFT, padx=4)
         self.deselect_btn = ttk.Button(self.preview_tools, text="Deselect all", command=lambda: self._set_all(False))
         self.deselect_btn.pack(side=tk.LEFT)
         self.refresh_btn = ttk.Button(self.preview_tools, text="Refresh", command=lambda: self._start_scan("refresh"))
         self.refresh_btn.pack(side=tk.LEFT, padx=4)
-        ttk.Label(self.preview_tools, text="Click a column header to sort", foreground="#666").pack(side=tk.LEFT, padx=(8, 0))
         self.refresh_avatar()
 
         self.panes = ttk.PanedWindow(self.preview_view, orient=tk.VERTICAL)
         self.panes.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         upper = ttk.Frame(self.panes)
-        lower = ttk.LabelFrame(self.panes, text="Downloads")
+        heading_font = ttk.Style(self.root)
+        heading_font.configure("Downloads.TLabelframe.Label", font=("TkDefaultFont", 10, "bold"))
+        self.downloads_frame = ttk.LabelFrame(
+            self.panes, text=DOWNLOADS_HEADING, style="Downloads.TLabelframe"
+        )
         self.panes.add(upper, weight=3)
-        self.panes.add(lower, weight=2)
+        self.panes.add(self.downloads_frame, weight=2)
 
         cols = ("asset", "age", "category", "taskver", "filename", "source", "size", "retrieve")
-        tree_wrap = ttk.Frame(upper)
-        tree_wrap.pack(fill=tk.BOTH, expand=True)
-        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
-        tree_scroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=tree_scroll.set)
-        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree_wrap = ttk.Frame(upper)
+        self.tree_wrap.pack(fill=tk.BOTH, expand=True)
+        self._sort_icons = make_sort_icons()
+        self._tree_style = install_left_sort_heading(ttk.Style(self.root))
+        self.tree = ttk.Treeview(
+            self.tree_wrap, columns=cols, show="headings", selectmode="browse", style=self._tree_style
+        )
+        self.tree_scroll = ttk.Scrollbar(self.tree_wrap, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=self.tree_scroll.set)
+        self.tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.tree_wrap.bind("<Configure>", self._schedule_preview_align, add="+")
         self._headings = {
             "asset": "Asset",
             "age": "Age",
@@ -2334,8 +2579,8 @@ class AppController:
         }
         anchors = {"age": tk.CENTER, "size": tk.E, "retrieve": tk.CENTER}
         for col in cols:
-            self.tree.heading(col, text=self._headings[col], command=lambda c=col: self._sort(c))
             self.tree.column(col, width=widths[col], anchor=anchors.get(col, tk.W))
+        self._update_sort_headings()
         self.tree.bind("<Button-1>", self._on_click)
         self.tree.bind("<space>", self._toggle_focused)
         ttk.Label(upper, textvariable=self.summary_var).pack(anchor=tk.W, pady=2)
@@ -2343,8 +2588,13 @@ class AppController:
         self._extras_frame = ttk.Frame(upper)
         self._extras_frame.pack(fill=tk.X)
 
-        self.downloads = EmbeddedDownloadsPanel(lower, on_file_event=self._on_file_landed)
+        self.downloads = EmbeddedDownloadsPanel(
+            self.downloads_frame,
+            on_file_event=self._on_file_landed,
+            on_open_state=self._set_open_folder_ready,
+        )
         self.downloads.pack(fill=tk.BOTH, expand=True)
+        self._sync_action_widths()
 
     # Checkboxes for the Flow asset categories Preview is allowed to list.
     def _build_category_picker(self, parent: ttk.Frame) -> None:
@@ -2508,6 +2758,9 @@ class AppController:
             self.settings_form.load(self.settings)
             self._render_exclusions()
             self._render_diagnostics()
+            self.header_nav.grid_configure(padx=0)
+        else:
+            self._schedule_preview_align()
         if self.thinking.winfo_ismapped():
             self.thinking.lift()
 
@@ -2516,7 +2769,7 @@ class AppController:
     def _sync_header_nav(self) -> None:
         """Preview shows Settings. Settings shows Preview and Save & Preview."""
         in_settings = self.current_view == "settings"
-        self.nav_settings.pack_forget()
+        self.settings_slot.pack_forget()
         self.nav_preview.pack_forget()
         self.nav_save.pack_forget()
         self.sign_in_btn.pack_forget()
@@ -2524,7 +2777,8 @@ class AppController:
             self.nav_save.pack(side=tk.RIGHT)
             self.nav_preview.pack(side=tk.RIGHT, padx=(0, 4))
         else:
-            self.nav_settings.pack(side=tk.RIGHT)
+            self.settings_slot.pack(side=tk.RIGHT)
+            self._sync_action_widths()
         if self._sign_in_wanted:
             self.sign_in_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
@@ -3203,10 +3457,136 @@ class AppController:
         if changed:
             self._rebuild_tree()
 
+    # The search box query. Placeholder mode is an empty query, even while "Search" is drawn.
+    def _search_query(self) -> str:
+        if self._search_placeholder:
+            return ""
+        return self.search_var.get().strip()
+
+    # Drop the gray Search hint and attach the real query variable.
+    def _on_search_focus_in(self, _event=None) -> None:
+        if not self._search_placeholder:
+            return
+        self._search_placeholder = False
+        self.search_entry.configure(textvariable="")
+        self.search_entry.delete(0, tk.END)
+        if self.search_var.get():
+            self.search_var.set("")
+        self.search_entry.configure(textvariable=self.search_var, style="SearchActive.TEntry")
+
+    # Typing also leaves placeholder mode, in case the key arrives before FocusIn.
+    def _on_search_key(self, _event=None) -> None:
+        if self._search_placeholder:
+            self._on_search_focus_in()
+
+    # Restore the gray Search hint when the box is empty.
+    def _on_search_focus_out(self, _event=None) -> None:
+        if self._search_placeholder:
+            return
+        if self.search_var.get().strip():
+            return
+        self._search_placeholder = True
+        self.search_entry.configure(textvariable="")
+        self.search_entry.delete(0, tk.END)
+        self.search_entry.insert(0, SEARCH_PLACEHOLDER)
+        self.search_entry.configure(style="SearchPlaceholder.TEntry")
+        if self.search_var.get():
+            self.search_var.set("")
+
+    # Enable Open review folder only after a download has a destination and the UI is idle.
+    def _set_open_folder_ready(self, enabled: bool) -> None:
+        self._open_folder_ready = bool(enabled)
+        self._sync_open_folder_btn()
+
+    def _sync_open_folder_btn(self) -> None:
+        if not hasattr(self, "open_folder_btn"):
+            return
+        busy = self._scanning or self._busy_download
+        state = tk.NORMAL if self._open_folder_ready and not busy else tk.DISABLED
+        try:
+            self.open_folder_btn.configure(state=state)
+        except tk.TclError:
+            pass
+
+    def _open_review_folder(self) -> None:
+        self.downloads._open()
+
+    # Give Settings, FETCH!, and Open review folder one shared pixel width.
+    def _sync_action_widths(self) -> None:
+        if not hasattr(self, "action_stack"):
+            return
+        width = max(
+            self.fetch_btn.winfo_reqwidth(),
+            self.open_folder_btn.winfo_reqwidth(),
+            self.nav_settings.winfo_reqwidth(),
+            1,
+        )
+        self.action_stack.columnconfigure(0, minsize=width)
+        self.action_stack.update_idletasks()
+        actual = max(width, self.action_stack.winfo_reqwidth())
+        height = max(self.nav_settings.winfo_reqheight(), 1)
+        self.settings_slot.configure(width=actual, height=height)
+        self.settings_slot.grid_propagate(False)
+
+    def _schedule_preview_align(self, _event=None) -> None:
+        if self._align_job is not None or self._aligning:
+            return
+        try:
+            self._align_job = self.root.after_idle(self._align_preview_right_edges)
+        except tk.TclError:
+            self._align_job = None
+
+    # Line the right-hand buttons and Inspect ZIP up with the Treeview's right border.
+    def _align_preview_right_edges(self) -> None:
+        self._align_job = None
+        if self._aligning or self.current_view != "preview":
+            return
+        try:
+            if not self.tree.winfo_ismapped() or self.tree.winfo_width() <= 1:
+                return
+        except tk.TclError:
+            return
+        self._aligning = True
+        try:
+            self._sync_action_widths()
+            self.root.update_idletasks()
+            target = self.tree.winfo_rootx() + self.tree.winfo_width()
+            parent_right = self.preview_banner.winfo_rootx() + self.preview_banner.winfo_width()
+            right = max(0, parent_right - target)
+            current = _pad_pair(self.action_stack.pack_info().get("padx", 0))
+            if current != (12, right):
+                self.action_stack.pack_configure(padx=(12, right))
+            header_right = self.header.winfo_rootx() + self.header.winfo_width()
+            header_pad = max(0, header_right - target)
+            nav_pad = _pad_pair(self.header_nav.grid_info().get("padx", 0))
+            if nav_pad != (0, header_pad):
+                self.header_nav.grid_configure(padx=(0, header_pad))
+            self._align_inspect_buttons(target)
+        except tk.TclError:
+            pass
+        finally:
+            self._aligning = False
+
+    def _align_inspect_buttons(self, target_right: int) -> None:
+        for btn in self._inspect_buttons:
+            try:
+                if not btn.winfo_exists():
+                    continue
+                parent = btn.master
+                parent.update_idletasks()
+                row_right = parent.winfo_rootx() + parent.winfo_width()
+                pad = max(0, row_right - target_right)
+                current = _pad_pair(btn.pack_info().get("padx", 0))
+                if current != (0, pad):
+                    btn.pack_configure(padx=(0, pad))
+            except tk.TclError:
+                continue
+
     # Rebuild the unresolved-ZIP strip under the table.
     def _rebuild_extras(self) -> None:
         for child in self._extras_frame.winfo_children():
             child.destroy()
+        self._inspect_buttons = []
         if not self.preview or not self.preview.unresolved_archives:
             return
         box = ttk.LabelFrame(self._extras_frame, text="Unresolved ZIP archives (click Inspect ZIP...)")
@@ -3218,11 +3598,14 @@ class AppController:
                 row,
                 text=f"{src.asset.code} | {src.version.code} | {src.filename} | {_fmt_size(src.size_bytes)}",
             ).pack(side=tk.LEFT)
-            ttk.Button(row, text="Inspect ZIP...", command=lambda s=src: self._inspect_zip(s)).pack(side=tk.RIGHT)
+            button = ttk.Button(row, text="Inspect ZIP...", command=lambda s=src: self._inspect_zip(s))
+            button.pack(side=tk.RIGHT)
+            self._inspect_buttons.append(button)
+        self._schedule_preview_align()
 
-    # Rows currently visible after the search box filter.
+    # Rows currently visible after the search box filter. Placeholder text is not a query.
     def _visible(self) -> list[SourceFile]:
-        query = self.search_var.get().strip().casefold()
+        query = self._search_query().casefold()
         rows = self._rows
         if not query:
             return list(rows)
@@ -3300,13 +3683,14 @@ class AppController:
                 activeforeground=FETCH_READY_FG,
                 disabledforeground=FETCH_IDLE_FG,
             )
-            return
-        self.fetch_btn.configure(
-            bg=FETCH_IDLE_BG,
-            fg=FETCH_IDLE_FG,
-            disabledforeground=FETCH_IDLE_FG,
-            state=tk.DISABLED,
-        )
+        else:
+            self.fetch_btn.configure(
+                bg=FETCH_IDLE_BG,
+                fg=FETCH_IDLE_FG,
+                disabledforeground=FETCH_IDLE_FG,
+                state=tk.DISABLED,
+            )
+        self._sync_open_folder_btn()
 
     # Reload the Preview avatar from the custom file or the bundled dog.
     def refresh_avatar(self) -> None:
@@ -3350,12 +3734,20 @@ class AppController:
             self.selected[src.source_id] = value
         self._rebuild_tree()
 
-    # Paint the sort arrow on the active column heading.
+    # Paint a left-side sort icon on every column. The active column shows up or down.
     def _update_sort_headings(self) -> None:
-        arrow = "^" if self._sort_asc else "v"
         for col, label in self._headings.items():
-            text = f"{label} {arrow}" if col == self._sort_col else label
-            self.tree.heading(col, text=text, command=lambda c=col: self._sort(c))
+            if col == self._sort_col:
+                image = self._sort_icons["asc" if self._sort_asc else "desc"]
+            else:
+                image = self._sort_icons["none"]
+            self.tree.heading(
+                col,
+                text=label,
+                image=image,
+                anchor="w",
+                command=lambda c=col: self._sort(c),
+            )
 
     # Sort the in-memory rows and refresh the heading arrows.
     def _apply_sort(self) -> None:

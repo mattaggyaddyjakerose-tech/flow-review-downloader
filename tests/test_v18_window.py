@@ -543,8 +543,8 @@ def test_destination_button_sits_left_of_the_fetch_path(tmp_path: Path):
         root.destroy()
 
 
-# The title bar names FRIDA without a version. The in-window header does not repeat that title.
-def test_titlebar_omits_version_and_header_has_no_duplicate_title(tmp_path: Path):
+# The OS title bar names FRIDA without a version. The in-window header repeats it in bold.
+def test_titlebar_omits_version_and_bold_frida_header(tmp_path: Path):
     from flow_review_downloader.ui import WINDOW_TITLE, AppController, hide_titlebar_icon
 
     root = tk.Tk()
@@ -559,11 +559,19 @@ def test_titlebar_omits_version_and_header_has_no_duplicate_title(tmp_path: Path
         assert root.title() == "FRIDA - Flow Review Item Download Assistant"
         assert __version__ not in root.title()
         hide_titlebar_icon(root)
-        header_labels = _button_texts(app.header)
-        assert "FRIDA" not in header_labels
-        for child in app.header.winfo_children():
-            if child.winfo_class() in ("TLabel", "Label"):
-                assert "Flow Review" not in str(child.cget("text"))
+        assert app.title_frida.cget("text") == "FRIDA"
+        assert "bold" in str(app.title_frida.cget("font")).lower()
+        assert app.title_subtitle.cget("text") == " - Flow Review Item Download Assistant"
+        assert "bold" not in str(app.title_subtitle.cget("font")).lower()
+        assert app.title_frida.winfo_rootx() < app.nav_preview.winfo_rootx()
+        app._show_view("preview")
+        root.update()
+        assert app.nav_settings.winfo_ismapped()
+        assert app.title_frida.winfo_ismapped()
+        assert abs(app.title_row.winfo_rooty() - app.nav_settings.winfo_rooty()) <= 12
+        assert app.title_frida.winfo_rootx() < app.nav_settings.winfo_rootx()
+        assert str(app.mode_label.master) == str(app.status_bar)
+        assert app.mode_label not in app.header.winfo_children()
         assert __version__ in app.diag_text.get("1.0", tk.END)
         assert app.mode_label.winfo_ismapped()
     finally:
