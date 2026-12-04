@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v23 (v23 = FRIDA App 1.0.13).
-  Automated test suite: 99 passing unit and local-HTTP integration tests.
+  Releases: v11 through v24 (v24 = FRIDA App 1.0.14).
+  Automated test suite: 105 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v23)
+  3) Chronological Version History (v1 through v24)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.13"`.
+                           and `__version__ = "1.0.14"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -935,4 +935,34 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   reloads that project's types. Until a selection is saved, every discovered
   category starts checked.
 - Tests: 99 passing.
+================================================================================
+
+[v24 (App 1.0.14) - Preview window polish]
+- Version: `__version__ = "1.0.14"`.
+- The LIVE/DEMO status line moved from the top header to the bottom status
+  bar, centered on the same row as the preview summary. Colors and wording
+  are unchanged.
+- There is one Open review folder button, directly under FETCH!. Settings,
+  FETCH!, and Open review folder share one width and the same left and right
+  edges. That right edge, and every Inspect ZIP button, lines up with the
+  Preview list's right border and does not stick past the scrollbar. The old
+  copy under the Downloads pane is gone.
+- The empty Preview search box shows Search in muted gray. Focusing or typing
+  clears it and uses the normal text color. Leaving the box empty restores
+  the hint. The word Search is never a filter: Refresh, Select all, Deselect
+  all, and the table treat that hint as an empty query.
+- The Downloads section title is bold DOWNLOADS. The total progress bar and
+  its header row share the left and right edges of the per-file bars. The
+  total readout uses the same byte format as a file row and adds every file
+  in the batch, both while downloading and when the batch finishes.
+- The top header shows a bold FRIDA title on the left, then
+  " - Flow Review Item Download Assistant" in regular weight, flush with the
+  window content. The operating-system title bar is unchanged.
+- The "Click a column header to sort" hint is gone. Each Preview column
+  header has a sort icon on the far left: up and down when that column is
+  not the active sort, an up triangle for ascending, and a down triangle for
+  descending. Clicking a header still toggles the sort. On the Windows vista
+  theme the heading image is placed on the left so the icon does not sit on
+  the right.
+- Tests: 105 passing.
 ================================================================================
