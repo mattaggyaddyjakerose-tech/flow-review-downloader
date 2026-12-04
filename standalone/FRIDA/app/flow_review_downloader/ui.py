@@ -19,9 +19,10 @@ Purpose:
     Refresh re-queries Flow. A review date still following "today" rolls
     forward after midnight, and the Flow client drops its cached session
     before the scan so a long-lived window matches a restart.
-    The header holds the centered LIVE/DEMO badge and the view buttons on
-    the right. Preview's right side is Settings. Settings' right side is
-    Preview and Save & Preview. The window title has no version number.
+    The header holds the view buttons on the right. The LIVE/DEMO badge is
+    centered on the bottom status row, beside the preview summary. Preview's
+    right side is Settings. Settings' right side is Preview and Save & Preview.
+    The window title has no version number.
     Preview stacks Project, Reviewer, Today, and search beside a square
     avatar, with a large FETCH! button on the right. Settings has no banner.
 
@@ -2194,16 +2195,15 @@ class AppController:
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._rebuild_tree())
 
-        # Equal side columns keep the mode badge centered. The left column is empty
-        # so the in-window title is not repeated under the title bar.
+        # The left and center columns stay empty so the nav buttons remain on the
+        # right. The LIVE/DEMO line lives on the bottom status row.
         self.header = ttk.Frame(self.root)
         self.header.pack(fill=tk.X, padx=8, pady=(8, 2))
         self.header.columnconfigure(0, weight=1, uniform="header-side")
         self.header.columnconfigure(1, weight=0)
         self.header.columnconfigure(2, weight=1, uniform="header-side")
         ttk.Frame(self.header).grid(row=0, column=0, sticky="w")
-        self.mode_label = ttk.Label(self.header, textvariable=self.demo_var, foreground="#a60")
-        self.mode_label.grid(row=0, column=1)
+        ttk.Frame(self.header).grid(row=0, column=1)
         self.header_nav = ttk.Frame(self.header)
         self.header_nav.grid(row=0, column=2, sticky="e")
         self.nav_settings = ttk.Button(self.header_nav, text="Settings", command=lambda: self._show_view("settings"))
@@ -2214,8 +2214,18 @@ class AppController:
             self.header_nav, text="Sign in with Autodesk ID...", command=self._sign_in_autodesk
         )
 
-        self.status_label = ttk.Label(self.root, textvariable=self.status_var)
-        self.status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=4)
+        # One bottom row. The summary stays left. Equal side columns keep the
+        # LIVE/DEMO badge on the horizontal center of that same row.
+        self.status_bar = ttk.Frame(self.root)
+        self.status_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=4)
+        self.status_bar.columnconfigure(0, weight=1, uniform="status-side")
+        self.status_bar.columnconfigure(1, weight=0)
+        self.status_bar.columnconfigure(2, weight=1, uniform="status-side")
+        self.status_label = ttk.Label(self.status_bar, textvariable=self.status_var, anchor="w")
+        self.status_label.grid(row=0, column=0, sticky="w")
+        self.mode_label = ttk.Label(self.status_bar, textvariable=self.demo_var, foreground="#a60", anchor="center")
+        self.mode_label.grid(row=0, column=1)
+        ttk.Frame(self.status_bar).grid(row=0, column=2, sticky="e")
 
         self.view_host = ttk.Frame(self.root)
         self.view_host.pack(fill=tk.BOTH, expand=True)
@@ -2501,7 +2511,7 @@ class AppController:
         if self.thinking.winfo_ismapped():
             self.thinking.lift()
 
-    # Pack the right-hand header buttons for the view that is open. The mode badge stays centered.
+    # Pack the right-hand header buttons for the view that is open.
     # References: _show_view(), _refresh_mode_badge(), tests/test_v18_window.py.
     def _sync_header_nav(self) -> None:
         """Preview shows Settings. Settings shows Preview and Save & Preview."""
@@ -2563,7 +2573,7 @@ class AppController:
             return bool((settings.script_name or "").strip())
         return has_session_token(settings.site_url or "")
 
-    # Update the Demo / Live badge and show the header sign-in button only when a session is missing.
+    # Update the Demo / Live badge on the bottom row and show the header sign-in button only when a session is missing.
     def _refresh_mode_badge(self, session_needs_signin: bool = False) -> None:
         self._sign_in_wanted = False
         if self.settings.demo_mode:

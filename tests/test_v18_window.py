@@ -293,15 +293,19 @@ def _mapped_button_texts(widget: tk.Misc) -> list[str]:
     return texts
 
 
-# The LIVE/DEMO badge stays mapped and sits on the header's horizontal center.
+# The LIVE/DEMO badge stays mapped, centered on the bottom status row.
 def _assert_badge_centered(app) -> None:
     app.root.update_idletasks()
     assert app.mode_label.winfo_ismapped()
+    assert str(app.mode_label.master) == str(app.status_bar)
+    assert str(app.status_label.master) == str(app.status_bar)
+    assert app.mode_label.winfo_y() == app.status_label.winfo_y()
     text = str(app.demo_var.get())
     assert text.startswith("LIVE") or "DEMO" in text
     badge_mid = app.mode_label.winfo_rootx() + app.mode_label.winfo_width() / 2
-    header_mid = app.header.winfo_rootx() + app.header.winfo_width() / 2
-    assert abs(badge_mid - header_mid) <= 8
+    bar_mid = app.status_bar.winfo_rootx() + app.status_bar.winfo_width() / 2
+    assert abs(badge_mid - bar_mid) <= 8
+    assert app.mode_label not in app.header.winfo_children()
 
 
 # Settings has no blue Back to Preview banner. That control is gone.
@@ -322,7 +326,7 @@ def _assert_no_blue_banner(app) -> None:
     walk(app.settings_view)
 
 
-# Settings header is Preview then Save & Preview, with the mode badge centered.
+# Settings header is Preview then Save & Preview. The mode badge is centered on the status row.
 def _assert_settings_header(app) -> None:
     assert app.current_view == "settings"
     assert app.settings_view.winfo_ismapped()
