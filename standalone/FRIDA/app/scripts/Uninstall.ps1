@@ -5,10 +5,12 @@
 
 .DESCRIPTION
   Purpose:
-    Removes the installed program directory (%LOCALAPPDATA%\Programs\FRIDA and
-    any legacy %LOCALAPPDATA%\Programs\FlowReviewDownloader directory) and the
-    FRIDA / legacy Desktop and Start Menu shortcuts. Settings and logs under
-    %LOCALAPPDATA%\FRIDA are kept. If FRIDA is running, a centered dialog asks
+    Removes the installed program directory (the folder recorded at install,
+    otherwise %LOCALAPPDATA%\Programs\FRIDA) and any legacy
+    %LOCALAPPDATA%\Programs\FlowReviewDownloader directory, plus the FRIDA
+    and legacy Desktop and Start Menu shortcuts. A drive root is never
+    deleted. Settings and logs under %LOCALAPPDATA%\FRIDA are kept. If FRIDA
+    is running, a centered dialog asks
     the user to close it before any files are deleted, so locked .pyd files
     inside .venv do not throw UnauthorizedAccessException.
 
@@ -220,8 +222,15 @@ function Test-IsFridaProcess {
     $blob = ($exe + "`n" + $cmd).ToLower()
     if ($blob -like "*uninstall.ps1*") { return $false }
 
-    $installMark = (Join-Path $env:LOCALAPPDATA "Programs\FRIDA").ToLower()
-    if ($installMark -and $blob.Contains($installMark)) { return $true }
+    $installMarks = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\FRIDA").ToLower()
+    )
+    if (Test-FridaDeletableInstallRoot $InstallRoot) {
+        $installMarks += $InstallRoot.Trim().TrimEnd('\').ToLower()
+    }
+    foreach ($installMark in $installMarks) {
+        if ($installMark -and $blob.Contains($installMark)) { return $true }
+    }
     if ($blob -like "*flow_review_downloader*") { return $true }
     if ($title -like "FRIDA*") { return $true }
     return $false
@@ -285,9 +294,43 @@ function Stop-FridaProcesses {
     Start-Sleep -Milliseconds 500
 }
 
+# True when the path is a whole drive. Uninstall must never delete D:\ or C:\.
+function Test-FridaDriveRoot {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $text = $Path.Trim().Trim('"').Trim()
+    if ($text -match '^[A-Za-z]$') { return $true }
+    if ($text -match '^[A-Za-z]:[\\/]?$') { return $true }
+    return $false
+}
+
+# True when this folder is a real FRIDA install directory and not a drive root.
+function Test-FridaDeletableInstallRoot {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $text = $Path.Trim().Trim('"').Trim()
+    if (-not $text) { return $false }
+    if (Test-FridaDriveRoot $text) { return $false }
+    $full = $text
+    try { $full = [System.IO.Path]::GetFullPath($text) } catch { return $false }
+    if (Test-FridaDriveRoot $full) { return $false }
+    if ($full -match '^[A-Za-z]:\\$') { return $false }
+    return $true
+}
+
+# A prefix for "is this file inside the install folder?" Drive roots yield no prefix.
+function Get-FridaInstallPrefix {
+    param([string]$Path)
+    if (-not (Test-FridaDeletableInstallRoot $Path)) { return "" }
+    $full = [System.IO.Path]::GetFullPath($Path.Trim().Trim('"'))
+    if ($full.EndsWith('\')) { return $full }
+    return ($full + '\')
+}
+
 # Delete a program folder, retrying while recently killed processes release file locks.
 function Remove-InstallTree {
     param([string]$Dir)
+    if (-not (Test-FridaDeletableInstallRoot $Dir)) { return }
     if (-not (Test-Path -LiteralPath $Dir)) { return }
     $lastError = $null
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
@@ -306,8 +349,7 @@ function Remove-InstallTree {
 try {
     # An installed copy sits inside the folder it deletes. Run a temp copy instead.
     $selfPath = $MyInvocation.MyCommand.Path
-    $installPrefix = ""
-    if ($InstallRoot) { $installPrefix = $InstallRoot.TrimEnd('\') + '\' }
+    $installPrefix = Get-FridaInstallPrefix $InstallRoot
     if ($selfPath -and $installPrefix -and $selfPath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         $tempCopy = Join-Path $env:TEMP "FRIDA-Uninstall.ps1"
         $tempVbs = Join-Path $env:TEMP "FRIDA-run_hidden.vbs"
@@ -361,11 +403,11 @@ try {
     }
     $roots = New-Object System.Collections.Generic.List[string]
     foreach ($dir in @($InstallRoot, $LegacyInstallRoot, $recorded)) {
-        if (-not $dir) { continue }
-        $key = $dir.TrimEnd('\').ToLower()
+        if (-not (Test-FridaDeletableInstallRoot $dir)) { continue }
+        $key = $dir.Trim().TrimEnd('\').ToLower()
         $already = $false
         foreach ($seen in $roots) {
-            if ($seen.TrimEnd('\').ToLower() -eq $key) { $already = $true }
+            if ($seen.Trim().TrimEnd('\').ToLower() -eq $key) { $already = $true }
         }
         if (-not $already) { [void]$roots.Add($dir) }
     }

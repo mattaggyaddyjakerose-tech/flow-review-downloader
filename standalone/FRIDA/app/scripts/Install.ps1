@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v24).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v25).
 
 .DESCRIPTION
   Purpose:
@@ -71,8 +71,9 @@ if ($Destination) { $InstallRoot = $Destination }
 $script:OnProgress = $null
 $script:InstallRunning = $false
 $LegacyInstallRoot = Join-Path $env:LOCALAPPDATA "Programs\FlowReviewDownloader"
-$IconPath = Join-Path $InstallRoot "assets\FRIDA.ico"
-$Launcher = Join-Path $InstallRoot "launch.bat"
+# Launcher and icon are rebound in Set-FridaInstallLocation after the chosen folder is known.
+$IconPath = ""
+$Launcher = ""
 $SetupIniFile = Join-Path $PayloadRoot "setup.ini"
 $LegacyPythonPathFile = Join-Path $PackageRoot "PythonPath.txt"
 
@@ -631,14 +632,69 @@ function Ensure-Python {
     return (Prompt-ForPython)
 }
 
-# Copy the bundled application tree (app/) into %LOCALAPPDATA%\Programs\FRIDA.
+# True when the path is a whole drive (D, D:, or D:\). Those must not be install or delete targets.
+function Test-FridaDriveRoot {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $text = $Path.Trim().Trim('"').Trim()
+    if ($text -match '^[A-Za-z]$') { return $true }
+    if ($text -match '^[A-Za-z]:[\\/]?$') { return $true }
+    return $false
+}
+
+# Turn a typed or picked folder into a full install directory.
+# Drive roots become D:\FRIDA. Other folders keep their name, including spaces.
+function Resolve-FridaInstallPath {
+    param([string]$Raw)
+    $text = ""
+    if ($null -ne $Raw) { $text = ([string]$Raw).Trim().Trim('"').Trim() }
+    if (-not $text) { throw "Choose a folder." }
+    if ($text -match '^[A-Za-z]$') {
+        return ($text.Substring(0, 1).ToUpper() + ":\FRIDA")
+    }
+    if ($text -match '^[A-Za-z]:[\\/]?$') {
+        return ($text.Substring(0, 1).ToUpper() + ":\FRIDA")
+    }
+    $candidate = $text.Replace('/', '\')
+    try {
+        $full = [System.IO.Path]::GetFullPath($candidate)
+    } catch {
+        throw "That folder path is not valid."
+    }
+    if ($full -match '^[A-Za-z]:\\$') {
+        return ($full.Substring(0, 1).ToUpper() + ":\FRIDA")
+    }
+    if (($full.Length -gt 3) -and ($full.EndsWith('\') -or $full.EndsWith('/'))) {
+        $full = $full.TrimEnd('\', '/')
+    }
+    return $full
+}
+
+# Apply the chosen folder, create it, and point launch.bat and the icon at that folder.
+# References: Invoke-FridaInstall, the Install button click handler.
+function Set-FridaInstallLocation {
+    param([string]$Path)
+    $resolved = Resolve-FridaInstallPath $Path
+    if (Test-FridaDriveRoot $resolved) {
+        throw "Refusing to install FRIDA into a drive root."
+    }
+    $script:InstallRoot = $resolved
+    $script:IconPath = Join-Path $script:InstallRoot "assets\FRIDA.ico"
+    $script:Launcher = Join-Path $script:InstallRoot "launch.bat"
+    New-Item -ItemType Directory -Force -LiteralPath $script:InstallRoot | Out-Null
+    if (-not (Test-Path -LiteralPath $script:InstallRoot)) {
+        throw ("Could not create the install folder: " + $script:InstallRoot)
+    }
+}
+
+# Copy the bundled application tree (app/) into the chosen install folder.
 # scripts\, setup.ini, and setup.ini.example stay in the extracted package only.
 function Copy-Payload {
     if (-not (Test-Path $PayloadRoot)) {
         throw "Package is incomplete - missing the app folder. Extract the full ZIP first."
     }
     Write-Info ("Installing app files to " + $InstallRoot)
-    New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+    New-Item -ItemType Directory -Force -LiteralPath $InstallRoot | Out-Null
 
     # Hidden robocopy. Same exclusions as before: /XD .venv __pycache__ runtime scripts
     $robocopy = Join-Path $env:SystemRoot "System32\robocopy.exe"
@@ -699,7 +755,7 @@ function Report-InstallProgress {
 # Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 function Invoke-FridaInstall {
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v24)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v25)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -713,7 +769,9 @@ if (-not (Test-Path (Join-Path $PayloadRoot "assets\FRIDA.ico"))) {
     Write-Warn "Icon file missing - shortcuts will use a default icon."
 }
 
-New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+# Rebind launch.bat and the icon to the folder the user picked, then create it.
+Set-FridaInstallLocation $InstallRoot
+Write-Info ("Install folder: " + $InstallRoot)
 
 Report-InstallProgress 8 "Checking Python"
 $python = Ensure-Python
@@ -758,7 +816,7 @@ if exist "%VENV_PYW%" (
 )
 endlocal
 '@
-Set-Content -Path $Launcher -Value $launchBat -Encoding ASCII
+Set-Content -LiteralPath $Launcher -Value $launchBat -Encoding ASCII
 
 Report-InstallProgress 45 "Setting up virtual environment"
 $venvDir = Join-Path $InstallRoot ".venv"
@@ -851,7 +909,7 @@ if ((-not (Test-Path $settingsPath)) -and (Test-Path $legacySettingsPath)) {
 # finished Demo setup here, or an upgrade and a fresh install look the same.
 
 # Remember selected interpreter for support/debug
-Set-Content -Path (Join-Path $InstallRoot "python_used.txt") -Value $python -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $InstallRoot "python_used.txt") -Value $python -Encoding ASCII
 
 # Remove legacy Flow Review Downloader shortcuts and program directory when upgrading.
 $legacyDesktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "Flow Review Downloader.lnk"
@@ -910,8 +968,8 @@ Function Quote(text)
   Quote = """" & Replace(text, """", """""") & """"
 End Function
 '@
-Set-Content -Path (Join-Path $InstallRoot "Uninstall.vbs") -Value $installedUninstallVbs -Encoding ASCII
-Set-Content -Path (Join-Path $appData "install_path.txt") -Value $InstallRoot -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $InstallRoot "Uninstall.vbs") -Value $installedUninstallVbs -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $appData "install_path.txt") -Value $InstallRoot -Encoding ASCII
 $uninstallLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall FRIDA.lnk"
 $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
 $powerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -923,7 +981,7 @@ $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallString = """" + $wscriptExe + """ " + $uninstallArgs
 New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "FRIDA" -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.14" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.15" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "FRIDA" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallRoot -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null
@@ -935,7 +993,7 @@ if ($IconPath -and (Test-Path -LiteralPath $IconPath)) {
 }
 
 $stamp = Get-Date -Format o
-Set-Content -Path (Join-Path $InstallRoot "INSTALLED.txt") -Value ("Installed: " + $stamp + "`r`nPackage: " + $PackageRoot + "`r`nPython: " + $python) -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $InstallRoot "INSTALLED.txt") -Value ("Installed: " + $stamp + "`r`nPackage: " + $PackageRoot + "`r`nPython: " + $python) -Encoding ASCII
 
 Write-Host ""
 Write-Ok "FRIDA installation finished."
@@ -1225,15 +1283,18 @@ function Show-FridaInstaller {
             [System.Windows.Forms.MessageBox]::Show("Choose a folder.", "FRIDA") | Out-Null
             return
         }
-        try { $full = [System.IO.Path]::GetFullPath($chosen) } catch {
-            [System.Windows.Forms.MessageBox]::Show("That folder path is not valid.", "FRIDA") | Out-Null
+        try { $full = Resolve-FridaInstallPath $chosen } catch {
+            $why = $_.Exception.Message
+            if (-not $why) { $why = "That folder path is not valid." }
+            [System.Windows.Forms.MessageBox]::Show($why, "FRIDA") | Out-Null
             return
         }
+        $script:PathBox.Text = $full
         $packageFull = ""
         $payloadFull = ""
-        try { $packageFull = [System.IO.Path]::GetFullPath($PackageRoot) } catch {}
-        try { $payloadFull = [System.IO.Path]::GetFullPath($PayloadRoot) } catch {}
-        if (($packageFull -and ($full.TrimEnd('\') -eq $packageFull.TrimEnd('\'))) -or ($payloadFull -and ($full.TrimEnd('\') -eq $payloadFull.TrimEnd('\')))) {
+        try { $packageFull = Resolve-FridaInstallPath $PackageRoot } catch { $packageFull = "" }
+        try { $payloadFull = Resolve-FridaInstallPath $PayloadRoot } catch { $payloadFull = "" }
+        if (($packageFull -and ($full -eq $packageFull)) -or ($payloadFull -and ($full -eq $payloadFull))) {
             [System.Windows.Forms.MessageBox]::Show("Choose a different folder. That path is the extracted package.", "FRIDA") | Out-Null
             return
         }
