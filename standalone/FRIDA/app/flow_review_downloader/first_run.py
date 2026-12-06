@@ -28,7 +28,7 @@ from tkinter import filedialog, ttk
 from typing import Callable, Optional
 
 from .filters import DEFAULT_CATEGORY_ALIASES, categories_match
-from .flow_client import LiveFlowClient
+from .flow_client import LiveFlowClient, session_reauth_required
 from .models import ProjectInfo, ReviewerInfo
 from .settings import (
     CANONICAL_CATEGORY_ORDER,
@@ -300,6 +300,10 @@ class FirstRunWizard(tk.Toplevel):
         self._session_login = self._user_login
         self._session_name = self._signed_in_name
         self._avatar_photo = None
+        self._flow_reauth_needed = False
+        self._category_reauth_prompted = False
+        self._project_reauth_prompted = False
+        self._suppress_reauth_prompt = False
 
         from .ui import apply_window_icon, center_window
 
@@ -480,6 +484,13 @@ class FirstRunWizard(tk.Toplevel):
         ttk.Label(frame, textvariable=self.category_status_var, wraplength=560).pack(
             anchor=tk.W, pady=(0, 6)
         )
+        self.category_reauth = ttk.Frame(frame)
+        self.category_signin_btn = ttk.Button(
+            self.category_reauth,
+            text="Sign in with Autodesk ID...",
+            command=self._recover_flow_sign_in,
+        )
+        self.category_signin_btn.pack(side=tk.LEFT)
         self._category_grid = CategoryCheckGrid(frame, height=150)
         self._category_grid.pack(fill=tk.BOTH, expand=True)
         self.props_var = tk.BooleanVar(value=bool(self._base.treat_props_as_items))
@@ -495,11 +506,81 @@ class FirstRunWizard(tk.Toplevel):
     def _cat_vars(self) -> dict[str, tk.BooleanVar]:
         return self._category_grid.vars
 
+    # An expired Autodesk ID session needs the sign-in button, not a dead Next.
+    def _session_reauth_detail(self, detail: str) -> bool:
+        if bool(self.demo_var.get()):
+            return False
+        if (self.auth_var.get() or "session").strip().lower() != "session":
+            return False
+        return session_reauth_required(detail)
+
+    # Show or hide the step's Sign in with Autodesk ID button.
+    def _set_flow_reauth_visible(self, visible: bool) -> None:
+        self._flow_reauth_needed = bool(visible)
+        targets = (
+            (getattr(self, "category_reauth", None), 1, getattr(self, "_category_grid", None)),
+            (getattr(self, "project_reauth", None), 3, getattr(self, "project_row", None)),
+        )
+        for frame, step_index, before in targets:
+            if frame is None:
+                continue
+            show = bool(visible) and self.step == step_index
+            if show:
+                if frame.winfo_manager() != "pack":
+                    frame.pack(anchor=tk.W, fill=tk.X, pady=(0, 8), before=before)
+            elif frame.winfo_manager():
+                frame.pack_forget()
+
+    # The stored token was rejected. Point Step 1 at the same sign-in label the error names.
+    def _mark_session_expired(self, detail: str) -> None:
+        text = (detail or "").strip() or (
+            "Your Autodesk ID session has expired or is no longer valid. "
+            "Click 'Sign in with Autodesk ID' to sign in again."
+        )
+        if hasattr(self, "session_status_var"):
+            self.session_status_var.set(text)
+        if hasattr(self, "signin_btn"):
+            self.signin_btn.configure(text="Sign in with Autodesk ID...", state=tk.NORMAL)
+            self.signout_btn.configure(state=tk.NORMAL)
+
+    # Sign in, then reload the Flow data for the step that failed.
+    def _recover_flow_sign_in(self) -> None:
+        if not self._on_sign_in():
+            return
+        self._suppress_reauth_prompt = True
+        try:
+            if self.step == 1:
+                self._refresh_category_grid()
+            elif self.step == len(self.STEPS) - 1:
+                self._populate_project_step()
+        finally:
+            self._suppress_reauth_prompt = False
+
     # Load categories from Demo mode or the connected site, keeping current checks.
     def _refresh_category_grid(self) -> None:
         names, detail = self._fetch_category_listing()
         if hasattr(self, "category_status_var"):
             self.category_status_var.set(detail)
+        needs_reauth = self._session_reauth_detail(detail)
+        self._set_flow_reauth_visible(needs_reauth)
+        if needs_reauth:
+            self._mark_session_expired(detail)
+            self.message_var.set(detail)
+            if (
+                self.step == 1
+                and not self._category_reauth_prompted
+                and not self._suppress_reauth_prompt
+            ):
+                self._category_reauth_prompted = True
+                if self._on_sign_in():
+                    self._suppress_reauth_prompt = True
+                    try:
+                        self._refresh_category_grid()
+                    finally:
+                        self._suppress_reauth_prompt = False
+                    return
+        else:
+            self._category_reauth_prompted = False
         previous = list(self._category_grid.vars)
         follow_default = categories_follow_historical_default(self._base)
         if previous:
@@ -580,8 +661,16 @@ class FirstRunWizard(tk.Toplevel):
             wraplength=560,
         ).pack(anchor=tk.W, pady=(0, 8))
 
-        project_row = ttk.Frame(frame)
-        project_row.pack(fill=tk.X, pady=3)
+        self.project_reauth = ttk.Frame(frame)
+        self.project_signin_btn = ttk.Button(
+            self.project_reauth,
+            text="Sign in with Autodesk ID...",
+            command=self._recover_flow_sign_in,
+        )
+        self.project_signin_btn.pack(side=tk.LEFT)
+        self.project_row = ttk.Frame(frame)
+        self.project_row.pack(fill=tk.X, pady=3)
+        project_row = self.project_row
         ttk.Label(project_row, text="Project:", width=14).pack(side=tk.LEFT)
         saved_project = "" if self._reset_saved_identity else (self._base.project_name or "")
         self.project_var = tk.StringVar(value=saved_project)
@@ -694,7 +783,10 @@ class FirstRunWizard(tk.Toplevel):
         else:
             self.finish_btn.pack_forget()
             self.next_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        self.message_var.set("")
+        notice = ""
+        if self._flow_reauth_needed:
+            notice = self.message_var.get()
+        self.message_var.set(notice)
 
     # Read every control into a FirstRunChoices snapshot.
     def collect_choices(self) -> FirstRunChoices:
@@ -746,6 +838,10 @@ class FirstRunWizard(tk.Toplevel):
             if normalized is None:
                 return
             self.site_var.set(normalized)
+            choices = self.collect_choices()
+            if (choices.auth_method or "").strip().lower() == "session":
+                if not self._accept_live_session(choices):
+                    return
         self.show_step(self.step + 1)
 
     # Return to the previous step.
@@ -808,21 +904,68 @@ class FirstRunWizard(tk.Toplevel):
             self.message_var.set(str(exc))
             return None
 
+    # Ask Flow whether the Autodesk ID session is still accepted before Step 2.
+    def _probe_directory(self, choices: FirstRunChoices) -> FlowDirectory:
+        probe_settings = build_first_run_settings(self._base, choices)
+        probe_settings.first_run_complete = False
+        self.connection_var.set("Checking Autodesk ID session...")
+        self.update_idletasks()
+        directory = probe_flow_connection(probe_settings, choices.script_key)
+        self.connection_var.set(directory.message)
+        return directory
+
+    # Remember a successful project and user lookup so Step 4 does not fetch it twice.
+    def _store_directory(self, directory: FlowDirectory, choices: FirstRunChoices) -> None:
+        self._projects = list(directory.projects)
+        self._reviewers = list(directory.reviewers)
+        self._directory_reviewer = directory.reviewer
+        self._directory_key = self._directory_cache_key(choices)
+        if directory.reviewer is not None:
+            self._signed_in_name = directory.reviewer.name or self._signed_in_name
+            self._user_login = directory.reviewer.login or self._user_login
+            self._session_login = self._user_login
+            self._session_name = self._signed_in_name
+
+    # Stay on the Flow step when the saved session is expired, and open sign-in.
+    def _accept_live_session(self, choices: FirstRunChoices) -> bool:
+        directory = self._probe_directory(choices)
+        if directory.ok:
+            self._store_directory(directory, choices)
+            self._set_flow_reauth_visible(False)
+            return True
+        if not session_reauth_required(directory.message):
+            return True
+        self._mark_session_expired(directory.message)
+        self.message_var.set(directory.message)
+        if not self._on_sign_in():
+            return False
+        refreshed = self.collect_choices()
+        directory = self._probe_directory(refreshed)
+        if directory.ok:
+            self._store_directory(directory, refreshed)
+            self._set_flow_reauth_visible(False)
+            self.message_var.set("")
+            return True
+        self.message_var.set(directory.message)
+        if session_reauth_required(directory.message):
+            self._mark_session_expired(directory.message)
+        return False
+
     # Browser sign-in. A matched HumanUser becomes the suggested reviewer.
-    def _on_sign_in(self) -> None:
+    def _on_sign_in(self) -> bool:
         from .ui import AutodeskSignInDialog
 
         site = self._normalize_site()
         if not site:
             self.message_var.set("Enter a Flow site URL before signing in.")
-            return
+            return False
         self.site_var.set(site)
         dialog = AutodeskSignInDialog(self, site_url=site, app_data_dir=self._app_data_dir)
         self.wait_window(dialog)
         result = dialog.auth_result
         if not result:
             self.connection_var.set("Sign-in cancelled")
-            return
+            return False
         matched = dialog.matched_reviewer
         self._user_login = (matched.login if matched and matched.login else result.user_login) or ""
         self._signed_in_name = (
@@ -840,6 +983,7 @@ class FirstRunWizard(tk.Toplevel):
         self.auth_var.set("session")
         self._sync_flow_controls()
         self.connection_var.set(f"Signed in to {result.site_url}")
+        return True
 
     # Test Connection. Demo mode loads the sample project list without a network call.
     def _on_test_connection(self) -> None:
@@ -861,6 +1005,8 @@ class FirstRunWizard(tk.Toplevel):
         self.connection_var.set(directory.message)
         if not directory.ok:
             self.message_var.set(directory.message)
+            if self._session_reauth_detail(directory.message):
+                self._mark_session_expired(directory.message)
             return
         self._projects = list(directory.projects)
         self._reviewers = list(directory.reviewers)
@@ -873,7 +1019,8 @@ class FirstRunWizard(tk.Toplevel):
             self._user_login = directory.reviewer.login or self._user_login
             if not self.reviewer_var.get().strip():
                 self.reviewer_var.set(directory.reviewer.name)
-        self.message_var.set("")
+        if not self._flow_reauth_needed:
+            self.message_var.set("")
 
     # Site plus auth method. Demo mode is its own bucket so a sample list is not reused live.
     def _directory_cache_key(self, choices: FirstRunChoices) -> str:
@@ -921,7 +1068,42 @@ class FirstRunWizard(tk.Toplevel):
         if not directory.ok:
             self.message_var.set(directory.message)
             self._directory_key = ""
+            if self._session_reauth_detail(directory.message):
+                self._mark_session_expired(directory.message)
+                self._set_flow_reauth_visible(True)
+                if (
+                    self.step == len(self.STEPS) - 1
+                    and not self._project_reauth_prompted
+                    and not self._suppress_reauth_prompt
+                ):
+                    self._project_reauth_prompted = True
+                    if self._on_sign_in():
+                        self._suppress_reauth_prompt = True
+                        try:
+                            retry_choices = self.collect_choices()
+                            retry_settings = build_first_run_settings(self._base, retry_choices)
+                            retry_settings.first_run_complete = False
+                            if self._reset_saved_identity:
+                                retry_settings.project_id = None
+                                retry_settings.project_name = ""
+                                retry_settings.reviewer_id = None
+                                retry_settings.reviewer_name = ""
+                            retry = probe_flow_connection(retry_settings, retry_choices.script_key)
+                        finally:
+                            self._suppress_reauth_prompt = False
+                        self.connection_var.set(retry.message)
+                        if retry.ok:
+                            self._store_directory(retry, self.collect_choices())
+                            self._set_flow_reauth_visible(False)
+                            self._project_reauth_prompted = False
+                            self.message_var.set("")
+                            return
+                        self.message_var.set(retry.message)
+                        if self._session_reauth_detail(retry.message):
+                            self._mark_session_expired(retry.message)
             return
+        self._project_reauth_prompted = False
+        self._set_flow_reauth_visible(False)
         self._projects = list(directory.projects)
         self._reviewers = list(directory.reviewers)
         self._directory_reviewer = directory.reviewer

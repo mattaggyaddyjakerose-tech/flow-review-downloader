@@ -75,6 +75,24 @@ class FlowSessionExpiredError(FlowAuthError):
     """Autodesk ID browser session is missing or expired — summon Autodesk ID login."""
 
 
+# True when Flow rejected the Autodesk ID session and the user must sign in again.
+# The wizard matches this on the category step and on later Flow steps.
+def session_reauth_required(error: object) -> bool:
+    if isinstance(error, FlowSessionExpiredError):
+        return True
+    text = str(error or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "session has expired",
+            "no longer valid",
+            "not signed in with autodesk id",
+            "sign in with autodesk id to authenticate",
+            "sign in with autodesk id to sign in again",
+        )
+    )
+
+
 # Signals that Flow transport is authenticated, but no HumanUser reviewer is chosen yet.
 class FlowReviewerRequiredError(FlowAuthError):
     """Transport is authenticated to Flow, but no HumanUser reviewer is selected yet."""

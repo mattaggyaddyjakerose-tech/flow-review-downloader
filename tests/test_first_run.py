@@ -512,6 +512,144 @@ def test_wizard_grid_renders_exact_flow_category_names(tmp_path: Path):
         root.destroy()
 
 
+_EXPIRED_SESSION = (
+    "Your Autodesk ID session has expired or is no longer valid. "
+    "Click 'Sign in with Autodesk ID' to sign in again."
+)
+
+
+# The category error text is the same sentence Flow returns for a dead Autodesk session.
+def test_session_reauth_required_matches_expired_autodesk_message():
+    from flow_review_downloader.flow_client import FlowSessionExpiredError, session_reauth_required
+
+    assert session_reauth_required(FlowSessionExpiredError("missing token"))
+    assert session_reauth_required("Could not load categories from Flow: " + _EXPIRED_SESSION)
+    assert session_reauth_required(
+        "Not signed in with Autodesk ID yet. Click 'Sign in with Autodesk ID' to authenticate your session."
+    )
+    assert not session_reauth_required("Flow returned no sg_asset_type values.")
+    assert not session_reauth_required("Authentication to https://studio.example failed: timed out")
+
+
+# Next on the Flow step opens sign-in when the saved session is expired, then loads categories.
+def test_expired_session_is_renewed_before_the_category_step(tmp_path: Path, monkeypatch):
+    from flow_review_downloader.first_run import FirstRunWizard, FlowDirectory
+    from flow_review_downloader.models import ProjectInfo, ReviewerInfo
+
+    calls = {"probe": 0, "signin": 0}
+
+    def probe(_settings, _secret=""):
+        calls["probe"] += 1
+        if calls["signin"] == 0:
+            return FlowDirectory(ok=False, message=_EXPIRED_SESSION)
+        reviewer = ReviewerInfo(id=7, name="Matt Goldman", login="mgoldman")
+        return FlowDirectory(
+            ok=True,
+            message="Connected",
+            projects=[ProjectInfo(id=122, name="Valor")],
+            reviewers=[reviewer],
+            reviewer=reviewer,
+        )
+
+    monkeypatch.setattr("flow_review_downloader.first_run.probe_flow_connection", probe)
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        wizard = FirstRunWizard(root, AppSettings(), tmp_path)
+        wizard.site_var.set("https://pubgm.shotgrid.autodesk.com")
+
+        def decline_sign_in() -> bool:
+            calls["signin"] += 0
+            return False
+
+        wizard._on_sign_in = decline_sign_in
+        wizard.go_next()
+        root.update()
+        assert wizard.step == 0
+        assert calls["probe"] == 1
+        assert "expired" in wizard.message_var.get().lower()
+        assert wizard.signin_btn.cget("text") == "Sign in with Autodesk ID..."
+        assert wizard.category_reauth.winfo_manager() == ""
+
+        def accept_sign_in() -> bool:
+            calls["signin"] += 1
+            return True
+
+        wizard._on_sign_in = accept_sign_in
+        wizard._fetch_category_listing = lambda: (
+            ["Character", "Weapon", "Environment"],
+            "Loaded 3 categories from Flow Asset.sg_asset_type.",
+        )
+        wizard.go_next()
+        root.update()
+        assert calls["signin"] == 1
+        assert calls["probe"] == 3
+        assert wizard.step == 1
+        assert list(wizard._cat_vars) == ["Character", "Weapon", "Environment"]
+        assert wizard._cat_vars["Character"].get() is True
+        assert wizard.category_reauth.winfo_manager() == ""
+        assert "at least one project category" not in wizard.message_var.get().lower()
+    finally:
+        root.destroy()
+
+
+# Step 2 keeps a sign-in button when category load hits an expired session, then reloads.
+def test_category_step_sign_in_reloads_live_categories(tmp_path: Path):
+    from flow_review_downloader.first_run import FirstRunWizard
+
+    ready = {"categories": False}
+    calls = {"signin": 0}
+
+    def fetch() -> tuple[list[str], str]:
+        if ready["categories"]:
+            return (
+                ["Character", "Weapon", "Environment"],
+                "Loaded 3 categories from Flow Asset.sg_asset_type.",
+            )
+        return [], "Could not load categories from Flow: " + _EXPIRED_SESSION
+
+    def sign_in() -> bool:
+        calls["signin"] += 1
+        if calls["signin"] == 1:
+            return False
+        ready["categories"] = True
+        return True
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        wizard = FirstRunWizard(root, AppSettings(), tmp_path)
+        wizard.site_var.set("https://pubgm.shotgrid.autodesk.com")
+        wizard._accept_live_session = lambda _choices: True
+        wizard._fetch_category_listing = fetch
+        wizard._on_sign_in = sign_in
+        wizard.go_next()
+        root.update()
+        assert wizard.step == 1
+        assert calls["signin"] == 1
+        assert wizard.category_reauth.winfo_manager() == "pack"
+        assert wizard.category_signin_btn.cget("text") == "Sign in with Autodesk ID..."
+        assert "expired" in wizard.message_var.get().lower()
+        assert list(wizard._cat_vars) == []
+        wizard.go_next()
+        root.update()
+        assert wizard.step == 1
+        assert "Choose at least one project category." in wizard.message_var.get()
+        assert wizard.category_reauth.winfo_manager() == "pack"
+        wizard.category_signin_btn.invoke()
+        root.update()
+        assert calls["signin"] == 2
+        assert list(wizard._cat_vars) == ["Character", "Weapon", "Environment"]
+        assert wizard._cat_vars["Weapon"].get() is True
+        assert wizard.category_reauth.winfo_manager() == ""
+        assert "expired" not in wizard.category_status_var.get().lower()
+        wizard.go_next()
+        root.update()
+        assert wizard.step == 2
+    finally:
+        root.destroy()
+
+
 # Settings can refresh the grid from the connected client after first run.
 def test_settings_refresh_shows_demo_categories(tmp_path: Path):
     from flow_review_downloader.settings import save_settings
