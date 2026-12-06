@@ -135,12 +135,8 @@ def test_custom_install_folder_rebinds_launcher_before_write():
     binder = _extract_function(install, "Set-FridaInstallLocation")
     assert "$script:InstallRoot = $resolved" in binder
     assert 'Join-Path $script:InstallRoot "launch.bat"' in binder
-    assert "New-Item -ItemType Directory -Force -LiteralPath $script:InstallRoot" in binder
-    assert binder.find("New-Item -ItemType Directory") < binder.find("launch.bat") or (
-        binder.find("$script:Launcher") < binder.find("New-Item -ItemType Directory")
-    )
-    # Directory creation is in the binder, and the launcher file is written later from $Launcher.
-    assert binder.find("$script:Launcher") < binder.find("New-Item -ItemType Directory")
+    assert "New-FridaDirectory $script:InstallRoot" in binder
+    assert binder.find("$script:Launcher") < binder.find("New-FridaDirectory")
 
     workflow = _extract_function(install, "Invoke-FridaInstall")
     assert 'Join-Path $env:LOCALAPPDATA "Programs\\FRIDA"' not in workflow
@@ -153,6 +149,54 @@ def test_custom_install_folder_rebinds_launcher_before_write():
     assert "$script:InstallRoot = $full" in click
     assert click.find("Resolve-FridaInstallPath") < click.find("Invoke-FridaInstall")
     assert "$script:PathBox.Text = $full" in click
+
+
+# Windows PowerShell 5.1 cmdlets that accept -LiteralPath. New-Item does not.
+_PS51_LITERAL_PATH = {
+    "Test-Path",
+    "Get-Content",
+    "Set-Content",
+    "Add-Content",
+    "Clear-Content",
+    "Remove-Item",
+    "Copy-Item",
+    "Move-Item",
+    "Get-Item",
+    "Get-ChildItem",
+    "Rename-Item",
+}
+
+
+# -LiteralPath is only used on cmdlets Windows PowerShell 5.1 actually has.
+# New-Item -LiteralPath throws for the default folder and for D:\ alike.
+def test_literalpath_is_windows_powershell_51_safe():
+    import re
+
+    for path in (INSTALL_PS1, UNINSTALL_PS1):
+        for lineno, line in enumerate(path.read_text(encoding="ascii").splitlines(), 1):
+            code = line.split("#", 1)[0]
+            if "-LiteralPath" not in code:
+                continue
+            # The cmdlet that owns -LiteralPath is the one written immediately before it.
+            # Join-Path may appear later as the path value; it does not take -LiteralPath.
+            assert not re.search(r"New-Item\b[^\n]*-LiteralPath", code), (path.name, lineno, line)
+            assert not re.search(r"Join-Path\b[^\n]*-LiteralPath", code), (path.name, lineno, line)
+            match = re.search(r"([A-Za-z]+-[A-Za-z]+)\s+-LiteralPath", code)
+            assert match, (path.name, lineno, line)
+            assert match.group(1) in _PS51_LITERAL_PATH, (path.name, lineno, line)
+
+    install = INSTALL_PS1.read_text(encoding="ascii")
+    creator = _extract_function(install, "New-FridaDirectory")
+    assert "[System.IO.Directory]::CreateDirectory" in creator
+    assert "New-Item" not in creator
+    # The helper refuses a raw drive root. Set-FridaInstallLocation uses it for
+    # the default LocalAppData path and for a resolved D:\FRIDA folder.
+    assert "Test-FridaDriveRoot" in creator
+    binder = _extract_function(install, "Set-FridaInstallLocation")
+    assert "New-FridaDirectory $script:InstallRoot" in binder
+    workflow = _extract_function(install, "Invoke-FridaInstall")
+    assert workflow.find("Set-FridaInstallLocation") < workflow.find("Checking Python")
+    assert "New-Item -ItemType Directory -Force -LiteralPath" not in install
 
 
 # Shortcuts, registry, and the icon use the rebound install folder, including names with spaces.

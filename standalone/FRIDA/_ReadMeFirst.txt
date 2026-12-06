@@ -1,4 +1,4 @@
-FRIDA - Flow Review Item Download Assistant (v26 / app 1.0.16)
+FRIDA - Flow Review Item Download Assistant (v27 / app 1.0.17)
 =============================================================
 
 FRIDA stands for Flow Review Item Download Assistant.

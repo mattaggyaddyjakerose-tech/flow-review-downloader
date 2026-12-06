@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v26).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v27).
 
 .DESCRIPTION
   Purpose:
@@ -670,6 +670,20 @@ function Resolve-FridaInstallPath {
     return $full
 }
 
+# Create a folder on Windows PowerShell 5.1.
+# New-Item has no -LiteralPath there (that parameter is PowerShell 7). Using it
+# throws "A parameter cannot be found that matches parameter name 'LiteralPath'"
+# for every destination, including the default LocalAppData\Programs\FRIDA path.
+# CreateDirectory accepts spaces and nested folders that do not exist yet.
+function New-FridaDirectory {
+    param([string]$Path)
+    if (-not $Path) { throw "Choose a folder." }
+    if (Test-FridaDriveRoot $Path) {
+        throw "Refusing to create a drive root."
+    }
+    [void][System.IO.Directory]::CreateDirectory($Path)
+}
+
 # Apply the chosen folder, create it, and point launch.bat and the icon at that folder.
 # References: Invoke-FridaInstall, the Install button click handler.
 function Set-FridaInstallLocation {
@@ -681,7 +695,7 @@ function Set-FridaInstallLocation {
     $script:InstallRoot = $resolved
     $script:IconPath = Join-Path $script:InstallRoot "assets\FRIDA.ico"
     $script:Launcher = Join-Path $script:InstallRoot "launch.bat"
-    New-Item -ItemType Directory -Force -LiteralPath $script:InstallRoot | Out-Null
+    New-FridaDirectory $script:InstallRoot
     if (-not (Test-Path -LiteralPath $script:InstallRoot)) {
         throw ("Could not create the install folder: " + $script:InstallRoot)
     }
@@ -694,7 +708,7 @@ function Copy-Payload {
         throw "Package is incomplete - missing the app folder. Extract the full ZIP first."
     }
     Write-Info ("Installing app files to " + $InstallRoot)
-    New-Item -ItemType Directory -Force -LiteralPath $InstallRoot | Out-Null
+    New-FridaDirectory $InstallRoot
 
     # Hidden robocopy. Same exclusions as before: /XD .venv __pycache__ runtime scripts
     $robocopy = Join-Path $env:SystemRoot "System32\robocopy.exe"
@@ -755,7 +769,7 @@ function Report-InstallProgress {
 # Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 function Invoke-FridaInstall {
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v26)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v27)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -984,7 +998,7 @@ $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallString = """" + $wscriptExe + """ " + $uninstallArgs
 New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "FRIDA" -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.16" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.17" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "FRIDA" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallRoot -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null
