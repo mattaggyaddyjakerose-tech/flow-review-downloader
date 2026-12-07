@@ -319,6 +319,7 @@ def filter_source_files(
                 archive_filename=src.archive_filename,
                 archive_member_name=src.archive_member_name,
                 archive_member_index=src.archive_member_index,
+                archive_size_bytes=src.archive_size_bytes,
                 content_hash=src.content_hash,
                 content_hash_algo=src.content_hash_algo,
                 review_entity_type=src.review_entity_type,

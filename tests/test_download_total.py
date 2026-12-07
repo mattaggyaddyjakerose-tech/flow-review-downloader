@@ -10,6 +10,7 @@ from __future__ import annotations
 import tkinter as tk
 from pathlib import Path
 
+from flow_review_downloader.download_manager import DownloadManager
 from flow_review_downloader.models import (
     AssetRef,
     DownloadItem,
@@ -22,6 +23,7 @@ from flow_review_downloader.models import (
     TransferStatus,
     VersionRef,
 )
+from flow_review_downloader.settings import AppSettings
 from flow_review_downloader.ui import EmbeddedDownloadsPanel, _fmt_size
 
 MB = 1024 * 1024
@@ -368,5 +370,98 @@ def test_total_bar_advances_before_the_last_archive_size_is_known(tmp_path: Path
         assert int(panel.pb["value"]) == final_pct
         assert panel._file_byte_totals()[2] is True
         assert _fmt_size(2 * MB * 3) not in panel.total_progress_var.get()
+    finally:
+        root.destroy()
+
+
+# Queued archives with a known size stay in the total before they start.
+def test_queued_archive_size_keeps_the_total_from_matching_the_first_file(tmp_path: Path):
+    first_name = "R700_Ritual_Mags_FinalDelivery_01.zip"
+    second_name = "MP5_Slasher_Mags_FinalDelivery_01.zip"
+    first_total = 547 * MB + int(0.2 * MB)
+    second_total = int(2.70 * GB)
+    first_done = 475 * MB
+    assert _fmt_size(first_total) == "547.2 MB"
+    assert _fmt_size(first_done) == "475.0 MB"
+
+    first_member = _file(
+        "RitualR700",
+        "R700_Mags_Ritual_Lowbake.mb",
+        "mem:r700",
+        int(2.8 * MB),
+        kind=SourceKind.ZIP_MEMBER,
+        archive_source_id="arch:r700",
+        archive_filename=first_name,
+        archive_size_bytes=first_total,
+    )
+    second_member = _file(
+        "SlasherMP5",
+        "MP5_Mags_Slasher_Lowpoly.mb",
+        "mem:mp5",
+        int(5.6 * MB),
+        kind=SourceKind.ZIP_MEMBER,
+        archive_source_id="arch:mp5",
+        archive_filename=second_name,
+        archive_size_bytes=second_total,
+    )
+    mgr = DownloadManager(AppSettings(output_root=str(tmp_path)), tmp_path / "app")
+    plan = mgr.build_plan(
+        ProjectInfo(id=122, name="Valor"),
+        "04Dec2026",
+        tmp_path,
+        [first_member, second_member],
+    )
+    assert plan.archives_needed["arch:r700"].size_bytes == first_total
+    assert plan.archives_needed["arch:mp5"].size_bytes == second_total
+
+    root = tk.Tk()
+    root.geometry("900x640")
+    try:
+        panel = _panel(root)
+        panel.begin(mgr, plan)
+        root.update()
+        batch = first_total + second_total
+        assert panel._file_byte_totals() == (0, batch, True)
+        assert int(panel.pb["value"]) == 0
+
+        panel.on_progress(first_name, TransferStatus.DOWNLOADING, first_done, first_total, "")
+        root.update()
+        first_only = int(round(100 * first_done / first_total))
+        combined = int(round(100 * first_done / batch))
+        assert first_only == 87
+        assert combined != first_only
+        assert combined < first_only
+        assert panel._file_byte_totals() == (first_done, batch, True)
+        assert panel.total_progress_var.get() == (
+            f"Downloading  {_fmt_size(first_done)} / {_fmt_size(batch)} ({combined}%)"
+        )
+        assert int(panel.pb["value"]) == combined
+        assert f"/ {_fmt_size(first_total)} (" not in panel.total_progress_var.get()
+        queued = [row for row in panel._archive_rows if row.archive_name == second_name]
+        assert queued and queued[0].status == TransferStatus.PENDING
+        assert queued[0].bytes_total == second_total
+
+        before = int(panel.pb["value"])
+        panel.on_progress(second_name, TransferStatus.DOWNLOADING, 0, second_total, "")
+        root.update()
+        assert int(panel.pb["value"]) >= before
+        assert panel._file_byte_totals() == (first_done, batch, True)
+
+        # Extraction reports 0 bytes. That must not rewind the first archive.
+        panel.on_progress(first_name, TransferStatus.EXTRACTING, 0, None, "Extracting")
+        root.update()
+        assert panel._file_byte_totals()[0] == first_done
+        assert int(panel.pb["value"]) >= before
+
+        panel.on_progress(first_name, TransferStatus.COMPLETE, first_total, first_total, "")
+        root.update()
+        finished_done = first_total
+        finished_pct = int(round(100 * finished_done / batch))
+        assert finished_pct != 100
+        assert finished_pct > combined
+        assert int(panel.pb["value"]) == finished_pct
+        assert panel.total_progress_var.get() == (
+            f"Downloading  {_fmt_size(finished_done)} / {_fmt_size(batch)} ({finished_pct}%)"
+        )
     finally:
         root.destroy()

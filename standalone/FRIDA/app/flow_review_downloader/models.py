@@ -121,6 +121,8 @@ class SourceFile:
     archive_filename: Optional[str] = None
     archive_member_name: Optional[str] = None
     archive_member_index: Optional[int] = None
+    # Compressed size of the parent ZIP, when known before that archive starts.
+    archive_size_bytes: Optional[int] = None
     # Content hash when known (hex digest); never a signed URL.
     content_hash: Optional[str] = None
     content_hash_algo: Optional[str] = None

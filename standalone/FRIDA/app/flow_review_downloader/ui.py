@@ -1134,7 +1134,13 @@ class _TransferRowWidget:
         if eff_total and eff_total > 0:
             self._known_total = eff_total
             self.bytes_total = eff_total
-        self.bytes_done = max(0, int(done or 0))
+        # Extraction reports 0 and must not rewind a transfer already in progress.
+        # A finished row still counts its full known size, not the last partial chunk.
+        incoming = max(0, int(done or 0))
+        if status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT):
+            self.bytes_done = max(self.bytes_done, incoming, int(self._known_total or 0))
+        else:
+            self.bytes_done = max(self.bytes_done, incoming)
 
         if status in (TransferStatus.COMPLETE, TransferStatus.ALREADY_PRESENT):
             self._stop_indeterminate()
@@ -1533,8 +1539,8 @@ class EmbeddedDownloadsPanel(ttk.Frame):
 
     # Network bytes for the total bar: each ZIP once, plus direct files.
     # Members of a counted archive are not added again.
-    # `total` is the sum of sizes known so far. It is usable before every item
-    # has reported a size; `known` is true only when every counted row has one.
+    # `total` includes every known size in the batch, including queued archives
+    # that have not started. `known` is true only when every counted row has one.
     def _file_byte_totals(self) -> tuple[int, int, bool]:
         done = 0
         total = 0
@@ -3968,6 +3974,9 @@ class AppController:
                 members = eligible_payload_members(
                     list_zip_members(path, limits), self.settings.allowed_extensions
                 )
+                archive_size = path.stat().st_size if path.is_file() else src.size_bytes
+                if not archive_size or archive_size <= 0:
+                    archive_size = src.size_bytes
                 new_files = [
                     SourceFile(
                         source_id=f"{src.source_id}:m:{m.index}",
@@ -3976,6 +3985,7 @@ class AppController:
                         filename=m.basename,
                         kind=SourceKind.ZIP_MEMBER,
                         size_bytes=m.file_size,
+                        archive_size_bytes=archive_size,
                         attachment_id=src.attachment_id,
                         published_file_id=src.published_file_id,
                         download_url=src.download_url,

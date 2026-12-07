@@ -65,6 +65,21 @@ from .settings import AppSettings, manifests_dir, staging_dir
 
 log = logging.getLogger(__name__)
 
+# Compressed size already known for a ZIP member's parent archive, or None.
+def _known_archive_bytes(src: SourceFile) -> Optional[int]:
+    size = src.archive_size_bytes
+    if isinstance(size, int) and size > 0:
+        return size
+    if src.local_path:
+        try:
+            path = Path(src.local_path)
+            if path.is_file():
+                return path.stat().st_size
+        except OSError:
+            return None
+    return None
+
+
 # Callback signature: (item_or_archive_name, TransferStatus, bytes_done, total_bytes, status_msg).
 ProgressCallback = Callable[[str, TransferStatus, int, Optional[int], str], None]
 
@@ -196,18 +211,26 @@ class DownloadManager:
             reserved.append(dest_name)
             items.append(DownloadItem(source=src, destination_name=dest_name, selected=True))
             if src.kind == SourceKind.ZIP_MEMBER and src.archive_source_id:
-                if src.archive_source_id not in archives_needed:
+                archive_size = _known_archive_bytes(src)
+                existing = archives_needed.get(src.archive_source_id)
+                if existing is None:
                     archives_needed[src.archive_source_id] = SourceFile(
                         source_id=src.archive_source_id,
                         asset=src.asset,
                         version=src.version,
                         filename=src.archive_filename or "archive.zip",
                         kind=SourceKind.UNRESOLVED_ZIP,
-                        size_bytes=None,
+                        size_bytes=archive_size,
                         attachment_id=src.attachment_id,
                         published_file_id=src.published_file_id,
                         download_url=src.download_url,
                         local_path=src.local_path,
+                    )
+                elif archive_size and not existing.size_bytes:
+                    from .models import with_source_updates
+
+                    archives_needed[src.archive_source_id] = with_source_updates(
+                        existing, size_bytes=archive_size
                     )
 
         return DownloadPlan(

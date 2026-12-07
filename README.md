@@ -6,7 +6,7 @@
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v30.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.vbs`, and `Uninstall.vbs`.
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v31.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.vbs`, and `Uninstall.vbs`.
 2. Double-click **`Install.vbs`**. A window asks **Install FRIDA**. **YES** continues, **NO** closes without installing. Choose the install folder (the usual folder is already filled in) and watch the progress bar. No console window opens. If auto-detect cannot find Python, the installer asks you to pick `python.exe`, or you can copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe` first.
 3. FRIDA launches when install finishes. A new install opens the first-run wizard (Flow site or Demo mode, project categories, file types, project, user, and destination). An install that already has settings skips that wizard. Later, launch from the Desktop / Start Menu shortcut **FRIDA**.
 

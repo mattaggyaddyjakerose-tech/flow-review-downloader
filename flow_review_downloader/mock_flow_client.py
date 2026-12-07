@@ -519,6 +519,7 @@ def build_mock_source_files(
                             archive_filename=f["filename"],
                             archive_member_name=m.name,
                             archive_member_index=m.index,
+                            archive_size_bytes=path.stat().st_size if path.is_file() else f.get("size"),
                             review_entity_type="Version",
                             review_entity_id=row["id"],
                         )

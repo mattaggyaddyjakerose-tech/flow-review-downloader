@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v30 (v30 = FRIDA App 1.0.20).
-  Automated test suite: 131 passing unit and local-HTTP integration tests.
+  Releases: v11 through v31 (v31 = FRIDA App 1.0.21).
+  Automated test suite: 132 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v30)
+  3) Chronological Version History (v1 through v31)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.20"`.
+                           and `__version__ = "1.0.21"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -1079,4 +1079,18 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   download size is. A custom positive cap still stops the inspect and says
   to set max_decompressed_bytes to 0.
 - Tests: 131 passing.
+================================================================================
+
+[v31 (App 1.0.21) - Total bar counts every queued archive]
+- Version: `__version__ = "1.0.21"`.
+- The DOWNLOADS total matched only the archive that was already moving.
+  With the first ZIP at 475.0 MB / 547.2 MB (87%) and a second ZIP still
+  Queued, the total showed that same 87%. Starting the second ZIP added its
+  size late, and the total jumped backward.
+- The total is now streamed bytes divided by every known size in the batch.
+  A queued archive whose size is already known is in that denominator before
+  it starts, so the bar is not the first file's percent. Starting the next
+  transfer does not decrease the total. Extraction reporting 0 bytes does
+  not wipe bytes already counted for that archive.
+- Tests: 132 passing.
 ================================================================================

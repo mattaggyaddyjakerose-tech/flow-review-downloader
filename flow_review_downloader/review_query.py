@@ -189,6 +189,11 @@ class ReviewQueryService:
                     non_dir = [m for m in members if not m.is_dir]
                     eligible_idx = {m.index for m in eligible}
                     skipped_members = [m for m in non_dir if m.index not in eligible_idx]
+                    archive_size = (
+                        total_archive_bytes
+                        if total_archive_bytes and total_archive_bytes > 0
+                        else src.size_bytes
+                    )
                     for m in eligible:
                         files.append(
                             SourceFile(
@@ -198,6 +203,7 @@ class ReviewQueryService:
                                 filename=m.basename,
                                 kind=SourceKind.ZIP_MEMBER,
                                 size_bytes=m.file_size,
+                                archive_size_bytes=archive_size,
                                 attachment_id=src.attachment_id,
                                 published_file_id=src.published_file_id,
                                 download_url=src.download_url,
