@@ -92,7 +92,8 @@ class AppSettings:
     # 0 means no archive or file size cap. The old built-in 2 GiB default is not a limit.
     max_archive_bytes: int = 0
     max_archive_members: int = 5000
-    max_decompressed_bytes: int = 8 * 1024 * 1024 * 1024
+    # 0 means no uncompressed-size cap. The old 8 GiB default and a leftover 2 GiB value are not limits.
+    max_decompressed_bytes: int = 0
     max_compression_ratio: float = 100.0
     transfer_concurrency: int = 2
     trusted_network_roots: list[str] = field(default_factory=list)
@@ -161,11 +162,17 @@ class AppSettings:
             settings.first_run_complete = False
         # v24 and earlier saved the built-in 2 GiB cap into every settings file.
         settings.max_archive_bytes = effective_max_archive_bytes(settings.max_archive_bytes)
+        # The old uncompressed default was 8 GiB, and some files still carry the 2 GiB leftover.
+        settings.max_decompressed_bytes = effective_max_decompressed_bytes(
+            settings.max_decompressed_bytes
+        )
         return settings
 
 
 # The cap FRIDA used to write into settings.json without the user choosing it.
 LEGACY_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+# The uncompressed cap FRIDA used to apply without the user choosing it.
+LEGACY_MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024 * 1024
 
 
 # 0, a negative value, and the old 2 GiB default mean "do not limit file size".
@@ -177,6 +184,19 @@ def effective_max_archive_bytes(limit: Optional[int]) -> int:
     except (TypeError, ValueError):
         return 0
     if value <= 0 or value == LEGACY_MAX_ARCHIVE_BYTES:
+        return 0
+    return value
+
+
+# 0, a negative value, the old 2 GiB leftover, and the old 8 GiB default mean no uncompressed cap.
+def effective_max_decompressed_bytes(limit: Optional[int]) -> int:
+    if limit is None:
+        return 0
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0 or value in (LEGACY_MAX_ARCHIVE_BYTES, LEGACY_MAX_DECOMPRESSED_BYTES):
         return 0
     return value
 

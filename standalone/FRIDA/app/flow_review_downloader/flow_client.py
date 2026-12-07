@@ -1437,7 +1437,8 @@ class LiveFlowClient(FlowClient):
         if local_path and not force_refresh and Path(local_path).is_file():
             return local_path, url
 
-        if not url and (source.attachment_id or source.published_file_id):
+        # A file:// studio link is not a download. Look up the Flow attachment anyway.
+        if not _is_http_url(url) and (source.attachment_id or source.published_file_id):
             sg = self._require()
             if source.attachment_id:
                 att = sg.find_one(
@@ -1447,7 +1448,11 @@ class LiveFlowClient(FlowClient):
                 )
                 if att:
                     this_file = att.get("this_file") or {}
-                    url = str(this_file.get("url") or "").strip() or None
+                    candidate = str(this_file.get("url") or "").strip() or None
+                    remote = self._attachment_http_url(
+                        sg, {"type": "Attachment", "id": int(source.attachment_id)}
+                    )
+                    url = remote or (_is_http_url(candidate) and candidate) or candidate or url
                     if not local_path:
                         local_path = (
                             str(
@@ -1457,7 +1462,7 @@ class LiveFlowClient(FlowClient):
                             ).strip()
                             or None
                         )
-            if not url and source.published_file_id:
+            if not _is_http_url(url) and source.published_file_id:
                 pf = sg.find_one(
                     "PublishedFile",
                     [["id", "is", source.published_file_id]],
@@ -1465,17 +1470,11 @@ class LiveFlowClient(FlowClient):
                 )
                 if pf:
                     path_info = pf.get("path") or {}
-                    url = str(path_info.get("url") or "").strip() or None
-                    if (
-                        not url
-                        and path_info.get("type") == "Attachment"
-                        and path_info.get("id")
-                        and hasattr(sg, "get_attachment_download_url")
-                    ):
-                        try:
-                            url = sg.get_attachment_download_url(path_info) or None
-                        except Exception:
-                            pass
+                    candidate = str(path_info.get("url") or "").strip() or None
+                    remote = None
+                    if path_info.get("type") == "Attachment" and path_info.get("id"):
+                        remote = self._attachment_http_url(sg, path_info)
+                    url = remote or (_is_http_url(candidate) and candidate) or candidate or url
                     if not local_path:
                         local_path = (
                             str(
@@ -1645,6 +1644,62 @@ class LiveFlowClient(FlowClient):
                     continue
             raise FlowError(f"Local path is outside trusted roots: {path}")
 
+    # Ask Flow for an https attachment URL. A file:// result is ignored.
+    def _attachment_http_url(self, sg, attachment: dict) -> Optional[str]:
+        if sg is None or not hasattr(sg, "get_attachment_download_url"):
+            return None
+        try:
+            fresh = sg.get_attachment_download_url(attachment) or None
+        except Exception as exc:
+            log.debug("Flow attachment URL lookup failed: %s", exc)
+            return None
+        if _is_http_url(fresh):
+            return str(fresh).strip()
+        return None
+
+    # Download an uploaded Flow attachment when the stored link is only a studio file:// path.
+    def _save_flow_attachment(self, source: SourceFile, dest: Path) -> bool:
+        sg = self._sg
+        if sg is None or not hasattr(sg, "download_attachment"):
+            return False
+        attachment = None
+        if source.attachment_id:
+            attachment = {"type": "Attachment", "id": int(source.attachment_id)}
+        elif source.published_file_id:
+            try:
+                pf = sg.find_one(
+                    "PublishedFile",
+                    [["id", "is", source.published_file_id]],
+                    ["id", "path"],
+                )
+            except Exception as exc:
+                log.debug("PublishedFile lookup failed during inspect: %s", exc)
+                pf = None
+            path_info = (pf or {}).get("path") or {}
+            if path_info.get("type") == "Attachment" and path_info.get("id"):
+                attachment = {"type": "Attachment", "id": int(path_info["id"])}
+        if attachment is None:
+            return False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            sg.download_attachment(attachment, file_path=str(dest))
+        except TypeError:
+            try:
+                sg.download_attachment(attachment_id=attachment["id"], file_path=str(dest))
+            except Exception as exc:
+                log.debug("Flow attachment download failed: %s", exc)
+                return False
+        except Exception as exc:
+            log.debug("Flow attachment download failed: %s", exc)
+            if dest.exists() and dest.stat().st_size == 0:
+                dest.unlink()
+            return False
+        if dest.is_file() and dest.stat().st_size > 0:
+            return True
+        if dest.exists():
+            dest.unlink()
+        return False
+
     # Copy from trusted local storage or download over HTTPS (with Flow auth cookies & 403 URL refresh).
     # References: download_manager.http_fetch_to_path(), _build_http_opener().
     def download_attachment_to(
@@ -1662,15 +1717,20 @@ class LiveFlowClient(FlowClient):
             shutil.copy2(path, dest)
             return dest
 
-        if not url:
+        if not _is_http_url(url):
+            if self._save_flow_attachment(source, dest):
+                return dest
             if local_path:
                 raise FlowError(f"Local studio path not accessible from this PC: {local_path}")
-            raise FlowError(f"No downloadable URL for source {source.source_id}")
-
-        if url.lower().startswith("file://"):
-            if local_path:
-                raise FlowError(f"Local studio path not accessible from this PC: {local_path}")
-            raise FlowError(f"Source is a local-only file link not accessible from this PC: {url}")
+            if url:
+                raise FlowError(
+                    "Source is a local-only file link not accessible from this PC: "
+                    f"{url}. Flow did not return a downloadable copy of this archive."
+                )
+            raise FlowError(
+                f"No downloadable URL for source {source.source_id}. "
+                "Refresh Preview after signing in, then try Inspect ZIP again."
+            )
 
         hosts = self._approved_hosts()
         try:
@@ -1706,6 +1766,11 @@ class LiveFlowClient(FlowClient):
     # Launch or bring forward local Autodesk Flow Create using the configured path.
     def launch_create(self) -> tuple[bool, str]:
         return launch_flow_create(self.settings.create_launch_path)
+
+
+# True when the link can be fetched over HTTP. file:// studio paths are not remote downloads.
+def _is_http_url(url: Optional[str]) -> bool:
+    return bool(url) and str(url).lower().startswith(("http://", "https://"))
 
 
 # Probe whether a loopback TCP port (such as Flow Create's port 9006) is already listening.

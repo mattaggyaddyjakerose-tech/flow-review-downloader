@@ -59,7 +59,7 @@ from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from . import APP_NAME, __version__
-from .archive_service import eligible_payload_members, list_zip_members
+from .archive_service import ArchiveLimits, eligible_payload_members, list_zip_members
 from .autodesk_auth import (
     AutodeskAuthCancelled,
     AutodeskAuthError,
@@ -2689,15 +2689,16 @@ class AppController:
         self.tree.bind("<space>", self._toggle_focused)
         ttk.Label(upper, textvariable=self.summary_var).pack(anchor=tk.W, pady=2)
 
-        self._extras_frame = ttk.Frame(upper)
-        self._extras_frame.pack(fill=tk.X)
-
         self.downloads = EmbeddedDownloadsPanel(
             self.downloads_frame,
             on_file_event=self._on_file_landed,
             on_open_state=self._set_open_folder_ready,
         )
         self.downloads.pack(fill=tk.BOTH, expand=True)
+        # Unresolved archives are rare. Keep them under DOWNLOADS, not between the table and it.
+        self._extras_frame = ttk.Frame(self.preview_view)
+        self._extras_frame.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._inspect_busy: set[str] = set()
         self._sync_action_widths()
 
     # Checkboxes for the Flow asset categories Preview is allowed to list.
@@ -3744,7 +3745,11 @@ class AppController:
         self._inspect_buttons = []
         if not self.preview or not self.preview.unresolved_archives:
             return
-        box = ttk.LabelFrame(self._extras_frame, text="Unresolved ZIP archives (click Inspect ZIP...)")
+        box = ttk.LabelFrame(
+            self._extras_frame,
+            text="Unresolved ZIP archives (click Inspect ZIP...)",
+            style="Downloads.TLabelframe",
+        )
         box.pack(fill=tk.X, pady=4)
         for src in self.preview.unresolved_archives:
             row = ttk.Frame(box)
@@ -3919,25 +3924,50 @@ class AppController:
         self._apply_sort()
         self._rebuild_tree()
 
-    # Download one unresolved ZIP into staging (with consent) and add its eligible members to the table.
+    # Download one unresolved ZIP into staging and add its eligible members to the table.
     def _inspect_zip(self, src: SourceFile) -> None:
-        if not messagebox.askyesno(
-            APP_NAME,
-            "Inspecting this ZIP copies the archive to temporary storage so its members can be listed. "
-            "Nothing is written to the review folder yet.\n\nProceed?",
-            parent=self.root,
-        ):
-            return
-        from .settings import staging_dir
+        try:
+            self._start_zip_inspect(src)
+        except Exception as exc:
+            log.exception("Inspect ZIP click failed")
+            self._inspect_busy.discard(src.source_id)
+            self.status_var.set(f"Inspect failed: {exc}")
+            messagebox.showerror(APP_NAME, f"Inspect failed:\n{exc}", parent=self.root)
 
+    # Begin listing one archive. A click always updates the status line, then lists or shows an error.
+    def _start_zip_inspect(self, src: SourceFile) -> None:
+        if src.source_id in self._inspect_busy:
+            self.status_var.set(f"Already inspecting {src.filename}.")
+            return
+        if self.client is None:
+            self.status_var.set("Inspect failed: sign in to Flow, then refresh Preview.")
+            messagebox.showerror(
+                APP_NAME,
+                "Inspect failed:\nSign in to Flow and refresh Preview, then try Inspect ZIP again.",
+                parent=self.root,
+            )
+            return
+        from .settings import effective_max_archive_bytes, effective_max_decompressed_bytes, staging_dir
+
+        self._inspect_busy.add(src.source_id)
+        self.status_var.set(f"Inspecting {src.filename}. Downloading the archive so its files can be listed.")
+        self.root.update_idletasks()
         staging = staging_dir(self.app_data_dir) / "inspect"
         staging.mkdir(parents=True, exist_ok=True)
         target = staging / f"{src.source_id.replace(':', '_')}.zip"
+        limits = ArchiveLimits(
+            max_archive_bytes=effective_max_archive_bytes(self.settings.max_archive_bytes),
+            max_members=self.settings.max_archive_members,
+            max_decompressed_bytes=effective_max_decompressed_bytes(self.settings.max_decompressed_bytes),
+            max_compression_ratio=self.settings.max_compression_ratio,
+        )
 
         def worker() -> None:
             try:
                 path = self.client.download_attachment_to(src, target)
-                members = eligible_payload_members(list_zip_members(path), self.settings.allowed_extensions)
+                members = eligible_payload_members(
+                    list_zip_members(path, limits), self.settings.allowed_extensions
+                )
                 new_files = [
                     SourceFile(
                         source_id=f"{src.source_id}:m:{m.index}",
@@ -3962,13 +3992,20 @@ class AppController:
                 self.root.after(0, lambda s=src, p=path, nf=new_files: self._inspect_done(s, p, nf))
             except Exception as exc:
                 log.exception("ZIP inspection failed")
-                err_msg = str(exc)
-                self.root.after(0, lambda m=err_msg: messagebox.showerror(APP_NAME, f"Inspect failed:\n{m}", parent=self.root))
+                err_msg = str(exc) or exc.__class__.__name__
+                self.root.after(0, lambda m=err_msg, s=src: self._inspect_failed(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # Surface an inspect failure on the status line and in a dialog. Never leave the click silent.
+    def _inspect_failed(self, src: SourceFile, message: str) -> None:
+        self._inspect_busy.discard(src.source_id)
+        self.status_var.set(f"Inspect failed: {message}")
+        messagebox.showerror(APP_NAME, f"Inspect failed:\n{message}", parent=self.root)
+
     # Merge manually inspected ZIP members into the table and remember the staged archive.
     def _inspect_done(self, src: SourceFile, path: Path, new_files: list[SourceFile]) -> None:
+        self._inspect_busy.discard(src.source_id)
         self._inspected_archives[src.archive_source_id or src.source_id] = path
         if self.preview is not None:
             self.preview.unresolved_archives = [
@@ -3983,6 +4020,13 @@ class AppController:
         self._rebuild_extras()
         self._rebuild_tree()
         self.status_var.set(f"Found {len(new_files)} eligible file(s) in {src.filename}")
+        if not new_files:
+            allowed = ", ".join(self.settings.allowed_extensions) or ".mb, .spp"
+            messagebox.showinfo(
+                APP_NAME,
+                f"{src.filename} was listed, but it has no files FRIDA can download ({allowed}).",
+                parent=self.root,
+            )
 
     # Play the FETCH cue and run the checked files into the embedded Downloads pane. No confirmation dialog.
     def _download(self) -> None:

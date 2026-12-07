@@ -59,7 +59,8 @@ class ArchiveLimits:
     # 0 means the compressed archive may be any size, including multi-GB ZIP64.
     max_archive_bytes: int = 0
     max_members: int = 5000
-    max_decompressed_bytes: int = 8 * 1024 * 1024 * 1024
+    # 0 means uncompressed members may be any size. 2 GiB and the old 8 GiB default are not limits.
+    max_decompressed_bytes: int = 0
     max_compression_ratio: float = 100.0
 
 
@@ -382,6 +383,7 @@ def list_zip_members(
             )
         total_uncompressed = 0
         members: list[ZipMemberInfo] = []
+        uncompressed_cap = _effective_uncompressed_cap(limits.max_decompressed_bytes)
         for idx, info in enumerate(infos):
             if info.flag_bits & 0x1:
                 raise ArchiveError(
@@ -394,9 +396,11 @@ def list_zip_members(
                 # Keep unsafe names in the member list with empty basename so callers can log exclusions.
                 basename = ""
             total_uncompressed += max(0, info.file_size)
-            if total_uncompressed > limits.max_decompressed_bytes:
+            if uncompressed_cap > 0 and total_uncompressed > uncompressed_cap:
                 raise ArchiveError(
-                    "Archive uncompressed size exceeds configured limit"
+                    "Archive uncompressed size exceeds configured limit "
+                    f"({uncompressed_cap} bytes). Set max_decompressed_bytes to 0 for no limit, "
+                    "then inspect the archive again."
                 )
             if info.compress_size > 0 and info.file_size > 0:
                 ratio = info.file_size / max(1, info.compress_size)
@@ -477,6 +481,7 @@ def extract_selected_members(
 
     destination_dir.mkdir(parents=True, exist_ok=True)
     written: list[tuple[int, Path]] = []
+    uncompressed_cap = _effective_uncompressed_cap(limits.max_decompressed_bytes)
 
     with zipfile.ZipFile(archive, "r") as zf:
         infos = zf.infolist()
@@ -523,8 +528,12 @@ def extract_selected_members(
                         if not chunk:
                             break
                         bytes_written += len(chunk)
-                        if bytes_written > limits.max_decompressed_bytes:
-                            raise ArchiveError("Decompressed size limit exceeded")
+                        if uncompressed_cap > 0 and bytes_written > uncompressed_cap:
+                            raise ArchiveError(
+                                "Decompressed size exceeds configured limit "
+                                f"({uncompressed_cap} bytes). Set max_decompressed_bytes to 0 "
+                                "for no limit, then download again."
+                            )
                         out.write(chunk)
                         if progress:
                             progress(final_name, bytes_written, info.file_size)
@@ -541,6 +550,13 @@ def extract_selected_members(
                         pass
                 raise
     return written
+
+
+# 0, the leftover 2 GiB value, and the old 8 GiB default mean there is no uncompressed cap.
+def _effective_uncompressed_cap(limit: Optional[int]) -> int:
+    from .settings import effective_max_decompressed_bytes
+
+    return effective_max_decompressed_bytes(limit)
 
 
 # Open a Path, raw bytes, or seekable BinaryIO as a zipfile.ZipFile and track ownership for cleanup.

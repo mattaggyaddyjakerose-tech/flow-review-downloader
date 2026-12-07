@@ -810,3 +810,49 @@ def test_download_manager_emits_per_file_progress_and_stops_on_non_transient(tmp
     assert attempts["bad.mb"] == 1  # Non-transient HTML error did not waste retries
     assert ("ok.mb", TransferStatus.COMPLETE) in events
     assert ("bad.mb", TransferStatus.FAILED) in events
+
+
+# A file:// link that still has a Flow attachment id must download, not stop as local-only.
+def test_file_link_with_attachment_downloads_from_flow(tmp_path: Path):
+    from flow_review_downloader.models import AssetRef, SourceFile, VersionRef
+
+    settings = AppSettings(site_url="https://example.shotgrid.autodesk.com", demo_mode=False)
+    client = LiveFlowClient(settings)
+    payload = b"PK\x03\x04remote-zip"
+
+    class _SG:
+        def find_one(self, entity, filters, fields):
+            return {
+                "id": 42,
+                "this_file": {"url": "file:///Z:/studio/pack.zip", "name": "pack.zip"},
+                "path": {"url": "file:///Z:/studio/pack.zip"},
+            }
+
+        def get_attachment_download_url(self, attachment):
+            return "https://example.shotgrid.autodesk.com/file_serve/attachment/42"
+
+        def download_attachment(self, attachment, file_path=None, **kwargs):
+            Path(file_path).write_bytes(payload)
+
+    client._sg = _SG()
+    src = SourceFile(
+        source_id="att:42",
+        asset=AssetRef(id=1, code="Hero", name="Hero", category="Characters"),
+        version=VersionRef(id=2, code="v001", name="v001"),
+        filename="pack.zip",
+        kind=SourceKind.UNRESOLVED_ZIP,
+        download_url="file:///Z:/studio/pack.zip",
+        attachment_id=42,
+    )
+    _local, url = client._resolve_download_target(src)
+    assert url is not None
+    assert url.startswith("https://")
+
+    # When Flow has no https URL, the attachment API still saves the archive.
+    class _APIOnly(_SG):
+        def get_attachment_download_url(self, attachment):
+            return None
+
+    client._sg = _APIOnly()
+    out = client.download_attachment_to(src, tmp_path / "pack.zip")
+    assert out.read_bytes() == payload

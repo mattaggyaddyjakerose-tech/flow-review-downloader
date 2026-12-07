@@ -19,6 +19,7 @@ from flow_review_downloader.archive_service import (
     archive_download_block_reason,
     copy_archive_to_staging,
     extract_selected_members,
+    list_zip_members,
 )
 from flow_review_downloader.models import (
     AssetRef,
@@ -29,7 +30,12 @@ from flow_review_downloader.models import (
     SourceKind,
     VersionRef,
 )
-from flow_review_downloader.settings import LEGACY_MAX_ARCHIVE_BYTES, AppSettings
+from flow_review_downloader.settings import (
+    LEGACY_MAX_ARCHIVE_BYTES,
+    LEGACY_MAX_DECOMPRESSED_BYTES,
+    AppSettings,
+    effective_max_decompressed_bytes,
+)
 
 MP5 = "MP5_Slasher_Mags_FinalDelivery_01.zip"
 MP5_BYTES = 2895984360
@@ -72,6 +78,35 @@ def test_default_and_legacy_settings_allow_multigig_archives():
     assert archive_download_block_reason(MP5_BYTES, None, MP5) == ""
     custom = AppSettings.from_dict({"max_archive_bytes": 1024})
     assert custom.max_archive_bytes == 1024
+
+
+# Uncompressed size follows the same unlimited policy as the download cap.
+def test_uncompressed_limit_is_unlimited_by_default(tmp_path: Path):
+    assert AppSettings().max_decompressed_bytes == 0
+    assert ArchiveLimits().max_decompressed_bytes == 0
+    assert effective_max_decompressed_bytes(0) == 0
+    assert effective_max_decompressed_bytes(LEGACY_MAX_ARCHIVE_BYTES) == 0
+    assert effective_max_decompressed_bytes(LEGACY_MAX_DECOMPRESSED_BYTES) == 0
+    assert effective_max_decompressed_bytes(None) == 0
+    loaded = AppSettings.from_dict(
+        {
+            "max_decompressed_bytes": LEGACY_MAX_DECOMPRESSED_BYTES,
+            "max_archive_bytes": LEGACY_MAX_ARCHIVE_BYTES,
+        }
+    )
+    assert loaded.max_decompressed_bytes == 0
+    assert AppSettings.from_dict({"max_decompressed_bytes": 4096}).max_decompressed_bytes == 4096
+
+    archive = tmp_path / "wide.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("hero.mb", b"mb-bytes")
+    assert list_zip_members(archive, ArchiveLimits(max_decompressed_bytes=0))
+    assert list_zip_members(archive, ArchiveLimits(max_decompressed_bytes=LEGACY_MAX_ARCHIVE_BYTES))
+    assert list_zip_members(
+        archive, ArchiveLimits(max_decompressed_bytes=LEGACY_MAX_DECOMPRESSED_BYTES)
+    )
+    with pytest.raises(ArchiveError, match="uncompressed size exceeds configured limit"):
+        list_zip_members(archive, ArchiveLimits(max_decompressed_bytes=1))
 
 
 # Content-Range totals above 2 GiB and 4 GiB stay full Python integers.

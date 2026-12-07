@@ -182,6 +182,85 @@ def test_inspect_zip_aligns_with_tree(tmp_path: Path):
         assert len(app._inspect_buttons) == 1
         assert abs(_right(app._inspect_buttons[0]) - _right(app.tree)) <= 6
         assert _right(app._inspect_buttons[0]) <= _right(app.tree_scroll) + 2
+        assert app._extras_frame.winfo_rooty() > app.downloads_frame.winfo_rooty()
+        box = app._extras_frame.winfo_children()[0]
+        assert str(box.cget("style")) == "Downloads.TLabelframe"
+        font = str(ttk.Style(root).lookup("Downloads.TLabelframe.Label", "font")).lower()
+        assert "bold" in font
+    finally:
+        root.destroy()
+
+
+# Inspect ZIP lists members, and a failed click always leaves a visible error.
+def test_inspect_zip_lists_members_or_shows_an_error(tmp_path: Path, monkeypatch):
+    import zipfile
+    from tkinter import messagebox
+
+    import flow_review_downloader.ui as ui_mod
+
+    archive = tmp_path / "pack.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("hero.mb", b"mb")
+
+    class _Immediate:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    class _Client:
+        def download_attachment_to(self, source, dest, progress=None, cancel_check=None):
+            dest.write_bytes(archive.read_bytes())
+            return dest
+
+    class _Broken:
+        def download_attachment_to(self, source, dest, progress=None, cancel_check=None):
+            raise RuntimeError(
+                "Source is a local-only file link not accessible from this PC: file:///Z:/pack.zip"
+            )
+
+    errors: list[str] = []
+    monkeypatch.setattr(ui_mod.threading, "Thread", _Immediate)
+    monkeypatch.setattr(
+        messagebox,
+        "showerror",
+        lambda title, message, **kwargs: errors.append(message),
+    )
+    monkeypatch.setattr(messagebox, "showinfo", lambda *args, **kwargs: None)
+
+    root, app = _open_preview(tmp_path)
+    try:
+        src = _source("Prop", "pack.zip", "zip:1", 1024, kind=SourceKind.UNRESOLVED_ZIP)
+        app.preview = PreviewResult(
+            project=ProjectInfo(id=1, name="Valor"),
+            reviewer=ReviewerInfo(id=2, name="Alex"),
+            review_date_label="04Dec2026",
+            destination=str(tmp_path),
+            unresolved_archives=[src],
+        )
+        app.settings.max_decompressed_bytes = 8 * 1024 * 1024 * 1024
+        app.client = _Client()
+        app._inspect_zip(src)
+        root.update()
+        assert any(row.filename == "hero.mb" for row in app._rows)
+        assert "Found 1 eligible" in app.status_var.get()
+        assert errors == []
+
+        missing = _source("Prop", "studio.zip", "zip:2", 1024, kind=SourceKind.UNRESOLVED_ZIP)
+        app.client = _Broken()
+        app._inspect_zip(missing)
+        root.update()
+        assert errors
+        assert "not accessible" in errors[-1]
+        assert app.status_var.get().startswith("Inspect failed:")
+
+        app.client = None
+        app._inspect_zip(missing)
+        root.update()
+        assert "Sign in to Flow" in errors[-1]
+        assert "Inspect failed" in app.status_var.get()
     finally:
         root.destroy()
 
