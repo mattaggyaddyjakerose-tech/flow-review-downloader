@@ -28,7 +28,7 @@ MB = 1024 * 1024
 GB = 1024 * 1024 * 1024
 
 
-def _file(asset: str, filename: str, source_id: str, size: int, **extra) -> SourceFile:
+def _file(asset: str, filename: str, source_id: str, size: int | None, **extra) -> SourceFile:
     return SourceFile(
         source_id=source_id,
         asset=AssetRef(id=1, code=asset, name=asset, category="Weapons"),
@@ -267,5 +267,106 @@ def test_finished_with_errors_replaces_the_downloading_readout(tmp_path: Path):
         root.update()
         assert panel.total_progress_var.get().startswith("Cancelled")
         assert "Downloading" not in panel.total_progress_var.get()
+    finally:
+        root.destroy()
+
+
+# The total bar fills as soon as any archive size is known, not when the last one arrives.
+def test_total_bar_advances_before_the_last_archive_size_is_known(tmp_path: Path):
+    first_name = "Archive_One.zip"
+    second_name = "Archive_Two.zip"
+    third_name = "Archive_Three.zip"
+    first_total = 547 * MB + int(0.2 * MB)
+    second_total = int(2.70 * GB)
+    third_total = int(3.69 * GB)
+    second_done = 245 * MB
+    assert _fmt_size(first_total) == "547.2 MB"
+    assert _fmt_size(second_done) == "245.0 MB"
+    assert _fmt_size(second_total) == "2.70 GB"
+    assert _fmt_size(third_total) == "3.69 GB"
+
+    def member(name: str, archive: str, source_id: str) -> SourceFile:
+        return _file(
+            "Weapon",
+            name,
+            source_id,
+            2 * MB,
+            kind=SourceKind.ZIP_MEMBER,
+            archive_filename=archive,
+            archive_source_id=source_id,
+        )
+
+    first = _file("Weapon", first_name, "arch:1", None, kind=SourceKind.UNRESOLVED_ZIP)
+    second = _file("Weapon", second_name, "arch:2", None, kind=SourceKind.UNRESOLVED_ZIP)
+    third = _file("Weapon", third_name, "arch:3", None, kind=SourceKind.UNRESOLVED_ZIP)
+    files = [
+        member("one.mb", first_name, "mem:1"),
+        member("two.mb", second_name, "mem:2"),
+        member("three.mb", third_name, "mem:3"),
+    ]
+
+    root = tk.Tk()
+    root.geometry("900x640")
+    try:
+        panel = _panel(root)
+        panel.begin(
+            None,
+            _plan(
+                tmp_path,
+                files,
+                {"arch:1": first, "arch:2": second, "arch:3": third},
+            ),
+        )
+        root.update()
+        assert int(panel.pb["value"]) == 0
+
+        panel.on_progress(second_name, TransferStatus.DOWNLOADING, second_done, second_total, "")
+        root.update()
+        early_done = second_done
+        early_total = second_total
+        early_pct = int(round(100 * early_done / early_total))
+        assert early_pct > 0
+        assert panel.total_progress_var.get() == (
+            f"Downloading  {_fmt_size(early_done)} / {_fmt_size(early_total)} ({early_pct}%)"
+        )
+        assert int(panel.pb["value"]) == early_pct
+        assert panel.total_progress_var.get() != f"Downloading  ({_fmt_size(early_done)})"
+
+        panel.on_progress(first_name, TransferStatus.COMPLETE, first_total, first_total, "")
+        root.update()
+        mid_done = first_total + second_done
+        mid_total = first_total + second_total
+        mid_pct = int(round(100 * mid_done / mid_total))
+        assert _fmt_size(mid_done) == "792.2 MB"
+        assert mid_pct > 0
+        assert panel._file_byte_totals()[2] is False
+        assert panel.total_progress_var.get() == (
+            f"Downloading  {_fmt_size(mid_done)} / {_fmt_size(mid_total)} ({mid_pct}%)"
+        )
+        assert int(panel.pb["value"]) == mid_pct
+        assert "/" in panel.total_progress_var.get()
+
+        further = second_done + 100 * MB
+        panel.on_progress(second_name, TransferStatus.DOWNLOADING, further, second_total, "")
+        root.update()
+        grown_done = first_total + further
+        grown_pct = int(round(100 * grown_done / mid_total))
+        assert int(panel.pb["value"]) == grown_pct
+        assert grown_pct > mid_pct
+
+        third_done = int(1.70 * GB)
+        assert _fmt_size(third_done) == "1.70 GB"
+        panel.on_progress(second_name, TransferStatus.COMPLETE, second_total, second_total, "")
+        panel.on_progress(third_name, TransferStatus.DOWNLOADING, third_done, third_total, "")
+        root.update()
+        final_done = first_total + second_total + third_done
+        final_total = first_total + second_total + third_total
+        final_pct = int(round(100 * final_done / final_total))
+        assert panel.total_progress_var.get() == (
+            f"Downloading  {_fmt_size(final_done)} / {_fmt_size(final_total)} ({final_pct}%)"
+        )
+        assert int(panel.pb["value"]) == final_pct
+        assert panel._file_byte_totals()[2] is True
+        assert _fmt_size(2 * MB * 3) not in panel.total_progress_var.get()
     finally:
         root.destroy()

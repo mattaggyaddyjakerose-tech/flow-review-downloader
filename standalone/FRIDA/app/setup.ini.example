@@ -1,4 +1,4 @@
-# FRIDA optional Python override (v28)
+# FRIDA optional Python override (v29)
 # Purpose:
 #   Tells Install which python.exe to use when automatic detection picks the
 #   wrong interpreter or finds none. Copy this file to setup.ini in the same

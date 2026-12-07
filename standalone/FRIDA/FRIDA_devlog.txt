@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v28 (v28 = FRIDA App 1.0.18).
-  Automated test suite: 127 passing unit and local-HTTP integration tests.
+  Releases: v11 through v29 (v29 = FRIDA App 1.0.19).
+  Automated test suite: 128 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v28)
+  3) Chronological Version History (v1 through v29)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.18"`.
+                           and `__version__ = "1.0.19"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -1043,4 +1043,19 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   After a successful sign-in, FRIDA reloads that site's live sg_asset_type
   list so Next can continue.
 - Tests: 127 passing.
+================================================================================
+
+[v29 (App 1.0.19) - Total bar moves before the last size is known]
+- Version: `__version__ = "1.0.19"`.
+- v28 install and setup sign-in were confirmed on Windows.
+- The DOWNLOADS total stayed empty until the last archive reported a size.
+  With one ZIP complete (547.2 MB) and another at 245.0 MB / 2.70 GB, the
+  top line said "Downloading (792.2 MB)" and the green total bar stayed gray.
+  It only filled once the last archive's size arrived (4.94 GB / 6.92 GB).
+- Any known file or archive size now joins the total denominator immediately.
+  The bar is streamed bytes divided by that partial total, and it moves on
+  every chunk. A later unknown size no longer hides the denominator. If bytes
+  are moving and no size is known yet, the total bar is indeterminate instead
+  of stuck at 0.
+- Tests: 128 passing.
 ================================================================================

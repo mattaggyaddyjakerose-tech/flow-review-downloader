@@ -1228,6 +1228,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self._rows_by_source_id: dict[str, _TransferRowWidget] = {}
         self._done_flag = False
         self._running = False
+        self._total_indeterminate = False
 
         # Totals row and bar. Pad them at runtime so both edges match the file bars.
         self._totals = ttk.Frame(self)
@@ -1285,6 +1286,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             self.pb.stop()
         except tk.TclError:
             pass
+        self._total_indeterminate = False
         self.pb.configure(mode="determinate", maximum=100)
         self.pb["value"] = 0
         self.total_progress_var.set("")
@@ -1302,6 +1304,11 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         total_files = len(plan.items)
         self.current_var.set(f"Downloading {total_files} file(s)...")
         self.status_var.set(f"0 / {total_files} complete" if total_files else "Starting...")
+        try:
+            self.pb.stop()
+        except tk.TclError:
+            pass
+        self._total_indeterminate = False
         self.pb.configure(mode="determinate", maximum=100)
         self.pb["value"] = 0
         self._notify_open_state()
@@ -1487,6 +1494,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             self.pb.stop()
         except tk.TclError:
             pass
+        self._total_indeterminate = False
         self.pb.configure(mode="determinate", maximum=100)
         self.current_var.set("Finished" if summary.failed_count == 0 else "Finished with errors")
         self.status_var.set(
@@ -1507,6 +1515,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             self.pb.stop()
         except tk.TclError:
             pass
+        self._total_indeterminate = False
         self.current_var.set("Download failed")
         self.status_var.set(str(exc))
         self.total_progress_var.set("Download failed")
@@ -1522,6 +1531,8 @@ class EmbeddedDownloadsPanel(ttk.Frame):
 
     # Network bytes for the total bar: each ZIP once, plus direct files.
     # Members of a counted archive are not added again.
+    # `total` is the sum of sizes known so far. It is usable before every item
+    # has reported a size; `known` is true only when every counted row has one.
     def _file_byte_totals(self) -> tuple[int, int, bool]:
         done = 0
         total = 0
@@ -1563,7 +1574,26 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             return False
         return True
 
+    # Determinate percent, or None while bytes are moving and no size is known yet.
+    def _paint_total_bar(self, percent: Optional[int]) -> None:
+        try:
+            if percent is None:
+                if not self._total_indeterminate:
+                    self.pb.stop()
+                    self.pb.configure(mode="indeterminate")
+                    self.pb.start(14)
+                    self._total_indeterminate = True
+                return
+            if self._total_indeterminate:
+                self.pb.stop()
+                self._total_indeterminate = False
+            self.pb.configure(mode="determinate", maximum=100)
+            self.pb["value"] = percent
+        except tk.TclError:
+            pass
+
     # Paint the total bar from live transfer bytes, including each ZIP as it streams.
+    # A known size joins the denominator immediately. Later archives do not hold the bar at 0.
     def _refresh_total_readout(self) -> None:
         rows = list(self._file_rows)
         if not rows and not self._archive_rows:
@@ -1580,31 +1610,29 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             label = "Complete" if shown <= 0 else f"Complete ({_fmt_size(shown)})"
             self.total_progress_var.set(label)
             self.total_progress_lbl.configure(foreground="#146c43")
-            try:
-                self.pb.configure(mode="determinate", maximum=100)
-                self.pb["value"] = 100
-            except tk.TclError:
-                pass
+            self._paint_total_bar(100)
             return
-        if known and total > 0:
+        if total > 0:
             frac = max(0.0, min(1.0, done / total))
             # Stay under 100 until every file and archive has actually finished.
-            if frac >= 1.0 and not all_success:
+            # An unknown later size must not freeze a full bar either.
+            if frac >= 1.0 and (not all_success or not known):
                 frac = 0.99
             pct = int(round(frac * 100))
+            if pct <= 0 and done > 0:
+                pct = 1
             self.total_progress_var.set(f"Downloading  {_fmt_size(done)} / {_fmt_size(total)} ({pct}%)")
             self.total_progress_lbl.configure(foreground="#1d4ed8")
-            try:
-                self.pb.configure(mode="determinate", maximum=100)
-                self.pb["value"] = pct
-            except tk.TclError:
-                pass
+            self._paint_total_bar(pct)
             return
         if done > 0:
             self.total_progress_var.set(f"Downloading  ({_fmt_size(done)})")
-        else:
-            self.total_progress_var.set("Downloading")
+            self.total_progress_lbl.configure(foreground="#1d4ed8")
+            self._paint_total_bar(None)
+            return
+        self.total_progress_var.set("Downloading")
         self.total_progress_lbl.configure(foreground="#1d4ed8")
+        self._paint_total_bar(0)
 
     # Finished, failed, or cancelled batches must not keep a blue "Downloading" total.
     def _show_terminal_total(self, done: int, total: int, known: bool) -> None:
@@ -1626,9 +1654,11 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             title = "Finished"
             color = "#8a6d3b"
         pct = 0
-        if known and total > 0:
+        if total > 0:
             frac = max(0.0, min(1.0, done / total))
             pct = int(round(frac * 100))
+            if pct <= 0 and done > 0:
+                pct = 1
             text = f"{title}  {_fmt_size(done)} / {_fmt_size(total)}"
         elif done > 0:
             text = f"{title}  ({_fmt_size(done)})"
@@ -1636,11 +1666,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             text = title
         self.total_progress_var.set(text)
         self.total_progress_lbl.configure(foreground=color)
-        try:
-            self.pb.configure(mode="determinate", maximum=100)
-            self.pb["value"] = pct
-        except tk.TclError:
-            pass
+        self._paint_total_bar(pct)
 
     # Inset the total header and bar so they share the file bars' left and right edges.
     def _align_total_bar(self, _event=None) -> None:
