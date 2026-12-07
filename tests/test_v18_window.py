@@ -534,6 +534,9 @@ def test_destination_button_sits_left_of_the_fetch_path(tmp_path: Path):
         assert "Review date:" not in meta_labels
         assert app.today_btn.winfo_rootx() < app.date_entry.winfo_rootx()
         assert app.date_entry.winfo_rootx() < app.folder_btn.winfo_rootx() < app.dest_label.winfo_rootx()
+        date_right = app.date_entry.winfo_rootx() + app.date_entry.winfo_width()
+        assert date_right < app.folder_btn.winfo_rootx()
+        assert abs(app.folder_btn.winfo_rootx() - app.select_all_btn.winfo_rootx()) <= 1
         assert app.folder_btn.cget("text") == "Destination"
         assert "Change folder" not in _mapped_button_texts(app.root)
         expected = review_folder_name(app._parse_date())

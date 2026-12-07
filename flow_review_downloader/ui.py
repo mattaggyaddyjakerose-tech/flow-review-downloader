@@ -2603,12 +2603,15 @@ class AppController:
         ttk.Label(stack, textvariable=self.reviewer_var).grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
         self.today_btn = ttk.Button(stack, text="Today", width=lead, command=self._set_today_and_scan)
         self.today_btn.grid(row=2, column=0, sticky="ew", pady=1)
-        self.date_entry = ttk.Entry(stack, textvariable=self.date_var, width=16)
-        self.date_entry.grid(row=2, column=1, sticky="w", padx=6)
+        # The slot width is set in _align_destination_button so Destination lines up with Select all.
+        self.date_slot = ttk.Frame(stack)
+        self.date_slot.grid(row=2, column=1, sticky="w", padx=(6, 0))
+        self.date_entry = ttk.Entry(self.date_slot, textvariable=self.date_var, width=12)
+        self.date_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.date_entry.bind("<FocusOut>", lambda _e: self._on_date_committed())
         self.date_entry.bind("<Return>", lambda _e: self._on_date_committed())
         self.folder_btn = ttk.Button(stack, text="Destination", command=self._browse_destination)
-        self.folder_btn.grid(row=2, column=2, sticky="w", padx=(8, 0))
+        self.folder_btn.grid(row=2, column=2, sticky="w", padx=(4, 0))
         self.dest_label = ttk.Label(stack, textvariable=self.dest_var)
         self.dest_label.grid(row=2, column=3, sticky="w", padx=6)
 
@@ -3636,11 +3639,61 @@ class AppController:
         except tk.TclError:
             self._align_job = None
 
+    # Pull Destination left so it shares Select all's left edge and stays right of the date.
+    def _align_destination_button(self) -> None:
+        try:
+            if self.current_view != "preview":
+                return
+            if not self.select_all_btn.winfo_ismapped() or not self.folder_btn.winfo_ismapped():
+                return
+            self.root.update_idletasks()
+            parent = self.date_slot.master
+            padx = _pad_pair(self.date_slot.grid_info().get("padx", 0))
+            natural = self.date_slot.winfo_reqwidth() + padx[0] + padx[1]
+            minsize = int(parent.grid_columnconfigure(1)["minsize"])
+            if minsize < natural:
+                minsize = natural
+            last_x = None
+            for _ in range(24):
+                target = self.select_all_btn.winfo_rootx()
+                dest_x = self.folder_btn.winfo_rootx()
+                delta = dest_x - target
+                if delta == 0:
+                    return
+                date_right = self.date_entry.winfo_rootx() + self.date_entry.winfo_width()
+                if delta > 0 and (dest_x == last_x or date_right + 4 > target):
+                    width = int(self.date_entry.cget("width"))
+                    if width <= 8 or (dest_x == last_x and date_right + 4 <= target):
+                        return
+                    self.date_entry.configure(width=width - 1)
+                    self.root.update_idletasks()
+                    natural = self.date_slot.winfo_reqwidth() + padx[0] + padx[1]
+                    minsize = natural
+                    parent.columnconfigure(1, minsize=minsize)
+                    self.root.update_idletasks()
+                    last_x = None
+                    continue
+                if dest_x == last_x:
+                    # Grid rounds minsize, so one pixel of column may take a few steps.
+                    minsize += 2 if delta < 0 else -2
+                    if minsize < natural:
+                        return
+                    parent.columnconfigure(1, minsize=minsize)
+                    self.root.update_idletasks()
+                    continue
+                last_x = dest_x
+                minsize = max(natural, minsize - delta)
+                parent.columnconfigure(1, minsize=minsize)
+                self.root.update_idletasks()
+        except (tk.TclError, ValueError):
+            return
+
     # Line the right-hand buttons and Inspect ZIP up with the Treeview's right border.
     def _align_preview_right_edges(self) -> None:
         self._align_job = None
         if self._aligning or self.current_view != "preview":
             return
+        self._align_destination_button()
         try:
             if not self.tree.winfo_ismapped() or self.tree.winfo_width() <= 1:
                 return
