@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   Purpose:
-    Shows a native dialog: Install FRIDA, YES or NO, then a folder picker
+    Shows a native dialog: Install FRIDA?, YES or NO, then a folder picker
     (default %LOCALAPPDATA%\Programs\FRIDA) and a progress bar. Installs
     FRIDA with an existing workstation Python 3.11+ interpreter (including
     3.14), creates a private .venv, installs pinned dependencies, writes a
@@ -1255,8 +1255,9 @@ function Show-FridaInstaller {
     $form.Controls.Add($welcome)
 
     $picture = New-Object System.Windows.Forms.PictureBox
+    # Bottom of the avatar matches the bottom of YES and NO: 66 + 150 = 180 + 36.
     $picture.Size = New-Object System.Drawing.Size(150, 150)
-    $picture.Location = New-Object System.Drawing.Point(24, 28)
+    $picture.Location = New-Object System.Drawing.Point(24, 66)
     $picture.SizeMode = "Zoom"
     $pngPath = Join-Path $PayloadRoot "assets\FRIDA.png"
     $script:WelcomeImage = $null
@@ -1271,23 +1272,17 @@ function Show-FridaInstaller {
     $welcome.Controls.Add($picture)
 
     $title = New-Object System.Windows.Forms.Label
-    $title.Text = "Install FRIDA"
+    $title.Text = "Install FRIDA?"
     $title.Font = New-Object System.Drawing.Font("Segoe UI", 18, [System.Drawing.FontStyle]::Bold)
     $title.AutoSize = $true
-    $title.Location = New-Object System.Drawing.Point(196, 48)
+    $title.Location = New-Object System.Drawing.Point(196, 86)
     $welcome.Controls.Add($title)
 
     $subtitle = New-Object System.Windows.Forms.Label
     $subtitle.Text = "Flow Review Item Download Assistant"
     $subtitle.AutoSize = $true
-    $subtitle.Location = New-Object System.Drawing.Point(198, 92)
+    $subtitle.Location = New-Object System.Drawing.Point(198, 130)
     $welcome.Controls.Add($subtitle)
-
-    $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = "YES installs FRIDA. NO closes this window."
-    $hint.AutoSize = $true
-    $hint.Location = New-Object System.Drawing.Point(198, 128)
-    $welcome.Controls.Add($hint)
 
     $yes = New-Object System.Windows.Forms.Button
     $yes.Text = "YES"

@@ -9,7 +9,7 @@ This folder is the deliverable you copy to a Windows PC.
 
 1. If the package arrived as a ZIP, right-click it, choose **Properties**, click **Unblock**, then **Extract All**. Do not run Install from inside the ZIP.
 2. Open `FRIDA\`. You should see `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.vbs`, and `Uninstall.vbs`.
-3. Double-click **`Install.vbs`**. The FRIDA window asks **Install FRIDA**. **YES** continues and **NO** exits. Choose the folder, then watch the progress bar. No console window opens.
+3. Double-click **`Install.vbs`**. The FRIDA window asks **Install FRIDA?**. **YES** continues and **NO** exits. Choose the folder, then watch the progress bar. No console window opens.
 4. Use the **FRIDA** Desktop / Start Menu shortcut. A new install opens the first-run wizard before Preview.
 
 No GitHub account, no Cursor, no command line.

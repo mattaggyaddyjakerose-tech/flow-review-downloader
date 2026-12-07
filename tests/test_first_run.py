@@ -15,6 +15,7 @@ Connections:
 from __future__ import annotations
 
 import json
+import re
 import tkinter as tk
 from datetime import date
 from pathlib import Path
@@ -390,6 +391,38 @@ def test_missing_python_dialog_offers_download_and_retry():
     opener = install_ps1.split("function Open-PythonDownloadPage", 1)[1].split("function Browse-ForPython", 1)[0]
     assert "Get-PythonDownloadUrl" in opener
     assert "UseShellExecute = $true" in opener
+
+
+def _winforms_point_size(block: str, name: str) -> tuple[int, int, int, int]:
+    point = re.search(
+        rf"\${name}\.Location = New-Object System\.Drawing\.Point\((\d+), (\d+)\)",
+        block,
+    )
+    size = re.search(
+        rf"\${name}\.Size = New-Object System\.Drawing\.Size\((\d+), (\d+)\)",
+        block,
+    )
+    assert point is not None and size is not None, name
+    return tuple(int(part) for part in (*point.groups(), *size.groups()))
+
+
+# The confirm screen asks Install FRIDA?, drops the YES/NO hint, and lines the avatar up with the buttons.
+def test_install_confirm_lines_the_avatar_up_with_yes_and_no():
+    install_ps1 = (PACKAGE / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
+    assert "YES installs FRIDA. NO closes this window." not in install_ps1
+    welcome = install_ps1.split("$picture = ", 1)[1].split("$location = ", 1)[0]
+    assert '$title.Text = "Install FRIDA?"' in welcome
+    assert '$subtitle.Text = "Flow Review Item Download Assistant"' in welcome
+    assert "$hint" not in welcome
+    assert '$yes.Text = "YES"' in welcome
+    assert '$no.Text = "NO"' in welcome
+    _px, picture_y, _pw, picture_h = _winforms_point_size(welcome, "picture")
+    _yx, yes_y, _yw, yes_h = _winforms_point_size(welcome, "yes")
+    _nx, no_y, _nw, no_h = _winforms_point_size(welcome, "no")
+    assert picture_y + picture_h == yes_y + yes_h == no_y + no_h
+    assert "$script:WelcomePanel.Visible = $false" in install_ps1
+    assert "$script:LocationPanel.Visible = $true" in install_ps1
+    assert "$no.Add_Click({ $script:InstallerForm.Close() })" in install_ps1
 
 
 # The standalone app tree matches the repo package and stays free of junk files.
