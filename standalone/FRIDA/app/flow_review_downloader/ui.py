@@ -25,8 +25,8 @@ Purpose:
     and Open review folder in one shared-width stack, flush with the table.
     Settings' right side is Preview and Save & Preview.
     The OS title bar says FRIDA only. The in-window header is the one full
-    title, with the packaged version beside it.
-    Preview stacks Project, Reviewer, Today, and a Search box beside a square
+    title, with the packaged version at the end.
+    Preview stacks Project, Reviewer, Get Date, and a Search box beside a square
     avatar. Column headers carry a left-side sort indicator. The Downloads
     pane title is bold DOWNLOADS, and its total bar lines up with the file bars.
     Settings has no banner.
@@ -124,9 +124,9 @@ SPI_GETWORKAREA = 0x0030
 # OS title bar. The full product name lives once, in the in-window header.
 WINDOW_TITLE = "FRIDA"
 
-# In-window header. FRIDA is bold; the version and subtitle stay regular weight.
+# In-window header. FRIDA is bold. The version sits at the end of the subtitle.
 WINDOW_TITLE_MARK = "FRIDA"
-WINDOW_TITLE_REST = f" {__version__} - Flow Review Item Download Assistant"
+WINDOW_TITLE_REST = f" - Flow Review Item Download Assistant {__version__}"
 
 # Empty Preview search box. This word is a hint only and is never a filter query.
 SEARCH_PLACEHOLDER = "Search"
@@ -2599,7 +2599,7 @@ class AppController:
         )
         self.open_folder_btn.grid(row=1, column=0, sticky="ew", pady=(6, 0))
 
-        # Four rows. Column 0 is one width so Project, Reviewer, and Today line up.
+        # Four rows. Column 0 is one width so Project, Reviewer, and Get Date line up.
         stack = ttk.Frame(banner)
         stack.pack(side=tk.LEFT, fill=tk.X, expand=True)
         lead = 12
@@ -2609,7 +2609,7 @@ class AppController:
         self.reviewer_btn = ttk.Button(stack, text="Reviewer...", width=lead, command=self._on_reviewer)
         self.reviewer_btn.grid(row=1, column=0, sticky="ew", pady=1)
         ttk.Label(stack, textvariable=self.reviewer_var).grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
-        self.today_btn = ttk.Button(stack, text="Today", width=lead, command=self._set_today_and_scan)
+        self.today_btn = ttk.Button(stack, text="Get Date", width=lead, command=self._set_today_and_scan)
         self.today_btn.grid(row=2, column=0, sticky="ew", pady=1)
         # The slot width is set in _align_destination_button so Destination lines up with Select all.
         self.date_slot = ttk.Frame(stack)
@@ -3698,12 +3698,35 @@ class AppController:
         except (tk.TclError, ValueError):
             return
 
+    # Stretch the date box so its right edge meets the Search box below it.
+    def _align_date_to_search(self) -> None:
+        try:
+            if self.current_view != "preview":
+                return
+            if not self.search_entry.winfo_ismapped() or not self.date_entry.winfo_ismapped():
+                return
+            self.root.update_idletasks()
+            left = self.date_slot.winfo_rootx()
+            search_right = self.search_entry.winfo_rootx() + self.search_entry.winfo_width()
+            # Destination stays on Select all. Do not let the date cross that edge.
+            limit = self.folder_btn.winfo_rootx() - 4
+            right = min(search_right, limit)
+            width = max(48, right - left)
+            height = max(self.date_entry.winfo_reqheight(), self.date_slot.winfo_height(), 1)
+            self.date_slot.pack_propagate(False)
+            self.date_slot.configure(width=width, height=height)
+            self.date_entry.pack_configure(fill=tk.BOTH, expand=True)
+            self.root.update_idletasks()
+        except (tk.TclError, ValueError):
+            return
+
     # Line the right-hand buttons and Inspect ZIP up with the Treeview's right border.
     def _align_preview_right_edges(self) -> None:
         self._align_job = None
         if self._aligning or self.current_view != "preview":
             return
         self._align_destination_button()
+        self._align_date_to_search()
         try:
             if not self.tree.winfo_ismapped() or self.tree.winfo_width() <= 1:
                 return

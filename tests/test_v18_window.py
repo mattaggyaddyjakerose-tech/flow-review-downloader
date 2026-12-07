@@ -532,9 +532,12 @@ def test_destination_button_sits_left_of_the_fetch_path(tmp_path: Path):
             meta_labels.append(str(child.cget("text")))
         assert "Destination:" not in meta_labels
         assert "Review date:" not in meta_labels
+        assert app.today_btn.cget("text") == "Get Date"
         assert app.today_btn.winfo_rootx() < app.date_entry.winfo_rootx()
         assert app.date_entry.winfo_rootx() < app.folder_btn.winfo_rootx() < app.dest_label.winfo_rootx()
         date_right = app.date_entry.winfo_rootx() + app.date_entry.winfo_width()
+        search_right = app.search_entry.winfo_rootx() + app.search_entry.winfo_width()
+        assert abs(date_right - search_right) <= 1
         assert date_right < app.folder_btn.winfo_rootx()
         assert abs(app.folder_btn.winfo_rootx() - app.select_all_btn.winfo_rootx()) <= 1
         assert app.folder_btn.cget("text") == "Destination"
@@ -564,10 +567,10 @@ def test_title_appears_once_with_version(tmp_path: Path):
         hide_titlebar_icon(root)
         assert app.title_frida.cget("text") == "FRIDA"
         assert "bold" in str(app.title_frida.cget("font")).lower()
-        assert app.title_subtitle.cget("text") == f" {__version__} - Flow Review Item Download Assistant"
+        assert app.title_subtitle.cget("text") == f" - Flow Review Item Download Assistant {__version__}"
         assert "bold" not in str(app.title_subtitle.cget("font")).lower()
         header = app.title_frida.cget("text") + app.title_subtitle.cget("text")
-        assert header == f"FRIDA {__version__} - Flow Review Item Download Assistant"
+        assert header == f"FRIDA - Flow Review Item Download Assistant {__version__}"
         assert header.count("Flow Review Item Download Assistant") == 1
         assert app.title_frida.winfo_rootx() < app.nav_preview.winfo_rootx()
         app._show_view("preview")
