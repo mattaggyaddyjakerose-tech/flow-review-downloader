@@ -2032,6 +2032,107 @@ class AutodeskSignInDialog(tk.Toplevel):
 
 # Settings tab contents: demo/live mode, Flow URL, auth, destination, and queue fields.
 # References: AppController._commit_settings(), settings.AppSettings.
+# Inactive and active faces. The Windows vista theme ignores ttk tab colors, so these are painted on tk labels.
+SETTINGS_TAB_IDLE_BG = "#c4c4c4"
+SETTINGS_TAB_ACTIVE_BG = "#ffffff"
+SETTINGS_TAB_EDGE = "#2c2c2c"
+SETTINGS_TAB_PADX = 22
+SETTINGS_TAB_PADY = 8
+SETTINGS_TAB_WIDTH = 16
+
+
+class SettingsNotebook(tk.Frame):
+    """Settings / Exclusions / Diagnostics strip with a heavy border and a distinct active face.
+
+    The public surface matches the ttk.Notebook calls the window tests already use:
+    add, tabs, tab, select, and nametowidget.
+    """
+
+    # Paint the tab rail and leave the selected page to be packed underneath it.
+    def __init__(self, master: tk.Misc) -> None:
+        super().__init__(
+            master,
+            bg=SETTINGS_TAB_ACTIVE_BG,
+            highlightthickness=2,
+            highlightbackground=SETTINGS_TAB_EDGE,
+            highlightcolor=SETTINGS_TAB_EDGE,
+            bd=0,
+        )
+        self._order: list[tk.Widget] = []
+        self._text: dict[str, str] = {}
+        self._faces: dict[str, tk.Label] = {}
+        self._current: Optional[tk.Widget] = None
+        self._bar = tk.Frame(self, bg="#d7d7d7", bd=0, highlightthickness=0)
+        self._bar.pack(side=tk.TOP, fill=tk.X, padx=6, pady=(6, 4))
+
+    # Add one page and show it when it is the first tab.
+    def add(self, child: tk.Widget, text: str = "") -> None:
+        key = str(child)
+        self._order.append(child)
+        self._text[key] = text
+        face = tk.Label(
+            self._bar,
+            text=text,
+            width=SETTINGS_TAB_WIDTH,
+            anchor=tk.CENTER,
+            bg=SETTINGS_TAB_IDLE_BG,
+            fg="#222222",
+            font=("TkDefaultFont", 10, "bold"),
+            padx=SETTINGS_TAB_PADX,
+            pady=SETTINGS_TAB_PADY,
+            bd=2,
+            relief=tk.SOLID,
+            highlightthickness=1,
+            highlightbackground=SETTINGS_TAB_EDGE,
+            cursor="hand2",
+        )
+        face.pack(side=tk.LEFT, padx=(0, 8), pady=2)
+        face.bind("<Button-1>", lambda _event, page=child: self.select(page))
+        self._faces[key] = face
+        if self._current is None:
+            self.select(child)
+
+    # Widget paths, in the order the pages were added.
+    def tabs(self) -> tuple[str, ...]:
+        return tuple(str(page) for page in self._order)
+
+    # Read one tab option. Tests ask for the label text.
+    def tab(self, tab_id: tk.Widget | str, option: Optional[str] = None) -> str:
+        if option != "text":
+            raise tk.TclError(f"unsupported tab option {option!r}")
+        return self._text[str(tab_id)]
+
+    # The tk label that draws one tab, so tests can read its face color and border.
+    def tab_face(self, tab_id: tk.Widget | str) -> tk.Label:
+        return self._faces[str(tab_id)]
+
+    # Show one page and paint its tab as the active face.
+    def select(self, tab_id: Optional[tk.Widget | str] = None) -> str:
+        if tab_id is None:
+            return "" if self._current is None else str(self._current)
+        page = tab_id if isinstance(tab_id, tk.Widget) else self.nametowidget(str(tab_id))
+        for child in self._order:
+            if child is page:
+                child.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+            else:
+                child.pack_forget()
+        self._current = page
+        self._paint_faces()
+        return str(page)
+
+    # Active tab is white with a thicker edge. Inactive tabs stay gray.
+    def _paint_faces(self) -> None:
+        for page in self._order:
+            face = self._faces[str(page)]
+            active = page is self._current
+            face.configure(
+                bg=SETTINGS_TAB_ACTIVE_BG if active else SETTINGS_TAB_IDLE_BG,
+                fg="#111111" if active else "#333333",
+                bd=3 if active else 2,
+                highlightthickness=2 if active else 1,
+            )
+
+
 class SettingsForm(ttk.Frame):
     """In-window Settings section. Apply returns a validated AppSettings, or None."""
 
@@ -2172,6 +2273,9 @@ class SettingsForm(ttk.Frame):
         ttk.Button(avatar_row, text="Setup wizard...", command=controller.open_first_run_wizard).pack(
             side=tk.LEFT, padx=(8, 0)
         )
+        self.avatar_preview = ttk.Label(frm)
+        self.avatar_preview.grid(row=13, column=0, columnspan=3, sticky=tk.W, pady=(6, 4))
+        self._settings_avatar_photo: Optional[tk.PhotoImage] = None
 
         # Test Connection is created later, on the Diagnostics tab. Sync the rest of the form now.
         self.test_btn = None
@@ -2201,6 +2305,7 @@ class SettingsForm(ttk.Frame):
             self.controller.apply_extension_choices(settings)
         if hasattr(self.controller, "_cat_vars"):
             self.controller.apply_category_choices(settings)
+        self.controller.refresh_avatar()
 
     # Update the Autodesk ID status line and enable or disable the sign-in buttons.
     def _refresh_session_status(self) -> None:
@@ -2820,7 +2925,7 @@ class AppController:
 
     # Settings view: notebook only. Preview and Save & Preview are header buttons.
     def _build_settings_view(self) -> None:
-        self.settings_notebook = ttk.Notebook(self.settings_view)
+        self.settings_notebook = SettingsNotebook(self.settings_view)
         self.settings_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         settings_tab = ttk.Frame(self.settings_notebook)
         excl_tab = ttk.Frame(self.settings_notebook)
@@ -2853,6 +2958,7 @@ class AppController:
         self.diag_text = tk.Text(diag_tab, wrap=tk.WORD, height=12)
         self.diag_text.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
         self.diag_text.configure(state=tk.DISABLED)
+        self.refresh_avatar()
 
     # Show Preview or Settings inside the same window. Entering Settings reloads the form and both logs.
     def _show_view(self, name: str) -> None:
@@ -3894,6 +4000,10 @@ class AppController:
             return
         self._avatar_photo = photo
         self.avatar_label.configure(image=photo)
+        form = getattr(self, "settings_form", None)
+        if form is not None and getattr(form, "avatar_preview", None) is not None:
+            form._settings_avatar_photo = photo
+            form.avatar_preview.configure(image=photo)
 
     # Toggle Retrieve when the click lands in that column.
     def _on_click(self, event) -> None:

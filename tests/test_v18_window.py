@@ -278,6 +278,14 @@ def _button_texts(widget: tk.Misc) -> list[str]:
     return texts
 
 
+# ttk.Label cget("image") is a one-item tuple. tk.Label returns the name string.
+def _shown_image(widget: tk.Misc) -> str:
+    image = widget.cget("image")
+    if isinstance(image, tuple):
+        return str(image[0]) if image else ""
+    return str(image)
+
+
 # Button captions currently mapped under a widget (hidden views and pack_forget do not count).
 def _mapped_button_texts(widget: tk.Misc) -> list[str]:
     texts: list[str] = []
@@ -385,6 +393,20 @@ def test_view_switch_and_settings_sections(tmp_path: Path):
         labels = [app.settings_notebook.tab(tab, "text") for tab in app.settings_notebook.tabs()]
         assert labels == ["Settings", "Exclusions", "Diagnostics"]
         assert "(" not in labels[1]
+        active = app.settings_notebook.tab_face(app.settings_notebook.tabs()[0])
+        inactive = app.settings_notebook.tab_face(app.settings_notebook.tabs()[1])
+        assert active.cget("bg") != inactive.cget("bg")
+        assert active.cget("bg") == "#ffffff"
+        assert inactive.cget("bg") == "#c4c4c4"
+        assert int(active.cget("bd")) >= 2
+        assert int(inactive.cget("bd")) >= 2
+        assert int(active.cget("padx")) >= 16
+        assert int(active.cget("width")) >= 14
+        assert int(app.settings_notebook.cget("highlightthickness")) >= 2
+        app.settings_notebook.select(app.settings_notebook.tabs()[1])
+        root.update()
+        assert app.settings_notebook.tab_face(app.settings_notebook.tabs()[1]).cget("bg") == "#ffffff"
+        assert app.settings_notebook.tab_face(app.settings_notebook.tabs()[0]).cget("bg") == "#c4c4c4"
         checked = [ext for ext, var in app._ext_vars.items() if var.get()]
         assert checked == [".mb", ".spp"]
         assert app.custom_ext_var.get() == ""
@@ -687,6 +709,10 @@ def test_custom_avatar_persists_and_revert_restores_the_default(tmp_path: Path, 
         assert "Revert to Default" in _button_texts(settings_tab)
         assert str(app.settings_form.revert_avatar_btn.cget("state")) == "disabled"
         default_photo = app._avatar_photo
+        assert app.settings_form.avatar_preview.winfo_ismapped()
+        assert app.settings_form._settings_avatar_photo is default_photo
+        assert _shown_image(app.settings_form.avatar_preview) == str(default_photo)
+        assert default_photo.width() == 112
 
         monkeypatch.setattr(ui_mod.filedialog, "askopenfilename", lambda **_kwargs: str(src))
         app.settings_form.replace_avatar_btn.invoke()
@@ -701,6 +727,9 @@ def test_custom_avatar_persists_and_revert_restores_the_default(tmp_path: Path, 
         assert app._avatar_photo is not default_photo
         assert app._avatar_photo.width() == 112
         assert app._avatar_photo.height() == 112
+        assert app.settings_form._settings_avatar_photo is app._avatar_photo
+        assert _shown_image(app.settings_form.avatar_preview) == str(app._avatar_photo)
+        custom_photo = app._avatar_photo
 
         app.settings_form.revert_avatar_btn.invoke()
         root.update()
@@ -710,6 +739,9 @@ def test_custom_avatar_persists_and_revert_restores_the_default(tmp_path: Path, 
         assert str(app.settings_form.revert_avatar_btn.cget("state")) == "disabled"
         assert icon_png_path().read_bytes() == bundled_before
         assert app._avatar_photo.width() == 112
+        assert app._avatar_photo is not custom_photo
+        assert app.settings_form._settings_avatar_photo is app._avatar_photo
+        assert _shown_image(app.settings_form.avatar_preview) == str(app._avatar_photo)
     finally:
         root.destroy()
 
