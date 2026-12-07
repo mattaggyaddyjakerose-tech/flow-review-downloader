@@ -2644,7 +2644,6 @@ class AppController:
         self.refresh_avatar()
 
         self.panes = ttk.PanedWindow(self.preview_view, orient=tk.VERTICAL)
-        self.panes.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         upper = ttk.Frame(self.panes)
         heading_font = ttk.Style(self.root)
         heading_font.configure("Downloads.TLabelframe.Label", font=("TkDefaultFont", 10, "bold"))
@@ -2701,9 +2700,11 @@ class AppController:
             on_open_state=self._set_open_folder_ready,
         )
         self.downloads.pack(fill=tk.BOTH, expand=True)
-        # Unresolved archives are rare. Keep them under DOWNLOADS, not between the table and it.
+        # Unresolved archives sit under DOWNLOADS. Pack that strip at the bottom
+        # before the panes expand, or the section is laid out below the window.
         self._extras_frame = ttk.Frame(self.preview_view)
-        self._extras_frame.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._extras_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(0, 6))
+        self.panes.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         self._inspect_busy: set[str] = set()
         self._sync_action_widths()
 

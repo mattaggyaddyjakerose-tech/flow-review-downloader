@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v31 (v31 = FRIDA App 1.0.21).
+  Releases: v11 through v32 (v32 = FRIDA App 1.0.22).
   Automated test suite: 132 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v31)
+  3) Chronological Version History (v1 through v32)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.21"`.
+                           and `__version__ = "1.0.22"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -1092,5 +1092,17 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   it starts, so the bar is not the first file's percent. Starting the next
   transfer does not decrease the total. Extraction reporting 0 bytes does
   not wipe bytes already counted for that archive.
+- Tests: 132 passing.
+================================================================================
+
+[v32 (App 1.0.22) - Unresolved ZIP section stays on screen]
+- Version: `__version__ = "1.0.22"`.
+- After v30 moved Unresolved ZIP archives under DOWNLOADS, the section
+  disappeared. The expanding panes were packed first and took the whole
+  window, so the Inspect ZIP strip was laid out below the window and never
+  mapped.
+- The strip is now packed at the bottom before the panes expand. When
+  unresolved ZIPs exist, the bold section and one Inspect ZIP button per
+  archive stay inside the window, under DOWNLOADS.
 - Tests: 132 passing.
 ================================================================================

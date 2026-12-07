@@ -166,6 +166,7 @@ def test_open_review_folder_matches_fetch_and_tree(tmp_path: Path):
 # Inspect ZIP uses the same right edge as the Preview Treeview.
 def test_inspect_zip_aligns_with_tree(tmp_path: Path):
     root, app = _open_preview(tmp_path)
+    root.geometry("960x640")
     try:
         src = _source("Prop", "pack.zip", "zip:1", 1024, kind=SourceKind.UNRESOLVED_ZIP)
         app.preview = PreviewResult(
@@ -187,6 +188,13 @@ def test_inspect_zip_aligns_with_tree(tmp_path: Path):
         assert str(box.cget("style")) == "Downloads.TLabelframe"
         font = str(ttk.Style(root).lookup("Downloads.TLabelframe.Label", "font")).lower()
         assert "bold" in font
+        button = app._inspect_buttons[0]
+        assert button.winfo_ismapped()
+        assert button.winfo_viewable()
+        assert button.winfo_height() > 10
+        window_bottom = root.winfo_rooty() + root.winfo_height()
+        assert button.winfo_rooty() + button.winfo_height() <= window_bottom
+        assert app._extras_frame.winfo_height() > 20
     finally:
         root.destroy()
 
