@@ -51,9 +51,15 @@ Fetching review files
 
 Optional Python override
 ------------------------
-If Install cannot find Python, copy app\setup.ini.example to app\setup.ini
-and set python_exe to the full path of python.exe. A legacy PythonPath.txt
-next to Install is still accepted.
+If Install cannot find Python, the same window offers two ways forward.
+Browse to python.exe when Python 3.11 or newer is already installed.
+Or click Download Python and run the full Windows installer from
+python.org (choose Install Now, or leave tcl/tk and IDLE checked).
+Do not use the embeddable package. It cannot open windows.
+When that installer finishes, click Try again. You do not need to close
+the FRIDA installer. You can also copy app\setup.ini.example to
+app\setup.ini and set python_exe to the full path of python.exe.
+A legacy PythonPath.txt next to Install is still accepted.
 
 (Studio admins who prefer a headless Script API key can switch the
 Authentication radio button in Settings to "Script API Key (Admin)".)

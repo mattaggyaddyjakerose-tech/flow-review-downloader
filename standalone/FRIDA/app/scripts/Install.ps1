@@ -12,6 +12,9 @@
     .pth bridge, transparently migrates existing FlowReviewDownloader
     settings/profile, creates FRIDA Desktop and Start Menu shortcuts with
     assets\FRIDA.ico, registers an uninstaller, and launches FRIDA.
+    When no usable Python is found, the same dialog lets the user browse to
+    python.exe or open the official Windows download. Try again searches
+    again without closing the installer.
     Pass -Console to keep the older text-only path (no dialog).
 
   Connections:
@@ -314,7 +317,7 @@ function Assert-UsablePython([string]$Exe) {
         throw ("Could not run that python.exe (need 3.11+): " + $Exe + "`r`n  Detail: " + $detail)
     }
     if (-not (Test-PythonHasTk $Exe)) {
-        throw ("That Python is missing tkinter (GUI support): " + $Exe + "`r`nRe-run the official Python installer and enable tcl/tk and IDLE, or pick another python.exe.")
+        throw ("That Python cannot open windows. Its installer left out the window tools (tcl/tk and IDLE).`r`nRun the official Python installer again, choose Modify, and turn tcl/tk and IDLE on. Or pick another python.exe.`r`n" + $Exe)
     }
     return $Exe
 }
@@ -441,7 +444,7 @@ function Show-PythonDiagnostics {
         if ($verOk) { $tkOk = Test-PythonHasTk $c }
         $status = "reject"
         if ($verOk -and $tkOk) { $status = "OK" }
-        elseif ($verOk -and -not $tkOk) { $status = "no tkinter" }
+        elseif ($verOk -and -not $tkOk) { $status = "no window tools" }
         elseif ($c -match 'WindowsApps') { $status = "WindowsApps stub" }
         elseif (-not $ver) { $status = "cannot run" }
         else { $status = ("too old: " + $ver) }
@@ -476,6 +479,26 @@ function Read-PythonPathFile {
     return (Resolve-PythonCandidate $line)
 }
 
+# Official Windows downloads. The full installer includes the window tools. The embeddable zip does not.
+function Get-PythonDownloadUrl {
+    return "https://www.python.org/downloads/windows/"
+}
+
+# Open the official Python download page in the default browser.
+function Open-PythonDownloadPage {
+    $url = Get-PythonDownloadUrl
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $url
+        $psi.UseShellExecute = $true
+        [void][System.Diagnostics.Process]::Start($psi)
+        return $true
+    } catch {
+        Write-Warn ("Could not open the browser. Visit " + $url)
+        return $false
+    }
+}
+
 # Open a native Windows file picker so the user can browse directly to python.exe.
 function Browse-ForPython {
     try {
@@ -502,16 +525,19 @@ function Prompt-ForPython {
         return (Prompt-ForPythonGui)
     }
     Write-Host ""
-    Write-Host "  Could not auto-select a usable Python (need 3.11+ with tkinter)."
-    Write-Host "  3.12 / 3.13 / 3.14 are all fine. Point Install at python.exe."
+    Write-Host "  Could not find Python 3.11 or newer that can open windows."
+    Write-Host "  3.12 / 3.13 / 3.14 are all fine."
+    Write-Host "  Download the full Windows installer (not the embeddable zip)."
+    Write-Host "  Choose Install Now, or leave tcl/tk and IDLE checked."
+    Write-Host ("  " + (Get-PythonDownloadUrl))
     Write-Host ""
-    Write-Host "  Examples:"
+    Write-Host "  Examples if Python is already installed:"
     Write-Host ("    " + (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.14-64\python.exe"))
     Write-Host ("    " + (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"))
     Write-Host "    C:\Program Files\Python312\python.exe"
     Write-Host ""
     Write-Host "  Tip: put that full path in app\setup.ini as python_exe = <path>,"
-    Write-Host "  then run Install.bat again (no prompt needed)."
+    Write-Host "  then run Install again (no prompt needed)."
     Write-Host ""
 
     while ($true) {
@@ -519,16 +545,35 @@ function Prompt-ForPython {
         Write-Host "    1) Paste full path to python.exe"
         Write-Host "    2) Browse for python.exe"
         Write-Host "    3) Cancel"
-        $choice = Read-Host "  Choose [1/2/3]"
+        Write-Host "    4) Open the Python download page"
+        Write-Host "    5) Try again (look for a Python you just installed)"
+        $choice = Read-Host "  Choose [1/2/3/4/5]"
         if ($choice -eq "3" -or $choice -match '^(c|cancel)$') {
             throw "Install cancelled."
         }
-        $picked = $null
-        if ($choice -eq "2" -or $choice -match '^(b|browse)$') {
-            $picked = Browse-ForPython
+        if ($choice -eq "4" -or $choice -match '^(d|download)$') {
+            if (-not (Open-PythonDownloadPage)) {
+                Write-Warn ("Open this page yourself: " + (Get-PythonDownloadUrl))
+            }
+            Write-Host "  When the Python installer finishes, choose 5."
+            continue
+        }
+        if ($choice -eq "5" -or $choice -match '^(t|try)$') {
+            $found = @(Get-UsablePythons)
+            if ($found.Count -lt 1) {
+                Write-Warn "Still no usable Python. Finish the installer, then choose 5 again. Or paste a path."
+                continue
+            }
+            $picked = $found[0].Exe
+            Write-Ok ("Found Python " + $found[0].Version + " at " + $picked)
         } else {
-            $raw = Read-Host "  Full path to python.exe"
-            $picked = Resolve-PythonCandidate $raw
+            $picked = $null
+            if ($choice -eq "2" -or $choice -match '^(b|browse)$') {
+                $picked = Browse-ForPython
+            } else {
+                $raw = Read-Host "  Full path to python.exe"
+                $picked = Resolve-PythonCandidate $raw
+            }
         }
         if (-not $picked) {
             Write-Warn "No file selected. Try again."
@@ -546,7 +591,32 @@ function Prompt-ForPython {
     }
 }
 
-# Resolve a usable Python 3.11+ interpreter with Tkinter.
+# Python 3.11+ installs that can open windows, newest first.
+# Auto-detect and Try again both use this so a fresh install is found without restarting.
+function Get-UsablePythons {
+    Refresh-ProcessPath
+    $usable = New-Object System.Collections.Generic.List[object]
+    foreach ($c in (Get-PythonCandidates)) {
+        $exe = $c
+        if ($c -match 'py\.exe$' -or $c -match '\\Launcher\\py\.exe$') {
+            $r = Invoke-PythonCapture -Exe $c -Code "import sys; print(sys.executable)"
+            if ($r.ExitCode -ne 0 -or -not $r.StdOut) { continue }
+            $exe = (($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1) + "").Trim()
+            if (-not $exe) { continue }
+        }
+        if ($exe -match 'WindowsApps') { continue }
+        if (-not ((Test-PythonVersion $exe) -and (Test-PythonHasTk $exe))) { continue }
+        $label = Get-PythonVersionLabel $exe
+        [void]$usable.Add([pscustomobject]@{
+            Exe     = $exe
+            Version = $label
+            Rank    = (Convert-VersionToNumber $label)
+        })
+    }
+    return @($usable | Sort-Object -Property Rank -Descending | Group-Object -Property Exe | ForEach-Object { $_.Group[0] })
+}
+
+# Resolve a usable Python 3.11+ interpreter that can open windows.
 # Order: param -> app\setup.ini -> legacy PythonPath.txt -> env -> newest auto-detected -> prompt.
 function Ensure-Python {
     # 1) -PythonExe argument
@@ -592,29 +662,10 @@ function Ensure-Python {
     }
 
     # 5) Auto-detect on this workstation (registry / PATH / Local\Python\...)
-    Write-Info "Looking for Python 3.11 or newer with tkinter (3.14 OK)..."
+    Write-Info "Looking for Python 3.11 or newer that can open windows (3.14 OK)..."
     Show-PythonDiagnostics
 
-    $usable = New-Object System.Collections.Generic.List[object]
-    foreach ($c in (Get-PythonCandidates)) {
-        $exe = $c
-        if ($c -match 'py\.exe$' -or $c -match '\\Launcher\\py\.exe$') {
-            $r = Invoke-PythonCapture -Exe $c -Code "import sys; print(sys.executable)"
-            if ($r.ExitCode -ne 0 -or -not $r.StdOut) { continue }
-            $exe = (($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1) + "").Trim()
-            if (-not $exe) { continue }
-        }
-        if ($exe -match 'WindowsApps') { continue }
-        if (-not ((Test-PythonVersion $exe) -and (Test-PythonHasTk $exe))) { continue }
-        $label = Get-PythonVersionLabel $exe
-        [void]$usable.Add([pscustomobject]@{
-            Exe     = $exe
-            Version = $label
-            Rank    = (Convert-VersionToNumber $label)
-        })
-    }
-
-    $usable = @($usable | Sort-Object -Property Rank -Descending | Group-Object -Property Exe | ForEach-Object { $_.Group[0] })
+    $usable = @(Get-UsablePythons)
     if ($usable.Count -gt 0) {
         if ($usable.Count -gt 1) {
             Write-Info ("Found " + $usable.Count + " usable Pythons; selecting newest:")
@@ -627,8 +678,8 @@ function Ensure-Python {
         return $usable[0].Exe
     }
 
-    # 6) Ask the user
-    Write-Warn "No auto-detected Python passed the version + tkinter checks."
+    # 6) Ask the user. The dialog stays up so they can install Python and try again.
+    Write-Warn "No auto-detected Python can open windows."
     return (Prompt-ForPython)
 }
 
@@ -1026,10 +1077,13 @@ if (-not $NoLaunch) {
 }
 }
 
-# Ask for python.exe with a small dialog. Hidden installs have no console for Read-Host.
+# Ask for python.exe, or help the user install one, without leaving the installer.
+# Browse keeps the old path. Download Python opens python.org. Try again searches again.
 function Prompt-ForPythonGui {
     Add-Type -AssemblyName System.Windows.Forms | Out-Null
     Add-Type -AssemblyName System.Drawing | Out-Null
+    if (-not $script:PythonPickPrefill) { $script:PythonPickPrefill = "" }
+    if (-not $script:PythonPickNote) { $script:PythonPickNote = "" }
     while ($true) {
         $form = New-Object System.Windows.Forms.Form
         $form.Text = "FRIDA"
@@ -1038,23 +1092,35 @@ function Prompt-ForPythonGui {
         $form.MaximizeBox = $false
         $form.MinimizeBox = $false
         $form.TopMost = $true
-        $form.ClientSize = New-Object System.Drawing.Size(560, 200)
+        $form.ClientSize = New-Object System.Drawing.Size(640, 420)
         $form.Font = New-Object System.Drawing.Font("Segoe UI", 10)
         $label = New-Object System.Windows.Forms.Label
-        $label.Text = "FRIDA needs Python 3.11 or newer with tkinter. Choose python.exe."
+        $label.Text = @(
+            "FRIDA could not find Python on this PC.",
+            "",
+            "FRIDA needs Python 3.11 or newer (3.12, 3.13, and 3.14 are fine) so it can open its own windows.",
+            "Download the full Windows installer from python.org and choose Install Now.",
+            "If you customize that install, leave tcl/tk and IDLE checked.",
+            "Do not use the embeddable package. It cannot open windows.",
+            "",
+            "Already have Python? Paste the path to python.exe, or click Browse.",
+            "Need Python? Click Download Python. When that installer finishes, click Try again.",
+            "You can stay on this window."
+        ) -join "`r`n"
         $label.AutoSize = $false
-        $label.Size = New-Object System.Drawing.Size(520, 40)
-        $label.Location = New-Object System.Drawing.Point(20, 16)
+        $label.Size = New-Object System.Drawing.Size(600, 210)
+        $label.Location = New-Object System.Drawing.Point(20, 12)
         $form.Controls.Add($label)
         $box = New-Object System.Windows.Forms.TextBox
-        $box.Size = New-Object System.Drawing.Size(400, 24)
-        $box.Location = New-Object System.Drawing.Point(20, 68)
+        $box.Size = New-Object System.Drawing.Size(470, 24)
+        $box.Location = New-Object System.Drawing.Point(20, 232)
+        $box.Text = [string]$script:PythonPickPrefill
         $script:PythonPickBox = $box
         $form.Controls.Add($box)
         $browse = New-Object System.Windows.Forms.Button
         $browse.Text = "Browse..."
-        $browse.Size = New-Object System.Drawing.Size(100, 28)
-        $browse.Location = New-Object System.Drawing.Point(430, 66)
+        $browse.Size = New-Object System.Drawing.Size(110, 28)
+        $browse.Location = New-Object System.Drawing.Point(504, 230)
         $browse.Add_Click({
             $dlg = New-Object System.Windows.Forms.OpenFileDialog
             $dlg.Filter = "Python executable (python.exe)|python.exe|All files (*.*)|*.*"
@@ -1065,16 +1131,60 @@ function Prompt-ForPythonGui {
             }
         })
         $form.Controls.Add($browse)
+        $note = New-Object System.Windows.Forms.Label
+        $note.Text = [string]$script:PythonPickNote
+        $note.AutoSize = $false
+        $note.Size = New-Object System.Drawing.Size(600, 48)
+        $note.Location = New-Object System.Drawing.Point(20, 270)
+        if ($script:PythonPickNoteGood) {
+            $note.ForeColor = [System.Drawing.Color]::FromArgb(20, 90, 20)
+        } else {
+            $note.ForeColor = [System.Drawing.Color]::FromArgb(140, 50, 0)
+        }
+        $script:PythonPickNoteLabel = $note
+        $form.Controls.Add($note)
+        $download = New-Object System.Windows.Forms.Button
+        $download.Text = "Download Python..."
+        $download.Size = New-Object System.Drawing.Size(180, 32)
+        $download.Location = New-Object System.Drawing.Point(20, 360)
+        $download.Add_Click({
+            $opened = $false
+            try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = "https://www.python.org/downloads/windows/"
+                $psi.UseShellExecute = $true
+                [void][System.Diagnostics.Process]::Start($psi)
+                $opened = $true
+            } catch {
+                $opened = $false
+            }
+            if ($opened) {
+                $script:PythonPickNoteLabel.Text = "The Python download page is open. Use the full Windows installer, choose Install Now, then click Try again."
+                $script:PythonPickNoteLabel.ForeColor = [System.Drawing.Color]::FromArgb(20, 90, 20)
+            } else {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Could not open the browser. Visit https://www.python.org/downloads/windows/ and download the full Windows installer, not the embeddable package.",
+                    "FRIDA"
+                ) | Out-Null
+            }
+        })
+        $form.Controls.Add($download)
+        $retry = New-Object System.Windows.Forms.Button
+        $retry.Text = "Try again"
+        $retry.Size = New-Object System.Drawing.Size(120, 32)
+        $retry.Location = New-Object System.Drawing.Point(210, 360)
+        $retry.DialogResult = [System.Windows.Forms.DialogResult]::Retry
+        $form.Controls.Add($retry)
         $ok = New-Object System.Windows.Forms.Button
         $ok.Text = "OK"
         $ok.Size = New-Object System.Drawing.Size(100, 32)
-        $ok.Location = New-Object System.Drawing.Point(320, 140)
+        $ok.Location = New-Object System.Drawing.Point(400, 360)
         $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
         $form.Controls.Add($ok)
         $cancel = New-Object System.Windows.Forms.Button
         $cancel.Text = "Cancel"
         $cancel.Size = New-Object System.Drawing.Size(100, 32)
-        $cancel.Location = New-Object System.Drawing.Point(430, 140)
+        $cancel.Location = New-Object System.Drawing.Point(514, 360)
         $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
         $form.Controls.Add($cancel)
         $form.AcceptButton = $ok
@@ -1082,19 +1192,40 @@ function Prompt-ForPythonGui {
         $answer = $form.ShowDialog()
         $pickedText = $box.Text
         $form.Dispose()
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Retry) {
+            $found = @(Get-UsablePythons)
+            if ($found.Count -gt 0) {
+                $script:PythonPickPrefill = [string]$found[0].Exe
+                $script:PythonPickNote = "Found Python " + $found[0].Version + ". Click OK to use it, or Browse if you want a different python.exe."
+                $script:PythonPickNoteGood = $true
+            } else {
+                $script:PythonPickPrefill = $pickedText
+                $script:PythonPickNote = "Still no usable Python. Finish the download and installer, then click Try again. Or Browse to python.exe."
+                $script:PythonPickNoteGood = $false
+            }
+            continue
+        }
         if ($answer -ne [System.Windows.Forms.DialogResult]::OK) {
             throw "Install cancelled."
         }
         $picked = Resolve-PythonCandidate $pickedText
         if (-not $picked) {
-            [System.Windows.Forms.MessageBox]::Show("No file selected. Try again.", "FRIDA") | Out-Null
+            $script:PythonPickPrefill = ""
+            $script:PythonPickNote = "No python.exe selected. Browse to one, or install Python and click Try again."
+            $script:PythonPickNoteGood = $false
+            [System.Windows.Forms.MessageBox]::Show($script:PythonPickNote, "FRIDA") | Out-Null
             continue
         }
         try {
             $usable = Assert-UsablePython $picked
             Set-Content -Path $SetupIniFile -Value ("python_exe = " + $usable) -Encoding ASCII
+            $script:PythonPickPrefill = ""
+            $script:PythonPickNote = ""
             return $usable
         } catch {
+            $script:PythonPickPrefill = $pickedText
+            $script:PythonPickNote = $_.Exception.Message
+            $script:PythonPickNoteGood = $false
             [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "FRIDA") | Out-Null
         }
     }

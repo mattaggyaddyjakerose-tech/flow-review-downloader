@@ -334,6 +334,64 @@ def test_install_vbs_opens_a_hidden_gui_installer():
     assert "Demo Game" not in workflow
 
 
+# A PC with no usable Python can browse to python.exe or open the official installer, then search again.
+def test_missing_python_dialog_offers_download_and_retry():
+    install_ps1 = (PACKAGE / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
+    assert "Start-Process" not in install_ps1
+    assert "FRIDA needs Python 3.11 or newer with tkinter. Choose python.exe." not in install_ps1
+    url = "https://www.python.org/downloads/windows/"
+    assert install_ps1.count(url) >= 2
+
+    gui = install_ps1.split("function Prompt-ForPythonGui", 1)[1].split("function Show-FridaInstaller", 1)[0]
+    for snippet in (
+        "Download Python...",
+        "Try again",
+        "Browse...",
+        "OK",
+        "Cancel",
+        url,
+        "UseShellExecute = $true",
+        "DialogResult]::Retry",
+        "Get-UsablePythons",
+        "open its own windows",
+        "tcl/tk and IDLE",
+        "embeddable package",
+        "You can stay on this window.",
+        "Install Now",
+        "python.exe",
+    ):
+        assert snippet in gui
+    assert "tkinter" not in gui.lower()
+    # Try again closes only this dialog, then searches again in the same loop.
+    retry_at = gui.find("DialogResult]::Retry")
+    search_at = gui.find("Get-UsablePythons")
+    assert 0 <= retry_at < search_at
+    assert "throw \"Install cancelled.\"" in gui
+    assert gui.find("DialogResult]::Retry") < gui.find("throw \"Install cancelled.\"")
+
+    console = install_ps1.split("function Prompt-ForPython {", 1)[1].split("function Get-UsablePythons", 1)[0]
+    assert "Open the Python download page" in console
+    assert "Try again" in console
+    assert "Get-UsablePythons" in console
+    assert "Open-PythonDownloadPage" in console
+    assert "embeddable" in console
+
+    usable = install_ps1.split("function Get-UsablePythons", 1)[1].split("function Ensure-Python", 1)[0]
+    assert "Refresh-ProcessPath" in usable
+    assert "Get-PythonCandidates" in usable
+    assert "Test-PythonHasTk" in usable
+    assert "WindowsApps" in usable
+
+    ensure = install_ps1.split("function Ensure-Python", 1)[1].split("function Test-FridaDriveRoot", 1)[0]
+    assert "Get-UsablePythons" in ensure
+    assert "Prompt-ForPython" in ensure
+    assert "Get-PythonCandidates" not in ensure
+
+    opener = install_ps1.split("function Open-PythonDownloadPage", 1)[1].split("function Browse-ForPython", 1)[0]
+    assert "Get-PythonDownloadUrl" in opener
+    assert "UseShellExecute = $true" in opener
+
+
 # The standalone app tree matches the repo package and stays free of junk files.
 def test_standalone_app_matches_root_and_stays_clean():
     root_pkg = REPO / "flow_review_downloader"
