@@ -24,7 +24,8 @@ Purpose:
     beside the preview summary. Preview's right side is Settings, FETCH!,
     and Open review folder in one shared-width stack, flush with the table.
     Settings' right side is Preview and Save & Preview.
-    The window title has no version number.
+    The OS title bar says FRIDA only. The in-window header is the one full
+    title, with the packaged version beside it.
     Preview stacks Project, Reviewer, Today, and a Search box beside a square
     avatar. Column headers carry a left-side sort indicator. The Downloads
     pane title is bold DOWNLOADS, and its total bar lines up with the file bars.
@@ -71,6 +72,7 @@ from .download_manager import (
     default_retrieve_selection,
     plan_destination_names,
 )
+from . import __version__
 from .first_run import CategoryCheckGrid
 from .flow_client import (
     FlowAuthError,
@@ -119,12 +121,12 @@ APP_USER_MODEL_ID = "Autodesk.FRIDA.1.0"
 # Win32 SPI_GETWORKAREA: primary monitor rectangle excluding the taskbar.
 SPI_GETWORKAREA = 0x0030
 
-# Title-bar text. The version stays in Diagnostics, not in this string.
-WINDOW_TITLE = "FRIDA - Flow Review Item Download Assistant"
+# OS title bar. The full product name lives once, in the in-window header.
+WINDOW_TITLE = "FRIDA"
 
-# In-window header. FRIDA is bold; the rest stays regular weight on the same line.
+# In-window header. FRIDA is bold; the version and subtitle stay regular weight.
 WINDOW_TITLE_MARK = "FRIDA"
-WINDOW_TITLE_REST = " - Flow Review Item Download Assistant"
+WINDOW_TITLE_REST = f" {__version__} - Flow Review Item Download Assistant"
 
 # Empty Preview search box. This word is a hint only and is never a filter query.
 SEARCH_PLACEHOLDER = "Search"

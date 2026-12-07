@@ -546,8 +546,8 @@ def test_destination_button_sits_left_of_the_fetch_path(tmp_path: Path):
         root.destroy()
 
 
-# The OS title bar names FRIDA without a version. The in-window header repeats it in bold.
-def test_titlebar_omits_version_and_bold_frida_header(tmp_path: Path):
+# The full product name appears once, in the header, with the packaged version.
+def test_title_appears_once_with_version(tmp_path: Path):
     from flow_review_downloader.ui import WINDOW_TITLE, AppController, hide_titlebar_icon
 
     root = tk.Tk()
@@ -559,13 +559,16 @@ def test_titlebar_omits_version_and_bold_frida_header(tmp_path: Path):
         except tk.TclError:
             pass
         assert root.title() == WINDOW_TITLE
-        assert root.title() == "FRIDA - Flow Review Item Download Assistant"
-        assert __version__ not in root.title()
+        assert root.title() == "FRIDA"
+        assert "Flow Review Item Download Assistant" not in root.title()
         hide_titlebar_icon(root)
         assert app.title_frida.cget("text") == "FRIDA"
         assert "bold" in str(app.title_frida.cget("font")).lower()
-        assert app.title_subtitle.cget("text") == " - Flow Review Item Download Assistant"
+        assert app.title_subtitle.cget("text") == f" {__version__} - Flow Review Item Download Assistant"
         assert "bold" not in str(app.title_subtitle.cget("font")).lower()
+        header = app.title_frida.cget("text") + app.title_subtitle.cget("text")
+        assert header == f"FRIDA {__version__} - Flow Review Item Download Assistant"
+        assert header.count("Flow Review Item Download Assistant") == 1
         assert app.title_frida.winfo_rootx() < app.nav_preview.winfo_rootx()
         app._show_view("preview")
         root.update()
