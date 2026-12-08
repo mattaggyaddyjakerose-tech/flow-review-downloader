@@ -1,8 +1,9 @@
 """Step 4 of setup loads live projects and users, not the previous install.
 
 Purpose:
-    A reinstall keeps settings.json. --first-run must still offer every active
-    Flow user and pre-select the signed-in person, not the old project and user.
+    If an older settings.json is still present, --first-run must still offer
+    every active Flow user and pre-select the signed-in person, not the old
+    project and user. Uninstall deletes that file so a new install starts clean.
 """
 
 from __future__ import annotations
@@ -172,7 +173,7 @@ def test_probe_adds_signed_in_user_missing_from_the_page(monkeypatch):
     assert names == ["Matt Goldman", "Roderick Weise"]
 
 
-# setup.ini is the Python path file. Uninstall does not delete settings.json.
+# setup.ini is the Python path file. Uninstall deletes saved user state.
 def test_installer_does_not_store_project_user_in_setup_ini():
     root = Path(__file__).resolve().parent.parent
     install = (root / "standalone" / "FRIDA" / "app" / "scripts" / "Install.ps1").read_text(encoding="ascii")
@@ -180,5 +181,15 @@ def test_installer_does_not_store_project_user_in_setup_ini():
     assert "python_exe" in install
     assert "project_name" not in install
     assert "reviewer_name" not in install
-    for line in uninstall.splitlines():
-        assert not ("Remove-Item" in line and "settings.json" in line)
+    assert "Remove-FridaUserState" in uninstall
+    for name in (
+        "settings.json",
+        "custom_avatar.png",
+        ".secret_store",
+        "auth_browser_profile",
+        "install_path.txt",
+        "FlowReviewDownloader",
+    ):
+        assert name in uninstall
+    assert "cmdkey" in uninstall
+    assert "/delete:" in uninstall

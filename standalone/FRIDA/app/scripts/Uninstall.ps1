@@ -9,7 +9,11 @@
     otherwise %LOCALAPPDATA%\Programs\FRIDA) and any legacy
     %LOCALAPPDATA%\Programs\FlowReviewDownloader directory, plus the FRIDA
     and legacy Desktop and Start Menu shortcuts. A drive root is never
-    deleted. Settings and logs under %LOCALAPPDATA%\FRIDA are kept. If FRIDA
+    deleted. Saved user state is removed so the next install is a first run:
+    settings.json, custom_avatar.png, .secret_store, auth_browser_profile,
+    and the same files under FlowReviewDownloader, plus FRIDA and
+    FlowReviewDownloader sign-in entries in Windows Credential Manager.
+    Logs under %LOCALAPPDATA%\FRIDA\logs are kept. If FRIDA
     is running, a centered dialog asks
     the user to close it before any files are deleted, so locked .pyd files
     inside .venv do not throw UnauthorizedAccessException.
@@ -345,6 +349,59 @@ function Remove-InstallTree {
     throw ("Could not remove " + $Dir + ". " + $lastError.Exception.Message)
 }
 
+# Forget project, reviewer, first-run, avatar, and saved sign-in.
+# Logs stay so a failed uninstall can still be read.
+# References: settings.json, custom_avatar.png, .secret_store, auth_browser_profile.
+function Remove-FridaUserState {
+    $roots = @(
+        (Join-Path $env:LOCALAPPDATA "FRIDA"),
+        (Join-Path $env:LOCALAPPDATA "FlowReviewDownloader")
+    )
+    $files = @("settings.json", "custom_avatar.png", "install_path.txt")
+    $folders = @(".secret_store", "auth_browser_profile")
+    foreach ($root in $roots) {
+        if (-not $root) { continue }
+        foreach ($name in $files) {
+            $path = Join-Path $root $name
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($name in $folders) {
+            $path = Join-Path $root $name
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    # python-keyring stores generic credentials as the service name, or secret@service.
+    $services = @("FRIDA", "FlowReviewDownloader")
+    $listed = ""
+    try { $listed = (& cmdkey /list 2>&1 | Out-String) } catch { $listed = "" }
+    $seen = @{}
+    foreach ($line in ($listed -split "`r?`n")) {
+        $match = [regex]::Match($line, "Target:\s*(.+)$")
+        if (-not $match.Success) { continue }
+        $target = $match.Groups[1].Value.Trim()
+        if (-not $target) { continue }
+        $hit = $false
+        foreach ($service in $services) {
+            if ($target -eq $service) { $hit = $true }
+            if ($target.EndsWith("@" + $service)) { $hit = $true }
+            if ($target.EndsWith("target=" + $service)) { $hit = $true }
+        }
+        if (-not $hit) { continue }
+        $deleteName = $target
+        $prefix = "LegacyGeneric:target="
+        if ($deleteName.StartsWith($prefix)) {
+            $deleteName = $deleteName.Substring($prefix.Length)
+        }
+        if ($seen.ContainsKey($deleteName)) { continue }
+        $seen[$deleteName] = $true
+        try { & cmdkey ("/delete:" + $deleteName) | Out-Null } catch {}
+    }
+}
+
 # --- Main uninstall workflow -------------------------------------------------
 try {
     # An installed copy sits inside the folder it deletes. Run a temp copy instead.
@@ -414,9 +471,7 @@ try {
     foreach ($dir in $roots) {
         Remove-InstallTree $dir
     }
-    if (Test-Path -LiteralPath $RecordedInstallFile) {
-        Remove-Item -LiteralPath $RecordedInstallFile -Force -ErrorAction SilentlyContinue
-    }
+    Remove-FridaUserState
 
     Show-FridaNotice -Message "FRIDA UNINSTALLED!" -Title "FRIDA" -ButtonText "Close"
     exit 0

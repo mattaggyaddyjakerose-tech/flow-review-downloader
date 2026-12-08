@@ -80,6 +80,60 @@ def test_first_run_is_skipped_for_configured_settings(tmp_path: Path):
     assert should_run_first_run(loaded) is False
 
 
+# The first file search waits for Python, a project, and a reviewer name.
+def test_file_search_waits_until_setup_is_complete(tmp_path: Path, monkeypatch):
+    from flow_review_downloader.ui import AppController, python_runtime_usable, setup_ready_for_file_search
+
+    assert python_runtime_usable() is True
+    assert setup_ready_for_file_search(AppSettings()) is False
+    partial = AppSettings(
+        demo_mode=True,
+        project_id=1001,
+        project_name="Demo Game",
+        reviewer_id=42,
+        output_root=str(tmp_path),
+        first_run_complete=True,
+    )
+    assert setup_ready_for_file_search(partial) is False
+    ready = AppSettings(
+        demo_mode=True,
+        auth_method="mock",
+        project_id=1001,
+        project_name="Demo Game",
+        reviewer_id=42,
+        reviewer_name="Alex Reviewer",
+        output_root=str(tmp_path),
+        first_run_complete=True,
+    )
+    assert setup_ready_for_file_search(ready) is True
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        AppController,
+        "_start_scan",
+        lambda self, reason: calls.append(reason),
+    )
+    root = tk.Tk()
+    try:
+        app = AppController(root, tmp_path, defer_file_search=True)
+        root.update()
+        try:
+            root.after_cancel(app._startup_after)
+        except tk.TclError:
+            pass
+        app._startup()
+        assert calls == []
+        app.settings = partial
+        app._defer_file_search = False
+        app._startup()
+        assert calls == []
+        app.settings = ready
+        app._startup()
+        assert calls == ["startup"]
+    finally:
+        root.destroy()
+
+
 # Unchecked categories stay out of the preview list and are named in the log.
 def test_disabled_category_is_excluded_from_preview(tmp_path: Path):
     kept, excluded = filter_source_files(

@@ -189,22 +189,6 @@ class MockFlowClient(FlowClient):
                 rows.append(row)
         return rows
 
-    # Already-reviewed versions in one category. Pending and omitted rows stay out.
-    def find_reviewed_sources(self, project_id: int, category: str) -> list[dict[str, Any]]:
-        from .filters import categories_match, is_reviewed_status
-
-        if project_id != 1001:
-            return []
-        pending = self.settings.queue.pending_statuses
-        rows = []
-        for row in self._catalog():
-            if not is_reviewed_status(row.get("status"), pending):
-                continue
-            if not categories_match(str(row["asset"].get("category") or ""), category):
-                continue
-            rows.append(row)
-        return rows
-
     # Stream a local mock fixture file to `dest` while emitting DownloadManager progress callbacks.
     def download_attachment_to(
         self, source: SourceFile, dest: Path, progress=None, cancel_check=None
@@ -270,11 +254,6 @@ class MockFlowClient(FlowClient):
         write(vehicles / "tank_A.spp", b"SUBSTANCE_MOCK_TANK")
         write(character / "hero_D.mb", b"MAYA_BINARY_MOCK_HERO")
         write(character / "hero_D.spp", b"SUBSTANCE_MOCK_HERO")
-        write(weapons / "sword_old.jpg", b"JPG_SWORD_OLD")
-        write(weapons / "sword_latest.jpg", b"JPG_SWORD_LATEST")
-        write(weapons / "sword_pending.jpg", b"JPG_SWORD_PENDING")
-        write(weapons / "bow.jpg", b"JPG_BOW")
-        write(env / "plaza.jpg", b"JPG_PLAZA")
         write(weapons / "preview.png", b"\x89PNG_MOCK")
         write(weapons / "mesh.fbx", b"FBX_MOCK")
         write(weapons / "example.mb.exe", b"NOT_A_MAYA_FILE")
@@ -456,58 +435,6 @@ class MockFlowClient(FlowClient):
                 "version": {"id": 510, "code": "v002", "name": "Sword_A_Overdue_v002", "task_name": "Model"},
                 "files": [
                     {"filename": "sword_A.mb", "kind": "direct", **att(w / "sword_A.mb", 9091)},
-                ],
-            },
-            # Older reviewed jpg. Search All keeps the newer reviewed jpg for this asset.
-            {
-                "id": 511,
-                "status": "apr",
-                "due": due_today - timedelta(days=6),
-                "asset": {"id": 1, "code": "Sword_A", "name": "Sword A", "category": "Weapons"},
-                "version": {"id": 511, "code": "v010", "name": "Sword_A_Review_v010", "task_name": "Review"},
-                "files": [
-                    {"filename": "sword_old.jpg", "kind": "direct", **att(w / "sword_old.jpg", 9111)},
-                ],
-            },
-            # Newest reviewed jpg for Sword A. A later pending jpg must not replace it.
-            {
-                "id": 512,
-                "status": "apr",
-                "due": due_yesterday,
-                "asset": {"id": 1, "code": "Sword_A", "name": "Sword A", "category": "Weapons"},
-                "version": {"id": 512, "code": "v012", "name": "Sword_A_Review_v012", "task_name": "Review"},
-                "files": [
-                    {"filename": "sword_latest.jpg", "kind": "direct", **att(w / "sword_latest.jpg", 9121)},
-                ],
-            },
-            {
-                "id": 513,
-                "status": "rev",
-                "due": due_today,
-                "asset": {"id": 1, "code": "Sword_A", "name": "Sword A", "category": "Weapons"},
-                "version": {"id": 513, "code": "v013", "name": "Sword_A_PendingJpg_v013", "task_name": "Review"},
-                "files": [
-                    {"filename": "sword_pending.jpg", "kind": "direct", **att(w / "sword_pending.jpg", 9131)},
-                ],
-            },
-            {
-                "id": 514,
-                "status": "vwd",
-                "due": due_today - timedelta(days=2),
-                "asset": {"id": 8, "code": "Bow_E", "name": "Bow E", "category": "Weapons"},
-                "version": {"id": 514, "code": "v004", "name": "Bow_E_Review_v004", "task_name": "Review"},
-                "files": [
-                    {"filename": "bow.jpg", "kind": "direct", **att(w / "bow.jpg", 9141)},
-                ],
-            },
-            {
-                "id": 515,
-                "status": "cmpt",
-                "due": due_yesterday,
-                "asset": {"id": 2, "code": "Plaza_B", "name": "Plaza B", "category": "Environment"},
-                "version": {"id": 515, "code": "v008", "name": "Plaza_B_Review_v008", "task_name": "Review"},
-                "files": [
-                    {"filename": "plaza.jpg", "kind": "direct", **att(e / "plaza.jpg", 9151)},
                 ],
             },
         ]

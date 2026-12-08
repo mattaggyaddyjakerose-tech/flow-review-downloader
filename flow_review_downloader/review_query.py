@@ -34,7 +34,6 @@ from .filters import (
     category_label,
     describe_allowed_extensions,
     filter_source_files,
-    is_allowed_payload_filename,
 )
 from .flow_client import FlowClient, FlowError
 from .mock_flow_client import MockFlowClient, build_mock_source_files
@@ -51,45 +50,6 @@ from .paths import format_review_date, resolve_review_destination
 from .settings import AppSettings
 
 log = logging.getLogger(__name__)
-
-
-# Newer created_at, then higher version id, wins.
-def _version_rank(src: SourceFile) -> tuple[str, int]:
-    return (src.version.created_at_utc or "", int(src.version.id or 0))
-
-
-# For each asset, keep files from the newest reviewed version that has this type.
-# An uninspected ZIP stays in the running so a later inspect can find the type.
-def _latest_matching_files(sources: list[SourceFile], extension: str) -> list[SourceFile]:
-    ext = extension.strip().lower()
-    if ext and not ext.startswith("."):
-        ext = "." + ext
-    by_asset: dict[int, list[SourceFile]] = {}
-    for src in sources:
-        by_asset.setdefault(src.asset.id, []).append(src)
-    kept: list[SourceFile] = []
-    for items in by_asset.values():
-        versions: dict[int, list[SourceFile]] = {}
-        for src in items:
-            matches = src.kind == SourceKind.UNRESOLVED_ZIP or is_allowed_payload_filename(
-                src.filename, (ext,)
-            )
-            if matches:
-                versions.setdefault(src.version.id, []).append(src)
-        if not versions:
-            continue
-        best_id = None
-        best_rank: tuple[str, int] | None = None
-        for src in items:
-            if src.version.id not in versions:
-                continue
-            rank = _version_rank(src)
-            if best_rank is None or rank > best_rank:
-                best_rank = rank
-                best_id = src.version.id
-        if best_id is not None:
-            kept.extend(versions[best_id])
-    return kept
 
 
 # Convert a local calendar date and timezone into [midnight, next midnight) UTC ISO bounds.
@@ -331,92 +291,6 @@ class ReviewQueryService:
         if self.settings.demo_mode or isinstance(self.client, MockFlowClient):
             diagnostics.insert(0, "DEMO MODE — mock adapter (no live Flow traffic)")
 
-        return PreviewResult(
-            project=project,
-            reviewer=reviewer,
-            review_date_label=label,
-            destination=str(dest),
-            files=files,
-            exclusions=exclusions,
-            unresolved_archives=unresolved,
-            diagnostics=diagnostics,
-        )
-
-    # Latest already-reviewed file of one type in one category, for each asset.
-    def run_reviewed_search(
-        self,
-        project: ProjectInfo,
-        reviewer: ReviewerInfo,
-        review_day: date,
-        output_root: Path,
-        category: str,
-        extension: str,
-        cancel_check=None,
-        on_status=None,
-    ) -> PreviewResult:
-        def status(msg: str) -> None:
-            if not on_status:
-                return
-            try:
-                on_status(msg)
-            except Exception:
-                log.debug("Reviewed search status callback failed", exc_info=True)
-
-        label = format_review_date(review_day)
-        dest = resolve_review_destination(output_root, review_day)
-        ext = extension.strip().lower()
-        if ext and not ext.startswith("."):
-            ext = "." + ext
-        status(f"Searching reviewed {category} {ext} files")
-        if cancel_check and cancel_check():
-            raise FlowError("Scan cancelled")
-        raw = self.client.find_reviewed_sources(project.id, category)
-        if cancel_check and cancel_check():
-            raise FlowError("Scan cancelled")
-        extra_exclusions: list[ExclusionRecord] = []
-        if isinstance(self.client, MockFlowClient):
-            candidates = build_mock_source_files(self.client, raw)
-        else:
-            candidates, extra_exclusions = self._sources_from_live_rows(raw)
-        seen: set[str] = set()
-        deduped: list[SourceFile] = []
-        for src in candidates:
-            if src.source_id in seen:
-                continue
-            seen.add(src.source_id)
-            deduped.append(src)
-        narrowed = _latest_matching_files(deduped, ext)
-        allowed = (ext,)
-        shown = describe_allowed_extensions(allowed)
-        status(f"Filtering files ({shown})")
-        filter_cfg = FilterConfig(
-            category_aliases=dict(self.settings.category_aliases),
-            treat_props_as_items=self.settings.treat_props_as_items,
-            allowed_extensions=allowed,
-            enabled_categories=(category,),
-        )
-        kept, exclusions = filter_source_files(narrowed, filter_cfg)
-        exclusions.extend(extra_exclusions)
-        files: list[SourceFile] = []
-        unresolved: list[SourceFile] = []
-        for src in kept:
-            if src.kind == SourceKind.UNRESOLVED_ZIP:
-                unresolved.append(src)
-            else:
-                files.append(src)
-        files = self._fill_missing_sizes(files, cancel_check=cancel_check)
-        unresolved = self._fill_missing_sizes(unresolved, cancel_check=cancel_check)
-        diagnostics = [
-            f"Reviewed search: {category} / {ext}",
-            f"Reviewed versions returned: {len(raw)}",
-            f"Latest matching files: {len(files)}",
-            "Most recent reviewed file of this type, one version per asset.",
-        ]
-        client_diags = list(getattr(self.client, "last_scan_diagnostics", []) or [])
-        if client_diags:
-            diagnostics.extend(client_diags)
-        if self.settings.demo_mode or isinstance(self.client, MockFlowClient):
-            diagnostics.insert(0, "DEMO MODE — mock adapter (no live Flow traffic)")
         return PreviewResult(
             project=project,
             reviewer=reviewer,

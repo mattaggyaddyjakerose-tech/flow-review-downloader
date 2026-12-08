@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v34 (v34 = FRIDA App 1.0.24).
-  Automated test suite: 137 passing unit and local-HTTP integration tests.
+  Releases: v11 through v35 (v35 = FRIDA App 1.0.25).
+  Automated test suite: 135 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v34)
+  3) Chronological Version History (v1 through v35)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.24"`.
+                           and `__version__ = "1.0.25"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -1139,4 +1139,25 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   each asset in that category. Pending reviews stay on Get Date and Refresh.
   Sort, the search box, and FETCH work on that list the same way as before.
 - Tests: 137 passing.
+================================================================================
+
+[v35 (App 1.0.25) - Setup before search, clean uninstall]
+- Version: `__version__ = "1.0.25"`.
+- The Preview category dropdown, file-type dropdown, and Search All button
+  are gone. Exclusions still holds the project categories and file types
+  used by the normal pending-review search.
+- FRIDA does not search for files during install or a first-run wizard.
+  The first search runs only after Python is usable, a project is set, and
+  a reviewer name is set. A partial setup does not auto-search.
+- Uninstall deletes the saved user state so the next install is a first run:
+  %LOCALAPPDATA%\FRIDA\settings.json
+  %LOCALAPPDATA%\FRIDA\custom_avatar.png
+  %LOCALAPPDATA%\FRIDA\.secret_store\
+  %LOCALAPPDATA%\FRIDA\auth_browser_profile\
+  %LOCALAPPDATA%\FRIDA\install_path.txt
+  and the same settings.json, custom_avatar.png, .secret_store, and
+  auth_browser_profile under %LOCALAPPDATA%\FlowReviewDownloader.
+  Windows Credential Manager entries for FRIDA and FlowReviewDownloader
+  are removed. Logs under %LOCALAPPDATA%\FRIDA\logs are kept.
+- Tests: 135 passing.
 ================================================================================

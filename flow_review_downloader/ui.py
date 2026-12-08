@@ -108,6 +108,7 @@ from .settings import (
     categories_follow_historical_default,
     save_settings,
     script_api_key_secret_name,
+    settings_look_configured,
     session_token_secret_name,
     should_run_first_run,
     store_secret,
@@ -442,6 +443,42 @@ def center_window(
         window.geometry(f"{w}x{h}+{x}+{y}")
     except tk.TclError:
         log.debug("Could not center window", exc_info=True)
+
+
+# True when this process is a real Python that can keep the windows open.
+# The Windows Store stub cannot. References: setup_ready_for_file_search().
+def python_runtime_usable() -> bool:
+    exe = (getattr(sys, "executable", "") or "").strip()
+    if not exe:
+        return False
+    path = Path(exe)
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    lowered = str(path).replace("/", "\\").lower()
+    if "\\windowsapps\\" in lowered:
+        return False
+    return True
+
+
+# First file search waits until setup is finished.
+# Python must be usable, a project must be chosen, and the reviewer name must be set.
+# A half-finished first run does not search. A settings file from before the wizard,
+# with project, reviewer name, and destination already saved, still does.
+# References: AppController._startup(), AppController._start_scan().
+def setup_ready_for_file_search(settings: AppSettings) -> bool:
+    if not python_runtime_usable():
+        return False
+    has_project = settings.project_id is not None or bool((settings.project_name or "").strip())
+    has_reviewer_name = bool((settings.reviewer_name or "").strip())
+    has_output = bool((settings.output_root or "").strip())
+    if not (has_project and has_reviewer_name and has_output):
+        return False
+    if settings.first_run_complete:
+        return True
+    return settings_look_configured(settings)
 
 
 # Decide whether saved settings are complete enough to skip the manual Start gate and open Preview.
@@ -2557,7 +2594,13 @@ class SettingsForm(ttk.Frame):
 # References: settings.load_settings(), flow_client.create_client(), review_query.ReviewQueryService.
 class AppController:
     # Load settings, build the single window, center it, and schedule the startup scan or Settings view.
-    def __init__(self, root: tk.Tk, app_data_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        app_data_dir: Optional[Path] = None,
+        *,
+        defer_file_search: bool = False,
+    ) -> None:
         self.root = root
         self.app_data_dir = app_data_dir
         self.settings = load_settings(app_data_dir)
@@ -2570,6 +2613,9 @@ class AppController:
         self._inspected_archives: dict[str, Path] = {}
         self._busy_download = False
         self._scanning = False
+        # Install and a new first run set this until the wizard finishes.
+        # While it is set, FRIDA does not search for files.
+        self._defer_file_search = bool(defer_file_search)
         # Calendar day the review-date field is following. None means the user
         # picked a specific day and Refresh must not jump forward at midnight.
         self._pinned_today: Optional[date] = date.today()
@@ -2590,7 +2636,10 @@ class AppController:
         center_window(self.root, width=1200, height=800)
 
         session_ok = self._session_is_present(self.settings)
-        if is_auto_preview_ready(self.settings, session_present=session_ok):
+        search_ready = (
+            not self._defer_file_search and setup_ready_for_file_search(self.settings)
+        )
+        if search_ready and is_auto_preview_ready(self.settings, session_present=session_ok):
             self._show_view("preview")
             self._show_thinking("Starting FRIDA")
         else:
@@ -2728,21 +2777,8 @@ class AppController:
         self.dest_label = ttk.Label(stack, textvariable=self.dest_var)
         self.dest_label.grid(row=2, column=3, sticky="w", padx=6)
 
-        # Reviewed-file search sits between Get Date and the Preview search box.
-        self.reviewed_row = ttk.Frame(stack)
-        self.reviewed_row.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        self.reviewed_category = ttk.Combobox(self.reviewed_row, state="readonly", width=16)
-        self.reviewed_category.pack(side=tk.LEFT)
-        self.reviewed_extension = ttk.Combobox(self.reviewed_row, state="readonly", width=8)
-        self.reviewed_extension.pack(side=tk.LEFT, padx=(6, 0))
-        self.search_all_btn = ttk.Button(
-            self.reviewed_row, text="Search All", command=self._search_all_reviewed
-        )
-        self.search_all_btn.pack(side=tk.LEFT, padx=(6, 0))
-        self._refresh_reviewed_choices()
-
         self.preview_tools = ttk.Frame(stack)
-        self.preview_tools.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.preview_tools.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
         search_style = ttk.Style(self.root)
         self._search_fg = search_style.lookup("TEntry", "foreground") or "#000000"
         search_style.configure("SearchPlaceholder.TEntry", foreground=SEARCH_PLACEHOLDER_FG)
@@ -2991,7 +3027,6 @@ class AppController:
             self._render_diagnostics()
             self.header_nav.grid_configure(padx=0)
         else:
-            self._refresh_reviewed_choices()
             self._schedule_preview_align()
         if self.thinking.winfo_ismapped():
             self.thinking.lift()
@@ -3095,6 +3130,15 @@ class AppController:
     # Connect, restore project and reviewer, then scan immediately or stay on Settings when setup is incomplete.
     def _startup(self) -> None:
         self._refresh_mode_badge()
+        if self._defer_file_search or not setup_ready_for_file_search(self.settings):
+            self._hide_thinking()
+            self._show_view("settings")
+            self.status_var.set(
+                "Finish setup before FRIDA searches for files. "
+                "A usable Python, a project, and a reviewer name are required."
+            )
+            self._refresh_dest_preview()
+            return
         ready = is_auto_preview_ready(self.settings, session_present=self._session_is_present(self.settings))
         if not ready:
             self._hide_thinking()
@@ -3464,12 +3508,16 @@ class AppController:
             self.settings_form.load(self.settings)
         except tk.TclError:
             pass
-        if self._connect_for_preview():
+        if setup_ready_for_file_search(self.settings):
+            self._defer_file_search = False
+        if self._connect_for_preview() and not self._defer_file_search:
             self._show_view("preview")
             self._start_scan("startup")
         else:
             self._show_view("settings")
-            self.status_var.set("Setup saved. Finish anything still missing, then Save & Preview.")
+            self.status_var.set(
+                "Setup is not complete. Choose a project and a reviewer name, then Save & Preview."
+            )
 
     # Validate Settings, persist them, and open Preview with a fresh scan when the setup is usable.
     def _on_save_settings(self) -> None:
@@ -3499,6 +3547,8 @@ class AppController:
         self._refresh_mode_badge()
         self._refresh_dest_preview()
         self.settings_form.load(self.settings)
+        if setup_ready_for_file_search(self.settings):
+            self._defer_file_search = False
         if self._connect_for_preview():
             self._show_view("preview")
             self._start_scan("settings")
@@ -3578,98 +3628,17 @@ class AppController:
         except Exception as exc:
             self.status_var.set(f"Could not open log folder: {exc}")
 
-    # Included categories and file types for the reviewed-file dropdowns.
-    def _refresh_reviewed_choices(self) -> None:
-        if not hasattr(self, "reviewed_category"):
-            return
-        if hasattr(self, "_category_grid"):
-            categories = self.collect_enabled_categories()
-        else:
-            categories = []
-        if not categories:
-            categories = normalize_enabled_categories(self.settings.enabled_categories)
-        if hasattr(self, "custom_ext_var"):
-            extensions = self.collect_allowed_extensions()
-        else:
-            extensions = []
-        if not extensions:
-            extensions = normalize_allowed_extensions(self.settings.allowed_extensions) or [".mb", ".spp"]
-        current_category = str(self.reviewed_category.get() or "")
-        current_ext = str(self.reviewed_extension.get() or "")
-        self.reviewed_category.configure(values=categories)
-        self.reviewed_extension.configure(values=extensions)
-        if current_category in categories:
-            self.reviewed_category.set(current_category)
-        elif categories:
-            self.reviewed_category.set(categories[0])
-        else:
-            self.reviewed_category.set("")
-        if current_ext in extensions:
-            self.reviewed_extension.set(current_ext)
-        elif extensions:
-            self.reviewed_extension.set(extensions[0])
-        else:
-            self.reviewed_extension.set("")
-
-    # Search the project for the latest already-reviewed file of one type in one category.
-    def _search_all_reviewed(self) -> None:
-        if self._scanning or self._busy_download:
-            return
-        if not self.project or not self.reviewer or not self.settings.output_root:
-            self._hide_thinking()
-            self._show_view("settings")
-            self.status_var.set("Project, reviewer, and destination are required before Preview.")
-            return
-        self._refresh_reviewed_choices()
-        category = str(self.reviewed_category.get() or "").strip()
-        extension = str(self.reviewed_extension.get() or "").strip()
-        if not category or not extension:
-            messagebox.showinfo(
-                APP_NAME,
-                "Choose a category and a file type, then click Search All.",
-                parent=self.root,
-            )
-            return
-        try:
-            review_day = self._parse_date()
-        except Exception as exc:
-            messagebox.showerror(APP_NAME, f"Invalid review date:\n{exc}", parent=self.root)
-            return
-        self._scanning = True
-        self._scan_cancel.clear()
-        self._show_view("preview")
-        self._show_thinking(f"Searching reviewed {category} {extension} files")
-        self.status_var.set(f"Searching reviewed {category} {extension} files...")
-        project = self.project
-        reviewer = self.reviewer
-
-        def report(msg: str) -> None:
-            self.root.after(0, lambda m=msg: self.thinking.set_status(m) if self._scanning else None)
-
-        def worker() -> None:
-            try:
-                self.client.prepare_for_rescan()
-                result = ReviewQueryService(self.client, self.settings).run_reviewed_search(
-                    project,
-                    reviewer,
-                    review_day,
-                    Path(self.settings.output_root),
-                    category,
-                    extension,
-                    cancel_check=self._scan_cancel.is_set,
-                    on_status=report,
-                )
-                self.root.after(0, lambda r=result: self._scan_done(r))
-            except Exception as exc:
-                log.exception("Reviewed search failed")
-                err = exc
-                self.root.after(0, lambda e=err: self._scan_failed(e))
-
-        threading.Thread(target=worker, daemon=True).start()
-
     # Run a read-only scan on a background thread while the Thinking overlay covers this window.
     def _start_scan(self, reason: str) -> None:
         if self._scanning or self._busy_download:
+            return
+        if self._defer_file_search or not setup_ready_for_file_search(self.settings):
+            self._hide_thinking()
+            self._show_view("settings")
+            self.status_var.set(
+                "Finish setup before FRIDA searches for files. "
+                "A usable Python, a project, and a reviewer name are required."
+            )
             return
         if not self.project or not self.reviewer or not self.settings.output_root:
             self._hide_thinking()
@@ -4353,10 +4322,13 @@ def run_app(app_data_dir: Optional[Path] = None, *, force_first_run: bool = Fals
             style.theme_use("clam")
     except tk.TclError:
         pass
-    app = AppController(root, app_data_dir=app_data_dir)
+    # A first run, including the installer's --first-run launch, must not search
+    # until the wizard saves a project and a reviewer name.
+    defer_search = should_run_first_run(load_settings(app_data_dir), forced=force_first_run)
+    app = AppController(root, app_data_dir=app_data_dir, defer_file_search=defer_search)
     # Tests build AppController directly. Only the real desktop entry opens the wizard,
     # and only when setup is unfinished or the user passed --first-run.
-    if should_run_first_run(app.settings, forced=force_first_run):
+    if defer_search:
         # Install always passes --first-run. Do not pre-select the previous
         # project and user; Step 4 loads the live lists and prefers the signed-in name.
         root.after(50, lambda: app.open_first_run_wizard(reset_saved_identity=True))
