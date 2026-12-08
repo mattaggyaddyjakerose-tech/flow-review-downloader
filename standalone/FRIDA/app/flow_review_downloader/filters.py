@@ -123,6 +123,25 @@ def _category_bucket(label: str, aliases: dict[str, str]) -> str:
     return label
 
 
+# Status codes that are not a finished review. Pending-review codes are added by the caller.
+NOT_REVIEWED_STATUS_CODES = frozenset({"", "wtg", "ip", "rdy", "omt", "na", "hld", "dis"})
+
+
+# True when a version has left the pending queue and was actually reviewed.
+def is_reviewed_status(status: Optional[str], pending_codes: Optional[Iterable[str]] = None) -> bool:
+    code = _normalize_label(str(status or "")).replace(" ", "_")
+    if not code or code in NOT_REVIEWED_STATUS_CODES:
+        return False
+    pending = {"rev", "pending_review"}
+    for item in pending_codes or ():
+        token = _normalize_label(str(item or "")).replace(" ", "_")
+        if token:
+            pending.add(token)
+    if code in pending or ("pending" in code and "review" in code):
+        return False
+    return True
+
+
 # True when two Flow spellings are the same category, including singular/plural and aliases.
 def categories_match(left: str, right: str, aliases: Optional[dict[str, str]] = None) -> bool:
     first = _normalize_label(category_label(left))

@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v33 (v33 = FRIDA App 1.0.23).
-  Automated test suite: 132 passing unit and local-HTTP integration tests.
+  Releases: v11 through v34 (v34 = FRIDA App 1.0.24).
+  Automated test suite: 137 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v33)
+  3) Chronological Version History (v1 through v34)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -153,7 +153,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.23"`.
+                           and `__version__ = "1.0.24"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -1122,4 +1122,21 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   square as the Preview dog. Replace and Revert update that preview and the
   Preview pane together.
 - Tests: 132 passing.
+================================================================================
+
+[v34 (App 1.0.24) - Python install help, confirm screen, Search All]
+- Version: `__version__ = "1.0.24"`.
+- When no usable Python is found, the installer still takes a path and
+  Browse. Download Python opens the official Windows page. The text says to
+  use the full installer (Install Now, or leave tcl/tk and IDLE checked) and
+  not the embeddable package. Try again searches again without closing FRIDA.
+- The first installer screen says "Install FRIDA?". The extra YES/NO
+  explanation is gone. YES still opens the folder step and NO still closes
+  the window. The avatar bottom lines up with YES and NO.
+- Preview has a row between Get Date and Search: a category dropdown of the
+  included project categories, a file-type dropdown of the included types,
+  and Search All. It lists the newest already-reviewed file of that type for
+  each asset in that category. Pending reviews stay on Get Date and Refresh.
+  Sort, the search box, and FETCH work on that list the same way as before.
+- Tests: 137 passing.
 ================================================================================

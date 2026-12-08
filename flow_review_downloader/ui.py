@@ -2728,8 +2728,21 @@ class AppController:
         self.dest_label = ttk.Label(stack, textvariable=self.dest_var)
         self.dest_label.grid(row=2, column=3, sticky="w", padx=6)
 
+        # Reviewed-file search sits between Get Date and the Preview search box.
+        self.reviewed_row = ttk.Frame(stack)
+        self.reviewed_row.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.reviewed_category = ttk.Combobox(self.reviewed_row, state="readonly", width=16)
+        self.reviewed_category.pack(side=tk.LEFT)
+        self.reviewed_extension = ttk.Combobox(self.reviewed_row, state="readonly", width=8)
+        self.reviewed_extension.pack(side=tk.LEFT, padx=(6, 0))
+        self.search_all_btn = ttk.Button(
+            self.reviewed_row, text="Search All", command=self._search_all_reviewed
+        )
+        self.search_all_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self._refresh_reviewed_choices()
+
         self.preview_tools = ttk.Frame(stack)
-        self.preview_tools.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.preview_tools.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
         search_style = ttk.Style(self.root)
         self._search_fg = search_style.lookup("TEntry", "foreground") or "#000000"
         search_style.configure("SearchPlaceholder.TEntry", foreground=SEARCH_PLACEHOLDER_FG)
@@ -2978,6 +2991,7 @@ class AppController:
             self._render_diagnostics()
             self.header_nav.grid_configure(padx=0)
         else:
+            self._refresh_reviewed_choices()
             self._schedule_preview_align()
         if self.thinking.winfo_ismapped():
             self.thinking.lift()
@@ -3563,6 +3577,95 @@ class AppController:
                 subprocess.Popen(["xdg-open", path])
         except Exception as exc:
             self.status_var.set(f"Could not open log folder: {exc}")
+
+    # Included categories and file types for the reviewed-file dropdowns.
+    def _refresh_reviewed_choices(self) -> None:
+        if not hasattr(self, "reviewed_category"):
+            return
+        if hasattr(self, "_category_grid"):
+            categories = self.collect_enabled_categories()
+        else:
+            categories = []
+        if not categories:
+            categories = normalize_enabled_categories(self.settings.enabled_categories)
+        if hasattr(self, "custom_ext_var"):
+            extensions = self.collect_allowed_extensions()
+        else:
+            extensions = []
+        if not extensions:
+            extensions = normalize_allowed_extensions(self.settings.allowed_extensions) or [".mb", ".spp"]
+        current_category = str(self.reviewed_category.get() or "")
+        current_ext = str(self.reviewed_extension.get() or "")
+        self.reviewed_category.configure(values=categories)
+        self.reviewed_extension.configure(values=extensions)
+        if current_category in categories:
+            self.reviewed_category.set(current_category)
+        elif categories:
+            self.reviewed_category.set(categories[0])
+        else:
+            self.reviewed_category.set("")
+        if current_ext in extensions:
+            self.reviewed_extension.set(current_ext)
+        elif extensions:
+            self.reviewed_extension.set(extensions[0])
+        else:
+            self.reviewed_extension.set("")
+
+    # Search the project for the latest already-reviewed file of one type in one category.
+    def _search_all_reviewed(self) -> None:
+        if self._scanning or self._busy_download:
+            return
+        if not self.project or not self.reviewer or not self.settings.output_root:
+            self._hide_thinking()
+            self._show_view("settings")
+            self.status_var.set("Project, reviewer, and destination are required before Preview.")
+            return
+        self._refresh_reviewed_choices()
+        category = str(self.reviewed_category.get() or "").strip()
+        extension = str(self.reviewed_extension.get() or "").strip()
+        if not category or not extension:
+            messagebox.showinfo(
+                APP_NAME,
+                "Choose a category and a file type, then click Search All.",
+                parent=self.root,
+            )
+            return
+        try:
+            review_day = self._parse_date()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Invalid review date:\n{exc}", parent=self.root)
+            return
+        self._scanning = True
+        self._scan_cancel.clear()
+        self._show_view("preview")
+        self._show_thinking(f"Searching reviewed {category} {extension} files")
+        self.status_var.set(f"Searching reviewed {category} {extension} files...")
+        project = self.project
+        reviewer = self.reviewer
+
+        def report(msg: str) -> None:
+            self.root.after(0, lambda m=msg: self.thinking.set_status(m) if self._scanning else None)
+
+        def worker() -> None:
+            try:
+                self.client.prepare_for_rescan()
+                result = ReviewQueryService(self.client, self.settings).run_reviewed_search(
+                    project,
+                    reviewer,
+                    review_day,
+                    Path(self.settings.output_root),
+                    category,
+                    extension,
+                    cancel_check=self._scan_cancel.is_set,
+                    on_status=report,
+                )
+                self.root.after(0, lambda r=result: self._scan_done(r))
+            except Exception as exc:
+                log.exception("Reviewed search failed")
+                err = exc
+                self.root.after(0, lambda e=err: self._scan_failed(e))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # Run a read-only scan on a background thread while the Thinking overlay covers this window.
     def _start_scan(self, reason: str) -> None:

@@ -38,7 +38,7 @@ from typing import Any, Optional
 import urllib.request
 from urllib.parse import urlparse
 
-from .filters import category_label
+from .filters import categories_match, category_label, is_reviewed_status
 from .models import ProjectInfo, ReviewerInfo, SchemaDiagnostic, SourceFile
 from .settings import (
     CANONICAL_CATEGORY_ORDER,
@@ -292,6 +292,11 @@ class FlowClient(ABC):
         include_overdue: bool,
     ) -> list[dict[str, Any]]:
         """Return raw review-linked source records for the query layer."""
+
+    # Already-reviewed versions in one asset category. Not limited to the pending queue.
+    def find_reviewed_sources(self, project_id: int, category: str) -> list[dict[str, Any]]:
+        """Return reviewed versions for one category. The default is an empty list."""
+        return []
 
     # Download a direct file or parent ZIP archive into a staging destination path.
     @abstractmethod
@@ -1109,6 +1114,85 @@ class LiveFlowClient(FlowClient):
             return []
 
         return self._enrich_versions_with_files(sg, in_window, tasks_by_id)
+
+    # Versions in one category whose status is already reviewed, not the pending queue.
+    def find_reviewed_sources(self, project_id: int, category: str) -> list[dict[str, Any]]:
+        sg = self._require()
+        self.last_scan_diagnostics = []
+        wanted = str(category or "").strip()
+        if not wanted:
+            return []
+        asset_fields = self._entity_fields(sg, "Asset")
+        ver_fields = self._entity_fields(sg, "Version")
+        if "sg_asset_type" not in asset_fields or "entity" not in ver_fields:
+            self.last_scan_diagnostics.append(
+                "Reviewed search needs Asset.sg_asset_type and Version.entity."
+            )
+            return []
+        pending_codes = self._resolve_pending_status_codes(ver_fields)
+        proj_ref = {"type": "Project", "id": project_id}
+        asset_query = [name for name in ("id", "code", "sg_asset_type") if name in asset_fields]
+        if "id" not in asset_query:
+            asset_query.insert(0, "id")
+        assets = self._sg_find_all(sg, "Asset", [["project", "is", proj_ref]], asset_query)
+        matched = [
+            asset
+            for asset in assets
+            if categories_match(category_label(asset.get("sg_asset_type")), wanted)
+        ]
+        self.last_scan_diagnostics.append(
+            f"Assets in {wanted}: {len(matched)} of {len(assets)}"
+        )
+        if not matched:
+            return []
+        desired = [
+            "id",
+            "code",
+            "name",
+            "sg_status_list",
+            "entity",
+            "sg_task",
+            "created_at",
+            "updated_at",
+            "description",
+            "sg_uploaded_movie",
+            "sg_path_to_movie",
+            "sg_path_to_frames",
+            "sg_path_to_geometry",
+            "attachments",
+            "published_files",
+        ]
+        ver_query = [name for name in desired if name in ver_fields] if ver_fields else ["id", "code", "entity"]
+        if "id" not in ver_query:
+            ver_query.insert(0, "id")
+        if "sg_status_list" in ver_fields and "sg_status_list" not in ver_query:
+            ver_query.append("sg_status_list")
+        reviewed: list[dict[str, Any]] = []
+        refs = [{"type": "Asset", "id": int(asset["id"])} for asset in matched if asset.get("id")]
+        for index in range(0, len(refs), 100):
+            chunk = refs[index : index + 100]
+            batch = self._sg_find_all(
+                sg,
+                "Version",
+                [["project", "is", proj_ref], ["entity", "in", chunk]],
+                ver_query,
+            )
+            for row in batch:
+                if is_reviewed_status(row.get("sg_status_list"), pending_codes):
+                    reviewed.append(row)
+        self.last_scan_diagnostics.append(
+            f"Already-reviewed versions in {wanted}: {len(reviewed)}"
+        )
+        if not reviewed:
+            return []
+        for row in reviewed:
+            raw_ts = row.get("created_at") or row.get("updated_at")
+            ts = self._parse_timestamp(raw_ts)
+            if ts is not None:
+                row["_review_timestamp_utc"] = ts.astimezone(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+        return self._enrich_versions_with_files(sg, reviewed, {})
 
     # Batch-fetch Assets, PublishedFiles, Attachments, and Note attachments for the matched Versions.
     # References: find_review_sources(), review_query.ReviewQueryService._sources_from_live_rows().

@@ -634,7 +634,10 @@ def test_preview_stack_and_fetch_swatch(tmp_path: Path):
         assert app._avatar_photo.height() == AVATAR_SIZE
         assert app.avatar_label.winfo_rootx() < app.project_btn.winfo_rootx()
         assert app.project_btn.winfo_rooty() < app.reviewer_btn.winfo_rooty() < app.today_btn.winfo_rooty()
-        assert app.today_btn.winfo_rooty() < app.preview_tools.winfo_rooty()
+        assert app.today_btn.winfo_rooty() < app.reviewed_row.winfo_rooty() < app.preview_tools.winfo_rooty()
+        assert app.search_all_btn.cget("text") == "Search All"
+        assert "Weapons" in app.reviewed_category.cget("values")
+        assert ".mb" in app.reviewed_extension.cget("values")
         assert abs(app.project_btn.winfo_rootx() - app.reviewer_btn.winfo_rootx()) <= 2
         assert abs(app.reviewer_btn.winfo_rootx() - app.today_btn.winfo_rootx()) <= 2
         assert abs(app.project_btn.winfo_width() - app.reviewer_btn.winfo_width()) <= 2

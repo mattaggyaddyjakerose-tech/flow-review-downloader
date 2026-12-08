@@ -12,7 +12,7 @@ Connections:
 """
 
 # Package-wide release version and canonical FRIDA identifiers referenced across the app.
-__version__ = "1.0.23"
+__version__ = "1.0.24"
 APP_NAME = "FRIDA"
 APP_FULL_NAME = "FRIDA — Flow Review Item Download Assistant"
 APP_DATA_DIRNAME = "FRIDA"
