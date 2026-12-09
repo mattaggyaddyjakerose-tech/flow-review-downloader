@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v35).
+  Windows GUI installer for FRIDA - Flow Review Item Download Assistant (v36).
 
 .DESCRIPTION
   Purpose:
@@ -820,7 +820,7 @@ function Report-InstallProgress {
 # Validate payload files, select Python, copy files, build .venv, install packages, and create shortcuts.
 function Invoke-FridaInstall {
 Write-Host ""
-Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v35)" -ForegroundColor White
+Write-Host "  FRIDA - Flow Review Item Download Assistant (Install v36)" -ForegroundColor White
 Write-Host "  =========================================================" -ForegroundColor White
 Write-Host "  Accepts Python 3.11 or newer (3.12 / 3.13 / 3.14 OK)."
 Write-Host "  Auto-detects python.exe; if several exist, picks the newest."
@@ -1050,7 +1050,7 @@ $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FRIDA
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallString = """" + $wscriptExe + """ " + $uninstallArgs
 New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value "FRIDA" -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.25" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value "1.0.26" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "FRIDA" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallRoot -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallString -PropertyType String -Force | Out-Null

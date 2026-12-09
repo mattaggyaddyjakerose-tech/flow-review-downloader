@@ -33,6 +33,7 @@ from .models import ProjectInfo, ReviewerInfo
 from .settings import (
     CANONICAL_CATEGORY_ORDER,
     COMMON_SEARCH_EXTENSIONS,
+    FILE_TYPE_GROUPS,
     AppSettings,
     clear_session_token,
     has_session_token,
@@ -623,22 +624,21 @@ class FirstRunWizard(tk.Toplevel):
             frame,
             text=(
                 "Choose the file types FRIDA may fetch. Maya (.mb) and Substance (.spp) "
-                "start checked. ZIP files stay containers and are never a payload type."
+                "start checked. 3D, 2D, and final packages are listed on their own rows. "
+                "A checked .zip is downloaded as the package. An unchecked .zip stays a container."
             ),
             wraplength=560,
         ).pack(anchor=tk.W, pady=(0, 8))
         allowed = set(normalize_allowed_extensions(self._base.allowed_extensions))
-        grid = ttk.Frame(frame)
-        grid.pack(fill=tk.X)
-        for col in range(4):
-            grid.columnconfigure(col, weight=1)
         self._ext_vars: dict[str, tk.BooleanVar] = {}
-        for index, ext in enumerate(COMMON_SEARCH_EXTENSIONS):
-            var = tk.BooleanVar(value=ext in allowed)
-            self._ext_vars[ext] = var
-            ttk.Checkbutton(grid, text=ext, variable=var).grid(
-                row=index // 4, column=index % 4, sticky=tk.W, padx=4, pady=2
-            )
+        for label, exts in FILE_TYPE_GROUPS:
+            row = ttk.Frame(frame)
+            row.pack(fill=tk.X, pady=2)
+            ttk.Label(row, text=label, width=16).pack(side=tk.LEFT)
+            for ext in exts:
+                var = tk.BooleanVar(value=ext in allowed)
+                self._ext_vars[ext] = var
+                ttk.Checkbutton(row, text=ext, variable=var).pack(side=tk.LEFT, padx=4)
         custom = ttk.Frame(frame)
         custom.pack(fill=tk.X, pady=(8, 0))
         ttk.Label(custom, text="Custom extensions:").pack(side=tk.LEFT)

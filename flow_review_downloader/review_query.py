@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from .archive_service import ArchiveLimits, eligible_payload_members
 from .filters import (
     FilterConfig,
+    allowed_extension_set,
     category_label,
     describe_allowed_extensions,
     filter_source_files,
@@ -423,7 +424,14 @@ class ReviewQueryService:
                 if not fname:
                     continue
                 ext = Path(fname).suffix.lower()
-                kind = SourceKind.UNRESOLVED_ZIP if ext == ".zip" else SourceKind.DIRECT
+                zip_is_package = ext == ".zip" and "zip" in allowed_extension_set(
+                    self.settings.allowed_extensions
+                )
+                kind = (
+                    SourceKind.DIRECT
+                    if ext != ".zip" or zip_is_package
+                    else SourceKind.UNRESOLVED_ZIP
+                )
                 size_raw = entry.get("size_bytes")
                 size_bytes = int(size_raw) if isinstance(size_raw, (int, float)) else None
                 out.append(

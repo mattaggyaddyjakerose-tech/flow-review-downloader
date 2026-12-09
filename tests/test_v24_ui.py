@@ -127,7 +127,7 @@ def test_open_review_folder_matches_fetch_and_tree(tmp_path: Path):
         mapped = []
 
         def walk(node: tk.Misc) -> None:
-            if node.winfo_class() in ("TButton", "Button") and node.winfo_ismapped():
+            if (node.winfo_class() in ("TButton", "Button") or getattr(node, "_frida_button", False)) and node.winfo_ismapped():
                 mapped.append(str(node.cget("text")))
             for child in node.winfo_children():
                 walk(child)
@@ -151,7 +151,7 @@ def test_open_review_folder_matches_fetch_and_tree(tmp_path: Path):
         walk_after = []
 
         def walk2(node: tk.Misc) -> None:
-            if node.winfo_class() in ("TButton", "Button") and node.winfo_ismapped():
+            if (node.winfo_class() in ("TButton", "Button") or getattr(node, "_frida_button", False)) and node.winfo_ismapped():
                 if str(node.cget("text")) == "Open review folder":
                     walk_after.append(node)
             for child in node.winfo_children():

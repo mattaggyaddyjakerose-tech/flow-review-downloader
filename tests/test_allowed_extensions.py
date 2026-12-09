@@ -43,7 +43,7 @@ def test_missing_allowed_extensions_key_defaults_to_mb_and_spp(tmp_path: Path):
     loaded = load_settings(tmp_path)
     assert loaded.allowed_extensions == [".mb", ".spp"]
     assert AppSettings().allowed_extensions == [".mb", ".spp"]
-    assert normalize_allowed_extensions([".USD", "abc", ".zip", "bad ext"]) == [".usd", ".abc"]
+    assert normalize_allowed_extensions([".USD", "abc", ".zip", "bad ext"]) == [".usd", ".abc", ".zip"]
 
 
 # Default rules still reject png. An explicit allowlist accepts png, mp4, and usd.
@@ -56,6 +56,8 @@ def test_selected_media_and_custom_extensions_are_payloads():
     assert classify_filename("hero.usd", allowed)[0] == "payload"
     assert classify_filename("example.mb.exe", allowed)[0] == "prohibited"
     assert classify_filename("pack.zip", allowed)[0] == "zip"
+    assert classify_filename("pack.zip", [".zip", ".mb"])[0] == "payload"
+    assert is_allowed_payload_filename("pack.zip", [".zip"])
 
 
 # Demo Preview keeps checked types from loose files and ZIPs, and logs the rest.

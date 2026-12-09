@@ -269,7 +269,7 @@ def _button_texts(widget: tk.Misc) -> list[str]:
 
     # Visit every descendant. Mapping does not matter; the tab that owns the button does.
     def walk(node: tk.Misc) -> None:
-        if node.winfo_class() in ("TButton", "Button"):
+        if node.winfo_class() in ("TButton", "Button") or getattr(node, "_frida_button", False):
             texts.append(str(node.cget("text")))
         for child in node.winfo_children():
             walk(child)
@@ -292,7 +292,7 @@ def _mapped_button_texts(widget: tk.Misc) -> list[str]:
 
     # Visit every descendant. A packed-away button is not mapped, so it is not counted.
     def walk(node: tk.Misc) -> None:
-        if node.winfo_class() in ("TButton", "Button") and node.winfo_ismapped():
+        if (node.winfo_class() in ("TButton", "Button") or getattr(node, "_frida_button", False)) and node.winfo_ismapped():
             texts.append(str(node.cget("text")))
         for child in node.winfo_children():
             walk(child)
@@ -369,7 +369,7 @@ def _assert_preview_header(app) -> None:
     bar = [
         str(child.cget("text"))
         for child in app.preview_tools.winfo_children()
-        if child.winfo_class() in ("TButton", "Button")
+        if child.winfo_class() in ("TButton", "Button") or getattr(child, "_frida_button", False)
     ]
     assert bar == ["Select all", "Deselect all", "Refresh"]
     assert not hasattr(app, "preview_settings_btn")
@@ -396,8 +396,8 @@ def test_view_switch_and_settings_sections(tmp_path: Path):
         active = app.settings_notebook.tab_face(app.settings_notebook.tabs()[0])
         inactive = app.settings_notebook.tab_face(app.settings_notebook.tabs()[1])
         assert active.cget("bg") != inactive.cget("bg")
-        assert active.cget("bg") == "#ffffff"
-        assert inactive.cget("bg") == "#c4c4c4"
+        assert active.cget("bg").lower() == "#e8d8c3"
+        assert inactive.cget("bg").lower() == "#6b4f3a"
         assert int(active.cget("bd")) >= 2
         assert int(inactive.cget("bd")) >= 2
         assert int(active.cget("padx")) >= 16
@@ -405,8 +405,8 @@ def test_view_switch_and_settings_sections(tmp_path: Path):
         assert int(app.settings_notebook.cget("highlightthickness")) >= 2
         app.settings_notebook.select(app.settings_notebook.tabs()[1])
         root.update()
-        assert app.settings_notebook.tab_face(app.settings_notebook.tabs()[1]).cget("bg") == "#ffffff"
-        assert app.settings_notebook.tab_face(app.settings_notebook.tabs()[0]).cget("bg") == "#c4c4c4"
+        assert app.settings_notebook.tab_face(app.settings_notebook.tabs()[1]).cget("bg").lower() == "#e8d8c3"
+        assert app.settings_notebook.tab_face(app.settings_notebook.tabs()[0]).cget("bg").lower() == "#6b4f3a"
         checked = [ext for ext, var in app._ext_vars.items() if var.get()]
         assert checked == [".mb", ".spp"]
         assert app.custom_ext_var.get() == ""
@@ -656,17 +656,17 @@ def test_preview_stack_and_fetch_swatch(tmp_path: Path):
         bar = [
             str(child.cget("text"))
             for child in app.preview_tools.winfo_children()
-            if child.winfo_class() in ("TButton", "Button")
+            if child.winfo_class() in ("TButton", "Button") or getattr(child, "_frida_button", False)
         ]
         assert bar == ["Select all", "Deselect all", "Refresh"]
 
-        assert app.fetch_btn.winfo_class() == "Button"
+        assert getattr(app.fetch_btn, "_frida_button", False)
         assert app.fetch_btn.cget("text") == "FETCH!"
         assert app.fetch_btn.winfo_rootx() > app.project_btn.winfo_rootx()
         assert app.fetch_btn.winfo_rooty() < app.tree.winfo_rooty()
         assert str(app.fetch_btn.cget("state")) == "disabled"
         assert app.fetch_btn.cget("bg").lower() == FETCH_IDLE_BG.lower()
-        assert FETCH_READY_BG.upper() == "#2593E1"
+        assert FETCH_READY_BG.upper() == "#7A8F88"
 
         src = _source("Rifle", "rifle.mb", "pf:1")
         app._rows = [src]

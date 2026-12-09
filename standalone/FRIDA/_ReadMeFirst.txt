@@ -1,9 +1,9 @@
-FRIDA - Flow Review Item Download Assistant (v35 / app 1.0.25)
+FRIDA - Flow Review Item Download Assistant (v36 / app 1.0.26)
 =============================================================
 
 FRIDA stands for Flow Review Item Download Assistant.
 It connects to Autodesk Flow Production Tracking, previews your review
-deliverables (.mb and .spp), and fetches selected files into dated
+deliverables (checked file types; .mb and .spp start checked), and fetches selected files into dated
 Fetch_<DDMonYYYY> folders with one click.
 
 Extract the ZIP first

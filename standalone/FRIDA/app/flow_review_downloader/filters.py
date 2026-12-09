@@ -13,7 +13,9 @@ Purpose:
       The default is `.mb` and `.spp`. A reviewer can add other extensions;
       those choices are not rejected by an older media denylist.
     - Executable suffixes (`.exe`, `.bat`, `.cmd`, and similar) stay blocked.
-    - `.zip` stays an archive container and is never a payload.
+    - `.zip` is a container unless the reviewer checked it as a final package.
+      A checked `.zip` is downloaded as the archive itself. An unchecked `.zip`
+      is still opened so the allowed files inside can be fetched.
     - Prohibits compound executable traps (e.g. `example.mb.exe`) and unsafe ZIP
       member paths (absolute paths, `..` traversal, Windows drives/UNC).
 
@@ -223,7 +225,7 @@ def allowed_extension_set(allowed: Optional[Iterable[str]] = None) -> frozenset[
         token = str(item).strip().lower()
         if token.startswith("."):
             token = token[1:]
-        if token and token != "zip" and token not in BLOCKED_EXECUTABLE_EXTENSIONS:
+        if token and token not in BLOCKED_EXECUTABLE_EXTENSIONS:
             found.add(token)
     return frozenset(found)
 
@@ -257,7 +259,10 @@ def classify_filename(
 ) -> tuple[str, Optional[str]]:
     """Return ('payload'|'zip'|'prohibited', reason_if_not_payload_or_zip)."""
     ext = extension_of(filename)
+    # A checked .zip is the package. An unchecked .zip stays a container.
     if ext == "zip":
+        if "zip" in allowed_extension_set(allowed):
+            return "payload", None
         return "zip", None
     if ext in BLOCKED_EXECUTABLE_EXTENSIONS:
         return "prohibited", f"Executable extension is not allowed: {filename}"
@@ -327,7 +332,7 @@ def filter_source_files(
                 notes=src.notes,
             )
 
-        # Unresolved ZIP rows are allowed into the unresolved section only if they end in .zip.
+        # Unresolved ZIP rows are inspected unless .zip itself is an allowed package.
         if src.kind == SourceKind.UNRESOLVED_ZIP:
             if not is_zip_filename(src.filename):
                 exclusions.append(
@@ -339,11 +344,27 @@ def filter_source_files(
                     )
                 )
                 continue
+            if "zip" in allowed_extension_set(config.allowed_extensions):
+                from .models import with_source_updates
+
+                kept.append(with_source_updates(src, kind=SourceKind.DIRECT))
+                continue
             kept.append(src)
             continue
 
         # ZIP member rows must match the reviewer's allowed extensions.
+        # A .zip packed inside another archive is not a separate final package.
         if src.kind == SourceKind.ZIP_MEMBER:
+            if is_zip_filename(src.filename):
+                exclusions.append(
+                    ExclusionRecord(
+                        reason="Nested ZIP stays inside its archive",
+                        filename=src.filename,
+                        asset_code=src.asset.code,
+                        category=canonical,
+                    )
+                )
+                continue
             kind, why = classify_filename(src.filename, config.allowed_extensions)
             if kind != "payload":
                 exclusions.append(

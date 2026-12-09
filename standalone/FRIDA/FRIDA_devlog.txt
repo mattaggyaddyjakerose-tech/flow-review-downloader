@@ -6,14 +6,14 @@ EFFORT HISTORY (historical context only, not a compute measure):
   - Dec 01 10:30 AM CST  "Python github initial setup" (main build agent, active)
   - Dec 01 10:51 AM CST  "Verify env build" (environment build check, short)
   - Dec 01 11:18 AM CST  "Cursor UI for diffs" (short)
-  Releases: v11 through v35 (v35 = FRIDA App 1.0.25).
-  Automated test suite: 135 passing unit and local-HTTP integration tests.
+  Releases: v11 through v36 (v36 = FRIDA App 1.0.26).
+  Automated test suite: 139 passing unit and local-HTTP integration tests.
 Repo: mattaggyaddyjakerose-tech/flow-review-downloader
 Format:
   1) Commenting Standards and Rules (mandatory for all project files)
   2) Full Software Recreation Prompt / Architectural Blueprint (complete spec to
      recreate FRIDA from scratch if the codebase is ever lost)
-  3) Chronological Version History (v1 through v35)
+  3) Chronological Version History (v1 through v36)
 NOTE: Keep this file strictly ASCII-only for Windows PowerShell 5.1 / Notepad.
 ================================================================================
 
@@ -92,9 +92,11 @@ Hard invariants that MUST ALWAYS hold:
 3. CONFIGURABLE FILE EXTENSION ALLOWLIST:
    - Default allowed payload extensions are `.mb` and `.spp` (case-insensitive
      single final suffix, e.g. `.MB`, `.SPP`).
-   - The Exclusions tab section FILE TYPES ALLOWED IN SEARCH offers checkboxes
-     for `.mb`, `.ma`, `.spp`, `.fbx`, `.obj`, `.ztl`, `.zpr`, `.tbscene`,
-     `.png`, `.jpg`, `.tga`, `.psd`, `.tif`, `.exr`, `.mp4`, and `.mov`.
+   - The Exclusions tab section FILE TYPES ALLOWED IN SEARCH groups checkboxes
+     on three rows:
+     3D: `.mb`, `.ztl`, `.spp`, `.fbx`, `.ma`
+     2D: `.jpg`, `.png`, `.psd`, `.tga`, `.tiff`
+     Final packages: `.zip`, `.mp4`, `.mov`
      Only `.mb` and `.spp` start checked.
    - Custom extensions (comma-separated) accept extras such as `.usd, .abc`.
      Stored tokens are lowercase with a leading dot.
@@ -106,9 +108,11 @@ Hard invariants that MUST ALWAYS hold:
    - Executable suffixes stay blocked: `.exe`, `.bat`, `.cmd`, `.com`, `.scr`,
      `.ps1`, `.dll`, `.so`, `.dylib`. `example.mb.exe` is rejected because the
      final suffix is `.exe`.
-   - `.zip` archives are inspected (preferring remote HTTP Range
-     central-directory peek) and allowed members are extracted. `.zip` files
-     MUST NEVER be saved into the review folder.
+   - An unchecked `.zip` is inspected (preferring remote HTTP Range
+     central-directory peek) and allowed members are extracted. That `.zip`
+     is not saved into the review folder.
+   - A checked `.zip` is a final package and is saved as the archive itself.
+     A `.zip` nested inside another archive is not extracted.
 4. FLAT DATED OUTPUT FOLDER:
    - `<output_root>/Fetch_<DDMonYYYY>/` where `DD` is zero-padded 2-digit day,
      `Mon` is fixed English 3-letter month (`Jan`..`Dec`, never OS-locale),
@@ -153,7 +157,7 @@ Repo root:
                            "FRIDA - Flow Review Item Download Assistant"`,
                            `APP_DATA_DIRNAME = "FRIDA"`,
                            `LEGACY_APP_DATA_DIRNAME = "FlowReviewDownloader"`,
-                           and `__version__ = "1.0.25"`.
+                           and `__version__ = "1.0.26"`.
   * `__main__.py`        : Enables `python -m flow_review_downloader` -> `main.main()`.
   * `main.py`            : CLI arg parsing (`--demo`, `--diagnose`, `--app-data`),
                            rotating log setup under `%LOCALAPPDATA%\FRIDA\logs\frida.log`,
@@ -373,9 +377,10 @@ Repo root:
                              Destination + `Fetch_<DDMonYYYY>` path, then
                              search / Select all / Deselect all / Refresh.
                              The large `FETCH!` button sits at the top-right.
-                             It is `#2593E1` with white text when at least one
-                             row is selected and the app is idle, and a muted
-                             `#E4E4E4` / `#7A7A7A` button otherwise.
+                             It is `#7A8F88` with white text when at least one
+                             row is selected and the app is idle, and a beige
+                             `#E8D8C3` / cocoa `#6B4F3A` button otherwise.
+                             Stop appears under FETCH while a download runs.
                            - Preview table (upper pane of a vertical PanedWindow):
                              * Columns: `Asset`, `Age` (whole days `0d`/`12d`),
                                `Category`, `Task / Version`, `Filename`, `Source`
@@ -392,7 +397,7 @@ Repo root:
                                and a manual re-check still work.
                            - Downloads (lower pane, not a popup):
                              * Overall bar, per-file bars, inline red errors,
-                               Cancel while running, and Open review folder.
+                               Stop and Pause while running, and Open review folder.
                              * `FETCH` plays `assets/FRIDA_FETCH.wav` and starts
                                immediately. A checked file that already exists
                                is downloaded again and overwritten.
@@ -725,7 +730,7 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
      label), and Diagnostics (inline, read-only).
   5) Downloads is the lower pane of Preview. FETCH plays `FRIDA_FETCH.wav`
      with no confirmation and shows overall plus per-file progress, inline
-     errors, Cancel, and Open review folder.
+     errors, Stop, Pause, and Open review folder.
   6) Every pending review that needs a response is included. The "Include
      earlier pending reviews" checkbox is gone. `settings.json` still loads
      an older `include_overdue` key.
@@ -1160,4 +1165,21 @@ SECTION 3: CHRONOLOGICAL VERSION HISTORY
   Windows Credential Manager entries for FRIDA and FlowReviewDownloader
   are removed. Logs under %LOCALAPPDATA%\FRIDA\logs are kept.
 - Tests: 135 passing.
+================================================================================
+
+[v36 (App 1.0.26) - Comfy theme, file-type rows, stop a fetch]
+- Version: `__version__ = "1.0.26"`.
+- Preview and Settings use the comfy palette: beige `#E8D8C3`, cocoa
+  `#6B4F3A`, and gold `#C9A15B`. FETCH ready is muted teal `#7A8F88`.
+  Preview buttons use a large corner radius. Settings tabs are beige when
+  active and cocoa when idle, with a gold edge.
+- FILE TYPES ALLOWED IN SEARCH, and the first-run file-type step, are three
+  rows: 3D (`.mb`, `.ztl`, `.spp`, `.fbx`, `.ma`), 2D (`.jpg`, `.png`,
+  `.psd`, `.tga`, `.tiff`), and final packages (`.zip`, `.mp4`, `.mov`).
+  `.mb` and `.spp` still start checked. A checked `.zip` downloads as the
+  package. An unchecked `.zip` stays a container.
+- While FETCH runs, Stop (under FETCH and in Downloads) and Pause interrupt
+  the transfer without closing FRIDA. Finished files stay. A file still
+  streaming is removed. FETCH is enabled again after Stop.
+- Tests: 139 passing.
 ================================================================================

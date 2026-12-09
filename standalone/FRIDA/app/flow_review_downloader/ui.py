@@ -50,6 +50,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 import webbrowser
 from dataclasses import replace
 from datetime import date, datetime
@@ -96,6 +97,7 @@ from .paths import format_review_date, resolve_review_destination
 from .review_query import ReviewQueryService
 from .settings import (
     COMMON_SEARCH_EXTENSIONS,
+    FILE_TYPE_GROUPS,
     AppSettings,
     auth_browser_profile_dir,
     clear_session_token,
@@ -131,7 +133,7 @@ WINDOW_TITLE_REST = f" - Flow Review Item Download Assistant {__version__}"
 
 # Empty Preview search box. This word is a hint only and is never a filter query.
 SEARCH_PLACEHOLDER = "Search"
-SEARCH_PLACEHOLDER_FG = "#888888"
+SEARCH_PLACEHOLDER_FG = "#A89078"
 
 # Downloads LabelFrame title. Bold and all caps.
 DOWNLOADS_HEADING = "DOWNLOADS"
@@ -140,13 +142,245 @@ DOWNLOADS_HEADING = "DOWNLOADS"
 AVATAR_SIZE = 112
 CUSTOM_AVATAR_FILENAME = "custom_avatar.png"
 
-# Sampled from the blue swatch labeled "4" on the v20 tidy-up mockup: rgb(37, 147, 225).
-FETCH_READY_BG = "#2593E1"
+# Comfy palette from the approved Preview mockup.
+BEIGE = "#E8D8C3"
+COCOA = "#6B4F3A"
+GOLD = "#C9A15B"
+CREAM = "#F7F1E8"
+# Active FETCH is a warm muted blue-teal, not the old bright azure.
+FETCH_READY_BG = "#7A8F88"
 FETCH_READY_FG = "#FFFFFF"
-# About 18% darker than the swatch, used for the active/hover shade.
-FETCH_READY_ACTIVE = "#1E79B8"
-FETCH_IDLE_BG = "#E4E4E4"
-FETCH_IDLE_FG = "#7A7A7A"
+FETCH_READY_ACTIVE = "#627872"
+FETCH_IDLE_BG = "#E8D8C3"
+FETCH_IDLE_FG = "#6B4F3A"
+
+
+# Rounded Preview control. Tk's themed buttons cannot draw a large corner radius.
+class ComfyButton(tk.Frame):
+    """Canvas button with a gold edge and a large corner radius."""
+
+    _frida_button = True
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        text: str = "",
+        command=None,
+        font=None,
+        bg: str = CREAM,
+        fg: str = COCOA,
+        activebackground: str | None = None,
+        activeforeground: str | None = None,
+        disabledforeground: str | None = None,
+        state=tk.NORMAL,
+        padx: int = 14,
+        pady: int = 8,
+        **_ignored,
+    ) -> None:
+        parent_bg = BEIGE
+        try:
+            parent_bg = str(master.cget("background"))
+        except tk.TclError:
+            pass
+        super().__init__(master, bg=parent_bg, bd=0, highlightthickness=0)
+        self._command = command
+        self._text = text
+        self._font = font or ("Segoe UI", 10)
+        self._bg = bg
+        self._fg = fg
+        self._active_bg = activebackground or "#F3E6D0"
+        self._active_fg = activeforeground or fg
+        self._disabled_fg = disabledforeground or "#A89078"
+        self._state = tk.DISABLED if str(state) == str(tk.DISABLED) else tk.NORMAL
+        self._padx = padx
+        self._pady = pady
+        self._hover = False
+        self._canvas = tk.Canvas(self, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._canvas.pack(fill=tk.BOTH, expand=True)
+        self._measure()
+        self._canvas.bind("<Configure>", lambda _event: self._redraw())
+        self._canvas.bind("<Button-1>", self._on_click)
+        self._canvas.bind("<Enter>", lambda _event: self._set_hover(True))
+        self._canvas.bind("<Leave>", lambda _event: self._set_hover(False))
+        self._redraw()
+
+    # Size the canvas to the caption so the grid column can match the other actions.
+    def _measure(self) -> None:
+        font = tkfont.Font(font=self._font)
+        width = font.measure(self._text or " ") + self._padx * 2 + 8
+        height = font.metrics("linespace") + self._pady * 2
+        self._canvas.configure(width=max(width, 72), height=max(height, 32))
+
+    def _set_hover(self, hovering: bool) -> None:
+        self._hover = hovering and str(self._state) != str(tk.DISABLED)
+        self._redraw()
+
+    def _on_click(self, _event=None) -> None:
+        self.invoke()
+
+    def invoke(self) -> None:
+        if str(self._state) == str(tk.DISABLED) or self._command is None:
+            return
+        self._command()
+
+    def cget(self, key):
+        name = str(key).lstrip("-")
+        if name == "text":
+            return self._text
+        if name == "state":
+            return self._state
+        if name in ("bg", "background"):
+            return self._bg
+        if name in ("fg", "foreground"):
+            return self._fg
+        if name == "font":
+            return self._font
+        if name == "activebackground":
+            return self._active_bg
+        return super().cget(key)
+
+    def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, str):
+            return self.cget(cnf)
+        if isinstance(cnf, dict):
+            kwargs = {**cnf, **kwargs}
+        visual = False
+        if "text" in kwargs:
+            self._text = kwargs.pop("text")
+            visual = True
+        if "state" in kwargs:
+            self._state = kwargs.pop("state")
+            visual = True
+        if "bg" in kwargs:
+            self._bg = kwargs.pop("bg")
+            visual = True
+        if "background" in kwargs:
+            self._bg = kwargs.pop("background")
+            visual = True
+        if "fg" in kwargs:
+            self._fg = kwargs.pop("fg")
+            visual = True
+        if "foreground" in kwargs:
+            self._fg = kwargs.pop("foreground")
+            visual = True
+        if "font" in kwargs:
+            self._font = kwargs.pop("font")
+            visual = True
+        if "activebackground" in kwargs:
+            self._active_bg = kwargs.pop("activebackground")
+        if "activeforeground" in kwargs:
+            self._active_fg = kwargs.pop("activeforeground")
+        if "disabledforeground" in kwargs:
+            self._disabled_fg = kwargs.pop("disabledforeground")
+        for drop in ("relief", "bd", "padx", "pady", "cursor", "highlightthickness", "highlightbackground", "highlightcolor"):
+            kwargs.pop(drop, None)
+        if kwargs:
+            super().configure(**kwargs)
+        if visual:
+            self._measure()
+            self._redraw()
+        return None
+
+    config = configure
+
+    def _redraw(self) -> None:
+        canvas = self._canvas
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), int(canvas.cget("width")))
+        height = max(canvas.winfo_height(), int(canvas.cget("height")))
+        if width < 4 or height < 4:
+            return
+        fill = self._bg
+        ink = self._fg
+        if str(self._state) == str(tk.DISABLED):
+            ink = self._disabled_fg
+        elif self._hover:
+            fill = self._active_bg
+            ink = self._active_fg
+        radius = min(18, max(8, height // 2))
+        _rounded_rect(canvas, 2, 2, width - 2, height - 2, radius, fill=fill, outline=GOLD, width=2)
+        canvas.create_text(width / 2, height / 2, text=self._text, fill=ink, font=self._font)
+
+
+# Smooth polygon used as a large rounded rectangle. Tk has no corner-radius option.
+def _rounded_rect(canvas: tk.Canvas, x1: int, y1: int, x2: int, y2: int, radius: int, **kwargs):
+    radius = min(radius, (x2 - x1) // 2, (y2 - y1) // 2)
+    points = [
+        x1 + radius, y1,
+        x2 - radius, y1,
+        x2, y1,
+        x2, y1 + radius,
+        x2, y2 - radius,
+        x2, y2,
+        x2 - radius, y2,
+        x1 + radius, y2,
+        x1, y2,
+        x1, y2 - radius,
+        x1, y1 + radius,
+        x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
+
+
+# Force the clam theme and paint Preview and Settings with the comfy palette.
+def apply_frida_theme(root: tk.Misc) -> None:
+    try:
+        root.configure(bg=BEIGE)
+    except tk.TclError:
+        pass
+    style = ttk.Style(root)
+    try:
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+    except tk.TclError:
+        return
+    style.configure(".", background=BEIGE, foreground=COCOA, troughcolor=CREAM, bordercolor=GOLD)
+    style.configure("TFrame", background=BEIGE)
+    style.configure("TLabel", background=BEIGE, foreground=COCOA)
+    style.configure(
+        "TButton",
+        background=CREAM,
+        foreground=COCOA,
+        bordercolor=GOLD,
+        lightcolor=GOLD,
+        darkcolor=GOLD,
+        padding=(12, 6),
+        focusthickness=1,
+        focuscolor=GOLD,
+    )
+    style.map(
+        "TButton",
+        background=[("pressed", "#E4D3B4"), ("active", "#F3E6D0"), ("disabled", "#DDD0C0")],
+        foreground=[("disabled", "#A89078")],
+        bordercolor=[("focus", GOLD), ("!focus", GOLD)],
+    )
+    style.configure("TEntry", fieldbackground=CREAM, foreground=COCOA, bordercolor=GOLD, lightcolor=GOLD, darkcolor=GOLD)
+    style.configure("TCombobox", fieldbackground=CREAM, foreground=COCOA, bordercolor=GOLD, arrowcolor=COCOA)
+    style.map("TCombobox", fieldbackground=[("readonly", CREAM)], foreground=[("readonly", COCOA)])
+    style.configure("TCheckbutton", background=BEIGE, foreground=COCOA)
+    style.map("TCheckbutton", background=[("active", BEIGE)], foreground=[("disabled", "#A89078")])
+    style.configure("TRadiobutton", background=BEIGE, foreground=COCOA)
+    style.configure("TLabelframe", background=BEIGE, bordercolor=GOLD, relief="solid")
+    style.configure("TLabelframe.Label", background=BEIGE, foreground=COCOA)
+    style.configure("Downloads.TLabelframe", background=BEIGE, bordercolor=GOLD)
+    style.configure("Downloads.TLabelframe.Label", background=BEIGE, foreground=COCOA, font=("TkDefaultFont", 10, "bold"))
+    style.configure("Treeview", background=CREAM, fieldbackground=CREAM, foreground=COCOA, bordercolor=GOLD, rowheight=26)
+    style.configure("Treeview.Heading", background=BEIGE, foreground=COCOA, bordercolor=GOLD, relief="flat")
+    style.map("Treeview", background=[("selected", "#E4D3B4")], foreground=[("selected", COCOA)])
+    style.map("Treeview.Heading", background=[("active", "#F3E6D0")], foreground=[("active", COCOA)])
+    style.configure("TPanedwindow", background=BEIGE)
+    style.configure("TScrollbar", background=BEIGE, troughcolor="#EFE4D4", bordercolor=GOLD, arrowcolor=COCOA)
+    style.configure("TProgressbar", background=FETCH_READY_BG, troughcolor=CREAM, bordercolor=GOLD, lightcolor=FETCH_READY_BG, darkcolor=FETCH_READY_BG)
+    style.configure("SearchPlaceholder.TEntry", foreground=SEARCH_PLACEHOLDER_FG, fieldbackground=CREAM, bordercolor=GOLD)
+    style.configure("SearchActive.TEntry", foreground=COCOA, fieldbackground=CREAM, bordercolor=GOLD)
+
+
+# Paint the custom Preview tree style after its layout is installed.
+def paint_preview_tree(style: ttk.Style, style_name: str) -> None:
+    style.configure(style_name, background=CREAM, fieldbackground=CREAM, foreground=COCOA, bordercolor=GOLD, rowheight=26)
+    style.configure(f"{style_name}.Heading", background=BEIGE, foreground=COCOA, bordercolor=GOLD, relief="flat")
+    style.map(style_name, background=[("selected", "#E4D3B4")], foreground=[("selected", COCOA)])
 
 
 # Locate the bundled multi-size Windows icon (`assets/FRIDA.ico`) relative to the package root.
@@ -1297,6 +1531,12 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.pb = ttk.Progressbar(self._totals, mode="determinate", maximum=100)
         self.pb.pack(fill=tk.X)
 
+        # Packed before the expanding file list so Stop and Pause stay on screen.
+        self._btn_frame = ttk.Frame(self)
+        self._btn_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self._cancel_btn = ttk.Button(self._btn_frame, text="Stop", command=self._on_cancel)
+        self._pause_btn = ttk.Button(self._btn_frame, text="Pause", command=self._on_pause)
+
         border = ttk.Frame(self, relief=tk.SUNKEN, borderwidth=1)
         border.pack(fill=tk.BOTH, expand=True, pady=(6, 4))
         self._canvas = tk.Canvas(border, highlightthickness=0, borderwidth=0, height=140)
@@ -1312,11 +1552,6 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self._canvas.bind("<MouseWheel>", self._on_mousewheel)
         self._canvas.bind("<Button-4>", self._on_mousewheel_linux)
         self._canvas.bind("<Button-5>", self._on_mousewheel_linux)
-
-        self._btn_frame = ttk.Frame(self)
-        self._btn_frame.pack(fill=tk.X, pady=(4, 0))
-        self._cancel_btn = ttk.Button(self._btn_frame, text="Stop", command=self._on_cancel)
-        self._pause_btn = ttk.Button(self._btn_frame, text="Pause", command=self._on_pause)
         self.show_ready()
 
     # Quiet state shown before the first FETCH and between passes once the pane is cleared.
@@ -2110,10 +2345,10 @@ class AutodeskSignInDialog(tk.Toplevel):
 
 # Settings tab contents: demo/live mode, Flow URL, auth, destination, and queue fields.
 # References: AppController._commit_settings(), settings.AppSettings.
-# Inactive and active faces. The Windows vista theme ignores ttk tab colors, so these are painted on tk labels.
-SETTINGS_TAB_IDLE_BG = "#c4c4c4"
-SETTINGS_TAB_ACTIVE_BG = "#ffffff"
-SETTINGS_TAB_EDGE = "#2c2c2c"
+# Inactive cocoa and active beige. The Windows vista theme ignores ttk tab colors, so these are painted on tk labels.
+SETTINGS_TAB_IDLE_BG = COCOA
+SETTINGS_TAB_ACTIVE_BG = BEIGE
+SETTINGS_TAB_EDGE = GOLD
 SETTINGS_TAB_PADX = 22
 SETTINGS_TAB_PADY = 8
 SETTINGS_TAB_WIDTH = 16
@@ -2140,7 +2375,7 @@ class SettingsNotebook(tk.Frame):
         self._text: dict[str, str] = {}
         self._faces: dict[str, tk.Label] = {}
         self._current: Optional[tk.Widget] = None
-        self._bar = tk.Frame(self, bg="#d7d7d7", bd=0, highlightthickness=0)
+        self._bar = tk.Frame(self, bg=BEIGE, bd=0, highlightthickness=0)
         self._bar.pack(side=tk.TOP, fill=tk.X, padx=6, pady=(6, 4))
 
     # Add one page and show it when it is the first tab.
@@ -2154,7 +2389,7 @@ class SettingsNotebook(tk.Frame):
             width=SETTINGS_TAB_WIDTH,
             anchor=tk.CENTER,
             bg=SETTINGS_TAB_IDLE_BG,
-            fg="#222222",
+            fg=CREAM,
             font=("TkDefaultFont", 10, "bold"),
             padx=SETTINGS_TAB_PADX,
             pady=SETTINGS_TAB_PADY,
@@ -2198,16 +2433,17 @@ class SettingsNotebook(tk.Frame):
         self._paint_faces()
         return str(page)
 
-    # Active tab is white with a thicker edge. Inactive tabs stay gray.
+    # Active tab is beige with cocoa text. Inactive tabs are cocoa with cream text.
     def _paint_faces(self) -> None:
         for page in self._order:
             face = self._faces[str(page)]
             active = page is self._current
             face.configure(
                 bg=SETTINGS_TAB_ACTIVE_BG if active else SETTINGS_TAB_IDLE_BG,
-                fg="#111111" if active else "#333333",
+                fg=COCOA if active else CREAM,
                 bd=3 if active else 2,
                 highlightthickness=2 if active else 1,
+                highlightbackground=GOLD,
             )
 
 
@@ -2670,6 +2906,7 @@ class AppController:
 
         self.root.title(WINDOW_TITLE)
         self.root.minsize(960, 640)
+        apply_frida_theme(self.root)
         apply_window_icon(self.root)
         hide_titlebar_icon(self.root)
         self.root.after_idle(lambda: hide_titlebar_icon(self.root))
@@ -2722,12 +2959,22 @@ class AppController:
         self.header_nav.grid(row=0, column=1, sticky="e")
         self.settings_slot = ttk.Frame(self.header_nav)
         self.settings_slot.columnconfigure(0, weight=1)
-        self.nav_settings = ttk.Button(
-            self.settings_slot, text="Settings", command=lambda: self._show_view("settings")
+        self.nav_settings = ComfyButton(
+            self.settings_slot,
+            text="Settings",
+            command=lambda: self._show_view("settings"),
+            bg=GOLD,
+            fg=COCOA,
+            activebackground="#D4B36A",
+            font=("Segoe UI", 10, "bold"),
         )
         self.nav_settings.grid(row=0, column=0, sticky="ew")
-        self.nav_preview = ttk.Button(self.header_nav, text="Preview", command=lambda: self._show_view("preview"))
-        self.nav_save = ttk.Button(self.header_nav, text="Save & Preview", command=self._on_save_settings)
+        self.nav_preview = ComfyButton(
+            self.header_nav, text="Preview", command=lambda: self._show_view("preview"), font=("Segoe UI", 10, "bold")
+        )
+        self.nav_save = ComfyButton(
+            self.header_nav, text="Save & Preview", command=self._on_save_settings, font=("Segoe UI", 10, "bold")
+        )
         self._sign_in_wanted = False
         self.sign_in_btn = ttk.Button(
             self.header_nav, text="Sign in with Autodesk ID...", command=self._sign_in_autodesk
@@ -2768,7 +3015,7 @@ class AppController:
         self.action_stack = ttk.Frame(banner)
         self.action_stack.pack(side=tk.RIGHT, anchor=tk.N, padx=(12, 0))
         self.action_stack.columnconfigure(0, weight=1)
-        self.fetch_btn = tk.Button(
+        self.fetch_btn = ComfyButton(
             self.action_stack,
             text="FETCH!",
             command=self._download,
@@ -2778,36 +3025,31 @@ class AppController:
             activebackground=FETCH_READY_ACTIVE,
             activeforeground=FETCH_READY_FG,
             disabledforeground=FETCH_IDLE_FG,
-            relief=tk.RAISED,
-            bd=1,
             padx=22,
             pady=16,
-            cursor="hand2",
             state=tk.DISABLED,
         )
         self.fetch_btn.grid(row=0, column=0, sticky="ew")
         # Shown only while FETCH is running. Stopping does not close FRIDA.
-        self.stop_btn = tk.Button(
+        self.stop_btn = ComfyButton(
             self.action_stack,
             text="Stop",
             command=self._stop_download,
             font=("Segoe UI", 12, "bold"),
-            bg="#6B4F3A",
-            fg="#F7F1E8",
+            bg=COCOA,
+            fg=CREAM,
             activebackground="#5A4030",
-            activeforeground="#F7F1E8",
-            disabledforeground="#E8D8C3",
-            relief=tk.RAISED,
-            bd=1,
+            activeforeground=CREAM,
+            disabledforeground=BEIGE,
             padx=22,
             pady=8,
-            cursor="hand2",
         )
-        self.open_folder_btn = ttk.Button(
+        self.open_folder_btn = ComfyButton(
             self.action_stack,
             text="Open review folder",
             command=self._open_review_folder,
             state=tk.DISABLED,
+            font=("Segoe UI", 10),
         )
         self.open_folder_btn.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         self._sync_stop_btn()
@@ -2815,14 +3057,13 @@ class AppController:
         # Four rows. Column 0 is one width so Project, Reviewer, and Get Date line up.
         stack = ttk.Frame(banner)
         stack.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        lead = 12
-        self.project_btn = ttk.Button(stack, text="Project...", width=lead, command=self._on_project)
+        self.project_btn = ComfyButton(stack, text="Project...", command=self._on_project, font=("Segoe UI", 10))
         self.project_btn.grid(row=0, column=0, sticky="ew", pady=1)
         ttk.Label(stack, textvariable=self.project_var).grid(row=0, column=1, columnspan=3, sticky="w", padx=6)
-        self.reviewer_btn = ttk.Button(stack, text="Reviewer...", width=lead, command=self._on_reviewer)
+        self.reviewer_btn = ComfyButton(stack, text="Reviewer...", command=self._on_reviewer, font=("Segoe UI", 10))
         self.reviewer_btn.grid(row=1, column=0, sticky="ew", pady=1)
         ttk.Label(stack, textvariable=self.reviewer_var).grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
-        self.today_btn = ttk.Button(stack, text="Get Date", width=lead, command=self._set_today_and_scan)
+        self.today_btn = ComfyButton(stack, text="Get Date", command=self._set_today_and_scan, font=("Segoe UI", 10))
         self.today_btn.grid(row=2, column=0, sticky="ew", pady=1)
         # The slot width is set in _align_destination_button so Destination lines up with Select all.
         self.date_slot = ttk.Frame(stack)
@@ -2831,7 +3072,7 @@ class AppController:
         self.date_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.date_entry.bind("<FocusOut>", lambda _e: self._on_date_committed())
         self.date_entry.bind("<Return>", lambda _e: self._on_date_committed())
-        self.folder_btn = ttk.Button(stack, text="Destination", command=self._browse_destination)
+        self.folder_btn = ComfyButton(stack, text="Destination", command=self._browse_destination, font=("Segoe UI", 10))
         self.folder_btn.grid(row=2, column=2, sticky="w", padx=(4, 0))
         self.dest_label = ttk.Label(stack, textvariable=self.dest_var)
         self.dest_label.grid(row=2, column=3, sticky="w", padx=6)
@@ -2848,11 +3089,11 @@ class AppController:
         self.search_entry.bind("<FocusIn>", self._on_search_focus_in)
         self.search_entry.bind("<Key>", self._on_search_key)
         self.search_entry.bind("<FocusOut>", self._on_search_focus_out)
-        self.select_all_btn = ttk.Button(self.preview_tools, text="Select all", command=lambda: self._set_all(True))
+        self.select_all_btn = ComfyButton(self.preview_tools, text="Select all", command=lambda: self._set_all(True), padx=10, pady=4)
         self.select_all_btn.pack(side=tk.LEFT, padx=4)
-        self.deselect_btn = ttk.Button(self.preview_tools, text="Deselect all", command=lambda: self._set_all(False))
+        self.deselect_btn = ComfyButton(self.preview_tools, text="Deselect all", command=lambda: self._set_all(False), padx=10, pady=4)
         self.deselect_btn.pack(side=tk.LEFT)
-        self.refresh_btn = ttk.Button(self.preview_tools, text="Refresh", command=lambda: self._start_scan("refresh"))
+        self.refresh_btn = ComfyButton(self.preview_tools, text="Refresh", command=lambda: self._start_scan("refresh"), padx=10, pady=4)
         self.refresh_btn.pack(side=tk.LEFT, padx=4)
         self.refresh_avatar()
 
@@ -2865,17 +3106,24 @@ class AppController:
         )
         self.panes.add(upper, weight=3)
         self.panes.add(self.downloads_frame, weight=2)
+        try:
+            self.panes.pane(self.downloads_frame, minsize=180)
+        except tk.TclError:
+            pass
 
         cols = ("asset", "age", "category", "taskver", "filename", "source", "size", "retrieve")
         self.tree_wrap = ttk.Frame(upper)
         self.tree_wrap.pack(fill=tk.BOTH, expand=True)
         self._sort_icons = make_sort_icons()
         self._tree_style = install_left_sort_heading(ttk.Style(self.root))
+        paint_preview_tree(ttk.Style(self.root), self._tree_style)
         self.tree = ttk.Treeview(
             self.tree_wrap, columns=cols, show="headings", selectmode="browse", style=self._tree_style
         )
         self.tree_scroll = ttk.Scrollbar(self.tree_wrap, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=self.tree_scroll.set)
+        self.tree.tag_configure("band", background=CREAM)
+        self.tree.tag_configure("band_alt", background=BEIGE)
         self.tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.tree_wrap.bind("<Configure>", self._schedule_preview_align, add="+")
@@ -2997,17 +3245,16 @@ class AppController:
     def _build_extension_picker(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="FILE TYPES ALLOWED IN SEARCH")
         box.pack(fill=tk.X, padx=6, pady=(6, 2))
-        grid = ttk.Frame(box)
-        grid.pack(fill=tk.X, padx=8, pady=(6, 2))
-        for col in range(4):
-            grid.columnconfigure(col, weight=1)
         self._ext_vars: dict[str, tk.BooleanVar] = {}
-        for index, ext in enumerate(COMMON_SEARCH_EXTENSIONS):
-            var = tk.BooleanVar(value=ext in (".mb", ".spp"))
-            self._ext_vars[ext] = var
-            ttk.Checkbutton(grid, text=ext, variable=var).grid(
-                row=index // 4, column=index % 4, sticky=tk.W, padx=4, pady=1
-            )
+        defaults = {".mb", ".spp"}
+        for label, exts in FILE_TYPE_GROUPS:
+            row = ttk.Frame(box)
+            row.pack(fill=tk.X, padx=8, pady=2)
+            ttk.Label(row, text=label, width=16).pack(side=tk.LEFT)
+            for ext in exts:
+                var = tk.BooleanVar(value=ext in defaults)
+                self._ext_vars[ext] = var
+                ttk.Checkbutton(row, text=ext, variable=var).pack(side=tk.LEFT, padx=4)
         custom = ttk.Frame(box)
         custom.pack(fill=tk.X, padx=8, pady=(2, 8))
         ttk.Label(custom, text="Custom extensions (comma-separated):").pack(side=tk.LEFT)
@@ -4051,7 +4298,7 @@ class AppController:
         if not hasattr(self, "tree"):
             return
         self.tree.delete(*self.tree.get_children())
-        for src in self._visible():
+        for index, src in enumerate(self._visible()):
             checked = self.selected.get(src.source_id, False)
             src_label = (
                 f"ZIP: {src.archive_filename}"
@@ -4073,6 +4320,7 @@ class AppController:
                     _fmt_size(src.size_bytes),
                     "[x]" if checked else "[ ]",
                 ),
+                tags=("band_alt" if index % 2 else "band",),
             )
         self._update_summary()
 
@@ -4396,14 +4644,7 @@ def run_app(app_data_dir: Optional[Path] = None, *, force_first_run: bool = Fals
     configure_windows_app_identity()
     root = tk.Tk()
     apply_window_icon(root)
-    try:
-        style = ttk.Style()
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        elif "clam" in style.theme_names():
-            style.theme_use("clam")
-    except tk.TclError:
-        pass
+    apply_frida_theme(root)
     # A first run, including the installer's --first-run launch, must not search
     # until the wizard saves a project and a reviewer name.
     defer_search = should_run_first_run(load_settings(app_data_dir), forced=force_first_run)

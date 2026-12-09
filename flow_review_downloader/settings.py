@@ -201,25 +201,16 @@ def effective_max_decompressed_bytes(limit: Optional[int]) -> int:
     return value
 
 
-# Checkbox extensions shown on the Exclusions tab. Only .mb and .spp start checked.
-COMMON_SEARCH_EXTENSIONS = (
-    ".mb",
-    ".ma",
-    ".spp",
-    ".fbx",
-    ".obj",
-    ".ztl",
-    ".zpr",
-    ".tbscene",
-    ".png",
-    ".jpg",
-    ".tga",
-    ".psd",
-    ".tif",
-    ".exr",
-    ".mp4",
-    ".mov",
+# Checkbox rows on Exclusions and in the first-run file-type step.
+# Only .mb and .spp start checked. .zip is a final package when it is checked.
+FILE_TYPE_GROUPS = (
+    ("3D", (".mb", ".ztl", ".spp", ".fbx", ".ma")),
+    ("2D", (".jpg", ".png", ".psd", ".tga", ".tiff")),
+    ("Final packages", (".zip", ".mp4", ".mov")),
 )
+
+# Flat order used when saving the allowlist. Follows the grouped rows above.
+COMMON_SEARCH_EXTENSIONS = tuple(ext for _label, exts in FILE_TYPE_GROUPS for ext in exts)
 
 # Executable suffixes are never stored as searchable payloads.
 _BLOCKED_EXTENSION_TOKENS = frozenset({"exe", "bat", "cmd", "com", "scr", "ps1", "dll", "so", "dylib"})
@@ -233,7 +224,7 @@ def normalize_extension_token(token: str) -> str:
     body = text[1:] if text.startswith(".") else text
     if not body or any(not ch.isalnum() for ch in body):
         return ""
-    if body == "zip" or body in _BLOCKED_EXTENSION_TOKENS:
+    if body in _BLOCKED_EXTENSION_TOKENS:
         return ""
     return "." + body
 

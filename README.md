@@ -6,7 +6,7 @@
 
 For studio machines, use the packaged folder — no developer tools required:
 
-1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v35.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.vbs`, and `Uninstall.vbs`.
+1. Copy `standalone/FRIDA/` to the PC (or unzip `FRIDA-standalone-v36.zip`). Right-click the ZIP, choose **Properties**, and **Unblock** it, then **Extract All** before installing. The extracted folder contains `app\`, `_ReadMeFirst.txt`, `FRIDA_devlog.txt`, `Install.vbs`, and `Uninstall.vbs`.
 2. Double-click **`Install.vbs`**. A window asks **Install FRIDA?**. **YES** continues, **NO** closes without installing. Choose the install folder (the usual folder is already filled in) and watch the progress bar. No console window opens. If Python is missing, the installer lets you **Browse** to an existing `python.exe` or **Download Python** (the full Windows installer from python.org, not the embeddable zip). Choose **Install Now**, or leave **tcl/tk and IDLE** checked if you customize. Then click **Try again** on the same window. You can also copy `app\setup.ini.example` to `app\setup.ini` and set `python_exe` first.
 3. FRIDA launches when install finishes. A new install opens the first-run wizard (Flow site or Demo mode, project categories, file types, project, user, and destination). An install that already has settings skips that wizard. Later, launch from the Desktop / Start Menu shortcut **FRIDA**.
 
@@ -17,7 +17,7 @@ The installer places the program under `%LOCALAPPDATA%\Programs\FRIDA` unless yo
 ## What FRIDA does / does not do
 
 - Retrieves the Flow asset categories you check, using that site's names (for example Weapons, Environment, Items, Vehicles, or a studio type such as Character)
-- Writes only **`.mb` / `.spp`** into the review folder (ZIPs are temporary transport only)
+- Writes the file types you check. Maya (`.mb`) and Substance (`.spp`) start checked. A checked `.zip` is saved as the package; an unchecked `.zip` is only a container for the files inside.
 - Never downloads payloads until you press **`FETCH!`** in the Preview pane
 - Operates **read-only** against Flow (no status changes, notes, approvals, or Perforce submits)
 - Does not launch Flow Create, Maya, or Painter automatically
@@ -85,7 +85,7 @@ A new install opens a four-step wizard before Preview:
 
 1. **Flow Web Path.** Enter the Flow site URL, sign in with Autodesk ID or a script API key, and use **Test Connection** to load projects and users. **Use Demo mode for now** skips credentials and uses sample data.
 2. **Project Categories.** Weapons, Environment, Items, and Vehicles start checked. Unchecked categories are left out of Preview. Characters stay excluded. Prop/Props map to Items only if you turn that on.
-3. **File Types.** Maya (`.mb`) and Substance (`.spp`) start checked. The choice is saved as `allowed_extensions`.
+3. **File Types.** Three rows: 3D (`.mb`, `.ztl`, `.spp`, `.fbx`, `.ma`), 2D (`.jpg`, `.png`, `.psd`, `.tga`, `.tiff`), and final packages (`.zip`, `.mp4`, `.mov`). Maya (`.mb`) and Substance (`.spp`) start checked. The choice is saved as `allowed_extensions`.
 4. **Project and User.** Pick the Flow project and reviewer (filled from the connection test, or from the Demo list) and the destination folder. **Finish** saves settings, marks setup complete, and opens Preview ready to fetch.
 
 Open the same wizard later from Settings with **Setup wizard...**. An older settings file that already has a project, reviewer, and destination is not sent through the wizard again. `--first-run` opens it anyway.
@@ -96,7 +96,7 @@ Open the same wizard later from Settings with **Setup wizard...**. An older sett
 2. A first run, or a live sign-in that still needs a site, project, or reviewer, opens **Settings** in that same window. **Preview** in the header returns to the table, and **Save & Preview** saves then returns. Settings has three sections: Settings, Exclusions & Diagnostics, and Diagnostics.
 3. Preview lists every pending review that still needs a response. Files already sitting at their planned destination start unchecked. Newly arrived files stay checked.
 4. Sort, filter, or change Retrieve. Use **Inspect ZIP…** only if a remote server does not support automatic HTTP Range ZIP peeking.
-5. **`FETCH!`** plays `assets\FRIDA_FETCH.wav` and fills the **Downloads** pane under the table: overall progress, one row per file, inline errors, Cancel, and Open review folder. Checking a file that is already on disk and fetching again replaces that file.
+5. **`FETCH!`** plays `assets\FRIDA_FETCH.wav` and fills the **Downloads** pane under the table: overall progress, one row per file, inline errors, Stop, Pause, and Open review folder. Stop ends a wrong selection without closing FRIDA. Files already saved stay; a file still downloading is removed, and FETCH can be used again. Checking a file that is already on disk and fetching again replaces that file.
 
 ## Configuration notes (live)
 
