@@ -201,23 +201,30 @@ class MockFlowClient(FlowClient):
         dest.parent.mkdir(parents=True, exist_ok=True)
         total = src_path.stat().st_size
         written = 0
-        with src_path.open("rb") as inp, dest.open("wb") as out:
-            while True:
-                if cancel_check and cancel_check():
-                    raise DownloadCancelled()
-                chunk = inp.read(64 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                written += len(chunk)
-                if progress:
-                    progress(
-                        source.filename,
-                        TransferStatus.DOWNLOADING,
-                        written,
-                        total,
-                        "Downloading",
-                    )
+        try:
+            with src_path.open("rb") as inp, dest.open("wb") as out:
+                while True:
+                    if cancel_check and cancel_check():
+                        raise DownloadCancelled()
+                    chunk = inp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    written += len(chunk)
+                    if progress:
+                        progress(
+                            source.filename,
+                            TransferStatus.DOWNLOADING,
+                            written,
+                            total,
+                            "Downloading",
+                        )
+        except DownloadCancelled:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return dest
 
     # Attempt to launch local Autodesk Flow Create, prefixing error notes with [DEMO].

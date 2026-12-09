@@ -1314,8 +1314,9 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self._canvas.bind("<Button-5>", self._on_mousewheel_linux)
 
         self._btn_frame = ttk.Frame(self)
-        self._btn_frame.pack(fill=tk.X)
-        self._cancel_btn = ttk.Button(self._btn_frame, text="Cancel", command=self._on_cancel)
+        self._btn_frame.pack(fill=tk.X, pady=(4, 0))
+        self._cancel_btn = ttk.Button(self._btn_frame, text="Stop", command=self._on_cancel)
+        self._pause_btn = ttk.Button(self._btn_frame, text="Pause", command=self._on_pause)
         self.show_ready()
 
     # Quiet state shown before the first FETCH and between passes once the pane is cleared.
@@ -1337,6 +1338,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.total_progress_var.set("")
         self.total_progress_lbl.configure(foreground="#444444")
         self._cancel_btn.pack_forget()
+        self._pause_btn.pack_forget()
         self._notify_open_state()
 
     # Replace the quiet state with one row per planned file (and parent archive) for a new FETCH pass.
@@ -1357,8 +1359,10 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.pb.configure(mode="determinate", maximum=100)
         self.pb["value"] = 0
         self._notify_open_state()
-        self._cancel_btn.configure(state=tk.NORMAL)
-        self._cancel_btn.pack(side=tk.RIGHT)
+        self._cancel_btn.configure(state=tk.NORMAL, text="Stop")
+        self._cancel_btn.pack(side=tk.LEFT)
+        self._pause_btn.configure(state=tk.NORMAL, text="Pause")
+        self._pause_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         for arch in plan.archives_needed.values():
             row = _TransferRowWidget(
@@ -1450,12 +1454,28 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         except tk.TclError:
             pass
 
-    # Ask the active DownloadManager to stop. The worker checks the flag between files.
+    # Ask the active DownloadManager to stop. Workers notice between chunks and drop partial files.
     def _on_cancel(self) -> None:
         if self.mgr is not None:
             self.mgr.request_cancel()
         self._cancel_btn.configure(state=tk.DISABLED)
-        self.current_var.set("Cancelling...")
+        self._pause_btn.configure(state=tk.DISABLED)
+        self.current_var.set("Stopping...")
+
+    # Hold the transfer between chunks, or let it continue. Stop still works while paused.
+    def _on_pause(self) -> None:
+        if self.mgr is None or not self._running:
+            return
+        if self.mgr.paused():
+            self.mgr.resume()
+            self._pause_btn.configure(text="Pause")
+            if self.current_var.get() == "Paused":
+                total = len(self._file_rows)
+                self.current_var.set(f"Downloading {total} file(s)..." if total else "Downloading...")
+            return
+        self.mgr.pause()
+        self._pause_btn.configure(text="Resume")
+        self.current_var.set("Paused")
 
     # Look up a row by destination or archive name, creating one if a callback arrives early.
     def _get_or_create_row(self, name: str) -> _TransferRowWidget:
@@ -1541,11 +1561,11 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             pass
         self._total_indeterminate = False
         self.pb.configure(mode="determinate", maximum=100)
-        self.current_var.set("Finished" if summary.failed_count == 0 else "Finished with errors")
-        self.status_var.set(
-            f"Saved {summary.success_count}/{summary.selected_count}; failed {summary.failed_count}"
-        )
+        headline, detail = self._result_lines(summary)
+        self.current_var.set(headline)
+        self.status_var.set(detail)
         self._cancel_btn.pack_forget()
+        self._pause_btn.pack_forget()
         self._refresh_total_readout()
         self._notify_open_state()
         self._align_total_bar()
@@ -1566,7 +1586,28 @@ class EmbeddedDownloadsPanel(ttk.Frame):
         self.total_progress_var.set("Download failed")
         self.total_progress_lbl.configure(foreground="#b42318")
         self._cancel_btn.pack_forget()
+        self._pause_btn.pack_forget()
         self._notify_open_state()
+
+    # Headline and status line for a finished pass, including a stop that kept completed files.
+    def _result_lines(self, summary: DownloadSummary) -> tuple[str, str]:
+        cancelled = sum(1 for outcome in summary.outcomes if outcome.status == TransferStatus.CANCELLED)
+        if cancelled:
+            if summary.success_count:
+                return (
+                    "Stopped",
+                    f"Stopped. Saved {summary.success_count}. Incomplete files were not kept.",
+                )
+            return ("Stopped", "Stopped. No files were saved.")
+        if summary.failed_count:
+            return (
+                "Finished with errors",
+                f"Saved {summary.success_count}/{summary.selected_count}; failed {summary.failed_count}",
+            )
+        return (
+            "Finished",
+            f"Saved {summary.success_count}/{summary.selected_count}; failed {summary.failed_count}",
+        )
 
     # Tell the Preview button whether a finished review folder can be opened.
     def _notify_open_state(self) -> None:
@@ -1690,7 +1731,7 @@ class EmbeddedDownloadsPanel(ttk.Frame):
             title = "Finished with errors"
             color = "#b42318"
         elif cancelled:
-            title = "Cancelled"
+            title = "Stopped"
             color = "#8a6d3b"
         elif summary is None:
             title = "Download failed"
@@ -2745,13 +2786,31 @@ class AppController:
             state=tk.DISABLED,
         )
         self.fetch_btn.grid(row=0, column=0, sticky="ew")
+        # Shown only while FETCH is running. Stopping does not close FRIDA.
+        self.stop_btn = tk.Button(
+            self.action_stack,
+            text="Stop",
+            command=self._stop_download,
+            font=("Segoe UI", 12, "bold"),
+            bg="#6B4F3A",
+            fg="#F7F1E8",
+            activebackground="#5A4030",
+            activeforeground="#F7F1E8",
+            disabledforeground="#E8D8C3",
+            relief=tk.RAISED,
+            bd=1,
+            padx=22,
+            pady=8,
+            cursor="hand2",
+        )
         self.open_folder_btn = ttk.Button(
             self.action_stack,
             text="Open review folder",
             command=self._open_review_folder,
             state=tk.DISABLED,
         )
-        self.open_folder_btn.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.open_folder_btn.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        self._sync_stop_btn()
 
         # Four rows. Column 0 is one width so Project, Reviewer, and Get Date line up.
         stack = ttk.Frame(banner)
@@ -4058,7 +4117,30 @@ class AppController:
                 disabledforeground=FETCH_IDLE_FG,
                 state=tk.DISABLED,
             )
+        self._sync_stop_btn()
         self._sync_open_folder_btn()
+
+    # Show Stop under FETCH only while a download is running. Hidden again when FETCH returns.
+    def _sync_stop_btn(self) -> None:
+        if not hasattr(self, "stop_btn"):
+            return
+        try:
+            if self._busy_download:
+                self.stop_btn.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+                stopping = self._download_mgr is not None and self._download_mgr.cancel_requested()
+                self.stop_btn.configure(state=tk.DISABLED if stopping else tk.NORMAL)
+            else:
+                self.stop_btn.grid_remove()
+        except tk.TclError:
+            pass
+
+    # Stop the running FETCH without closing the window. Completed files stay; partials are dropped.
+    def _stop_download(self) -> None:
+        if not self._busy_download:
+            return
+        self.downloads._on_cancel()
+        self.status_var.set("Stopping the download...")
+        self._sync_stop_btn()
 
     # Reload the Preview avatar from the custom file or the bundled dog.
     def refresh_avatar(self) -> None:
@@ -4295,15 +4377,15 @@ class AppController:
         self.downloads.finished(summary)
         self._busy_download = False
         self._rebuild_tree()
-        self.status_var.set(
-            f"Saved {summary.success_count}/{summary.selected_count}; failed {summary.failed_count}"
-        )
+        self.status_var.set(self.downloads.status_var.get())
+        self._apply_fetch_style()
 
     # Keep the main window open and show the download error in the pane.
     def _download_failed(self, exc: Exception) -> None:
         self.downloads.failed(exc)
         self._busy_download = False
         self._update_summary()
+        self._apply_fetch_style()
         self.status_var.set("Download failed")
         messagebox.showerror(APP_NAME, f"Download failed:\n{exc}", parent=self.root)
 

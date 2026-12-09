@@ -446,6 +446,13 @@ def eligible_payload_members(
     return result
 
 
+# Raised when the user stops an extraction. `written` lists members already renamed into place.
+class ExtractionCancelled(ArchiveError):
+    def __init__(self, written: list[tuple[int, Path]]) -> None:
+        super().__init__("Extraction cancelled")
+        self.written = written
+
+
 # Stream only the chosen ZIP members into `destination_dir` via sibling `.partial` files + atomic rename.
 # When overwrite=True (manual re-check in Preview), replaces any pre-existing file cleanly via atomic_replace().
 # References: download_manager.DownloadManager.execute(), tests/test_archive.py.
@@ -487,7 +494,7 @@ def extract_selected_members(
         infos = zf.infolist()
         for index, expected_name in selections:
             if cancel_check and cancel_check():
-                raise ArchiveError("Extraction cancelled")
+                raise ExtractionCancelled(written)
             if index < 0 or index >= len(infos):
                 raise ArchiveError(
                     f"Archive member index {index} no longer matches preview"
@@ -523,7 +530,7 @@ def extract_selected_members(
                 with zf.open(info, "r") as src, partial.open("wb") as out:
                     while True:
                         if cancel_check and cancel_check():
-                            raise ArchiveError("Extraction cancelled")
+                            raise ExtractionCancelled(written)
                         chunk = src.read(1024 * 1024)
                         if not chunk:
                             break
@@ -542,6 +549,13 @@ def extract_selected_members(
 
                 atomic_replace(partial, dest, overwrite=overwrite)
                 written.append((index, dest))
+            except ExtractionCancelled:
+                if partial.exists():
+                    try:
+                        partial.unlink()
+                    except OSError:
+                        pass
+                raise
             except Exception:
                 if partial.exists():
                     try:

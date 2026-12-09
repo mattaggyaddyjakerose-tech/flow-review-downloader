@@ -267,7 +267,7 @@ def test_finished_with_errors_replaces_the_downloading_readout(tmp_path: Path):
         )
         panel.finished(cancelled)
         root.update()
-        assert panel.total_progress_var.get().startswith("Cancelled")
+        assert panel.total_progress_var.get().startswith("Stopped")
         assert "Downloading" not in panel.total_progress_var.get()
     finally:
         root.destroy()

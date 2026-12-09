@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 from .archive_service import (
     ArchiveError,
     ArchiveLimits,
+    ExtractionCancelled,
     archive_download_block_reason,
     copy_archive_to_staging,
     extract_selected_members,
@@ -157,18 +158,47 @@ class DownloadManager:
         self.settings = settings
         self.app_data_dir = app_data_dir
         self._cancel = threading.Event()
+        # Set while the transfer should run. Cleared by Pause; Stop sets cancel and this.
+        self._resume = threading.Event()
+        self._resume.set()
         self._lock = threading.Lock()
 
     # Signal all active workers and extractions to stop gracefully.
     def request_cancel(self) -> None:
         self._cancel.set()
+        self._resume.set()
+
+    # Hold workers between chunks until resume() or request_cancel().
+    def pause(self) -> None:
+        self._resume.clear()
+
+    # Let a paused transfer continue.
+    def resume(self) -> None:
+        self._resume.set()
+
+    # True while Pause is holding the transfer.
+    def paused(self) -> bool:
+        return not self._resume.is_set()
+
+    # Block the caller while paused. Stop unblocks immediately.
+    def wait_if_paused(self) -> None:
+        while not self._resume.is_set():
+            if self._cancel.is_set():
+                return
+            self._resume.wait(0.05)
 
     # Clear the cancellation flag at the start of a new download run.
     def reset_cancel(self) -> None:
         self._cancel.clear()
+        self._resume.set()
 
-    # Return True if the user has requested cancellation.
+    # True once Stop was pressed. Does not wait, so the UI thread can call it.
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+    # Return True if the user has requested cancellation. Waits while paused.
     def cancelled(self) -> bool:
+        self.wait_if_paused()
         return self._cancel.is_set()
 
     # Build a collision-safe DownloadPlan from selected SourceFiles and list each parent ZIP needed once.
@@ -290,7 +320,7 @@ class DownloadManager:
                     filename=item.destination_name,
                     final_path=None,
                     status=TransferStatus.CANCELLED,
-                    message="Cancelled",
+                    message="Stopped",
                 )
             return self._download_direct(
                 item, dest, stage, fetch_bytes, emit, overwrite=overwrite
@@ -305,14 +335,14 @@ class DownloadManager:
         for archive_id, members in by_archive.items():
             if self.cancelled():
                 for item in members:
-                    emit(item.destination_name, TransferStatus.CANCELLED, 0, None, "Cancelled")
+                    emit(item.destination_name, TransferStatus.CANCELLED, 0, None, "Stopped")
                     outcomes.append(
                         ItemOutcome(
                             source_id=item.source.source_id,
                             filename=item.destination_name,
                             final_path=None,
                             status=TransferStatus.CANCELLED,
-                            message="Cancelled",
+                            message="Stopped",
                         )
                     )
                 continue
@@ -386,56 +416,27 @@ class DownloadManager:
                     overwrite=overwrite,
                     allowed=self.settings.allowed_extensions,
                 )
-                written_by_idx = {idx: path for idx, path in written}
-                for item in members:
-                    idx = item.source.archive_member_index or 0
-                    path = written_by_idx.get(idx)
-                    if path:
-                        sz = path.stat().st_size
-                        emit(item.destination_name, TransferStatus.COMPLETE, sz, sz, "Complete")
-                        outcomes.append(
-                            ItemOutcome(
-                                source_id=item.source.source_id,
-                                filename=item.destination_name,
-                                final_path=str(path),
-                                status=TransferStatus.COMPLETE,
-                                bytes_written=sz,
-                            )
-                        )
-                    else:
-                        emit(
-                            item.destination_name,
-                            TransferStatus.FAILED,
-                            0,
-                            None,
-                            "Member was not extracted",
-                        )
-                        outcomes.append(
-                            ItemOutcome(
-                                source_id=item.source.source_id,
-                                filename=item.destination_name,
-                                final_path=None,
-                                status=TransferStatus.FAILED,
-                                message="Member was not extracted",
-                            )
-                        )
+                self._record_member_outcomes(members, written, emit, outcomes, stopped=False)
                 arch_sz = (
                     Path(archive_path).stat().st_size
                     if Path(archive_path).is_file()
                     else (archive_src.size_bytes or 1)
                 )
                 emit(archive_src.filename, TransferStatus.COMPLETE, arch_sz, arch_sz, "Extracted")
+            except ExtractionCancelled as exc:
+                emit(archive_src.filename, TransferStatus.CANCELLED, 0, None, "Stopped")
+                self._record_member_outcomes(members, exc.written, emit, outcomes, stopped=True)
             except DownloadCancelled:
-                emit(archive_src.filename, TransferStatus.CANCELLED, 0, None, "Cancelled")
+                emit(archive_src.filename, TransferStatus.CANCELLED, 0, None, "Stopped")
                 for item in members:
-                    emit(item.destination_name, TransferStatus.CANCELLED, 0, None, "Cancelled")
+                    emit(item.destination_name, TransferStatus.CANCELLED, 0, None, "Stopped")
                     outcomes.append(
                         ItemOutcome(
                             source_id=item.source.source_id,
                             filename=item.destination_name,
                             final_path=None,
                             status=TransferStatus.CANCELLED,
-                            message="Cancelled",
+                            message="Stopped",
                         )
                     )
             except Exception as exc:
@@ -476,6 +477,56 @@ class DownloadManager:
         except OSError:
             pass
         return summary
+
+    # Keep members that finished. A stop marks the rest cancelled and does not call them failures.
+    def _record_member_outcomes(
+        self,
+        members: list[DownloadItem],
+        written: list[tuple[int, Path]],
+        emit: ProgressCallback,
+        outcomes: list[ItemOutcome],
+        *,
+        stopped: bool,
+    ) -> None:
+        written_by_idx = {idx: path for idx, path in written}
+        for item in members:
+            idx = item.source.archive_member_index or 0
+            path = written_by_idx.get(idx)
+            if path and path.is_file():
+                sz = path.stat().st_size
+                emit(item.destination_name, TransferStatus.COMPLETE, sz, sz, "Complete")
+                outcomes.append(
+                    ItemOutcome(
+                        source_id=item.source.source_id,
+                        filename=item.destination_name,
+                        final_path=str(path),
+                        status=TransferStatus.COMPLETE,
+                        bytes_written=sz,
+                    )
+                )
+                continue
+            if stopped:
+                emit(item.destination_name, TransferStatus.CANCELLED, 0, None, "Stopped")
+                outcomes.append(
+                    ItemOutcome(
+                        source_id=item.source.source_id,
+                        filename=item.destination_name,
+                        final_path=None,
+                        status=TransferStatus.CANCELLED,
+                        message="Stopped",
+                    )
+                )
+                continue
+            emit(item.destination_name, TransferStatus.FAILED, 0, None, "Member was not extracted")
+            outcomes.append(
+                ItemOutcome(
+                    source_id=item.source.source_id,
+                    filename=item.destination_name,
+                    final_path=None,
+                    status=TransferStatus.FAILED,
+                    message="Member was not extracted",
+                )
+            )
 
     # Download one direct file to staging with up to 3 retries, verify size/hash, and atomically move/replace.
     def _download_direct(
@@ -544,13 +595,13 @@ class DownloadManager:
             if self.cancelled():
                 if partial.exists():
                     partial.unlink(missing_ok=True)
-                emit(item.destination_name, TransferStatus.CANCELLED, 0, src.size_bytes, "Cancelled")
+                emit(item.destination_name, TransferStatus.CANCELLED, 0, src.size_bytes, "Stopped")
                 return ItemOutcome(
                     source_id=src.source_id,
                     filename=item.destination_name,
                     final_path=None,
                     status=TransferStatus.CANCELLED,
-                    message="Cancelled",
+                    message="Stopped",
                 )
             try:
                 emit(
@@ -583,13 +634,13 @@ class DownloadManager:
             except DownloadCancelled:
                 if partial.exists():
                     partial.unlink(missing_ok=True)
-                emit(item.destination_name, TransferStatus.CANCELLED, 0, src.size_bytes, "Cancelled")
+                emit(item.destination_name, TransferStatus.CANCELLED, 0, src.size_bytes, "Stopped")
                 return ItemOutcome(
                     source_id=src.source_id,
                     filename=item.destination_name,
                     final_path=None,
                     status=TransferStatus.CANCELLED,
-                    message="Cancelled",
+                    message="Stopped",
                 )
             except Exception as exc:
                 last_error = str(exc)
@@ -743,5 +794,12 @@ def http_fetch_to_path(
                     if progress:
                         progress(filename, TransferStatus.DOWNLOADING, written, total, "Downloading")
         return dest
+    except DownloadCancelled:
+        # A stopped stream must not leave a short file that looks finished.
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     except urllib.error.HTTPError as exc:
         raise IOError(f"HTTP {exc.code} fetching attachment") from exc
